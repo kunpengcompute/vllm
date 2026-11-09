@@ -1,10 +1,12 @@
 # vLLM-ops介绍
 
+本文档介绍vLLM-ops，针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev提供优化补丁合集，通过CPU侧Python代码优化、减少CPU与GPU间数据传输、OS侧调优等手段提升推理吞吐，适用于需要在鲲鹏920新型号处理器上优化vLLM推理性能的用户。
+
 - [2026.06.30]：面向鲲鹏920新型号处理器，发布针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
 
 ## 项目介绍
 
-vLLM-ops是面向鲲鹏920新型号处理作为机头搭载沐曦曦云C500 GPU时进行的推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。本项目针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的输出优化补丁。
+vLLM-ops面向以鲲鹏920新型号处理器作为机头、搭载沐曦曦云C500 GPU的部署场景进行推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。优化补丁合集"并补全谓语，建议改为"本项目提供针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
 
 ## 目录结构
 
@@ -43,7 +45,7 @@ vLLM-ops本身的版本说明，具体请参见《[版本说明书](./docs/zh/re
 
 ## 贡献声明
 
-欢迎大家为社区做贡献，如果使用过程中有任何问题/建议，或者需要反馈特性需求和bug报告，可以提交issues联系我们，具体贡献方法可参考[这里](https://gitcode.com/boostkit/community/blob/master/docs/contributor/contributing.md)。同时也欢迎大家在[讨论专区](https://gitcode.com/boostkit/community/discussions)展开讨论交流。感谢您的支持。
+欢迎大家为社区做贡献，如果使用过程中有任何问题/建议，或者需要反馈特性需求和bug报告，可以提交issues联系我们，具体贡献方法可参考[贡献指南](https://gitcode.com/boostkit/community/blob/master/docs/contributor/contributing.md)。同时也欢迎大家在[讨论专区](https://gitcode.com/boostkit/community/discussions)展开讨论交流。感谢您的支持。
 
 ## 免责声明
 
@@ -52,7 +54,7 @@ vLLM-ops本身的版本说明，具体请参见《[版本说明书](./docs/zh/re
 ## 许可证书
 
 本项目采用Apache License 2.0，详见[LICENSE](./LICENSE)文件。
-本项目文档适用CC-BY 4.0许可证，具体请参见[LICENSE](./docs/LICENSE)文件。
+本项目文档适用CC-BY 4.0许可证，具体请参见[CC-BY](./docs/LICENSE)文件。
 
 ## 致谢
 
@@ -61,3 +63,9 @@ vLLM-ops由华为公司的下列部门联合贡献：
 鲲鹏计算Boostkit开发部
 
 感谢来自社区的每一个PR，欢迎贡献vLLM-ops！
+
+## 修订记录
+
+|文档版本| 发布日期   | 修改说明         |
+|----------| ---------- | ---------------- |
+|01| 2026-06-30 | 第一次正式发布。 |

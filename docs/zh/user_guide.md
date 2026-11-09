@@ -1,6 +1,6 @@
 # vLLM推理框架优化适配指南
 
-本文档基于鲲鹏920新型号处理器平台搭载沐曦曦云C500 GPU * 4环境，提供部署vllM框架运行Qwen3-32B模型的部署调优指导步骤。
+本文档基于鲲鹏920新型号处理器平台搭载沐曦曦云C500 GPU * 4环境，提供部署vLLM框架运行Qwen3-32B模型的部署调优指导步骤。
 
 ## 环境要求
 
@@ -14,7 +14,7 @@
 
 设置BIOS CPU性能参数，设置路径如下。
 
-CPU PERFORMANCE > MODE HPC/ PERFORMANCE
+CPU PERFORMANCE > MODE，设置为HPC/PERFORMANCE模式
 payload_size > 512B
 
 ### 安装高性能内存库
@@ -47,7 +47,7 @@ payload_size > 512B
 
    获取到vLLM的安装目录。
 
-   ```bash
+   ```output
    Name: vllm
    Version: 0.11.0+empty
    Summary: A high-throughput and memory-efficient inference and serving engine for LLMs
@@ -64,7 +64,7 @@ payload_size > 512B
 
    ```bash
    cp -r /opt/conda/lib/python3.12/site-packages/vllm /home/backend/vllm_back
-   cp -r /opt/conda/lib/python3.12/site-packages/vllm /home/backend/vllm_metax
+   cp -r /opt/conda/lib/python3.12/site-packages/vllm_metax /home/backend/vllm_metax
    ```
 
 5. 进入软件包目录，合入补丁文件。
@@ -94,8 +94,25 @@ payload_size > 512B
    LD_PRELOAD=/usr/local/ksl/libkqmalloc.so vllm  serve   /home/models/Qwen3-32B/     --host 0.0.0.0     --port 8206      --block_size=16     --max_model_len=9120   --tensor-parallel-size 4     --gpu_memory_utilization=0.95  --no-enable-prefix-caching --trust_remote_code --async-scheduling
    ```
 
+   其中：
+
+   - --port为服务监听端口。
+   - --block_size为KV Cache块大小，按显存与序列长度调整。
+   - --max_model_len为最大序列长度，需与模型上下文匹配。
+   - --tensor-parallel-size为张量并行卡数，与4张C500 GPU对应。
+   - --gpu_memory_utilization为显存利用率上限。
+   - --no-enable-prefix-caching为关闭前缀缓存。
+   - --trust_remote_code为允许加载模型仓库中的自定义代码。
+   - --async-scheduling为启用异步调度。
+
 3. 测试参考命令。
 
    ```bash
    vllm bench serve --backend vllm --model /home/models/Qwen3-32B --dataset-name random --random-input-len 4096 --random-output-len 1024 --request-rate 2 --num-prompts 2 --host 127.0.0.1 --port 8206
    ```
+
+## 修订记录
+
+|文档版本| 发布日期   | 修改说明         |
+|----------| ---------- | ---------------- |
+|01| 2026-06-30 | 第一次正式发布。 |
