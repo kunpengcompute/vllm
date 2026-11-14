@@ -1,0 +1,1626 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 43c994c2d..242955ef3 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -1 +1,5 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
+ @AGENTS.md
++
++@CLAUDE.local.md
+diff --git a/DEEPSEEK_V4_CPU_ALLOCATOR.md b/DEEPSEEK_V4_CPU_ALLOCATOR.md
+new file mode 100644
+index 000000000..1a723b5b6
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_ALLOCATOR.md
+@@ -0,0 +1,121 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# DeepSeek V4 CPU allocator experiment, 2026-10-10
++
++> Historical experiment: superseded on 2026-10-11 by the hybrid default.
++> PyTorch retains its built-in mimalloc with `MIMALLOC_PURGE_DELAY=-1`;
++> preloaded jemalloc handles standard malloc/free. The custom allocator source,
++> binding, build integration and bootstrap were removed. Current settings and
++> validation are in [the service guide](scripts/DEEPSEEK_V4_CPU.md#default-hybrid-allocator-2026-10-11).
++> The former integration is archived outside the checkout in the experiment
++> records; the descriptions and measurements below are historical.
++
++The Arm-codex-internal PyTorch 2.13 CPU build calls its bundled mimalloc from
++`c10::alloc_cpu`. Preloading jemalloc therefore did not change the allocator
++used by ordinary CPU tensors. A real service fault profile included
++`libc10.so::mi_segment_alloc` and MoE W2 stores.
++
++`csrc/cpu/allocator.cpp` installs a C10 CPU allocator backed by the already
++loaded jemalloc DSO. Allocation and release use callbacks from the same DSO.
++The allocator preserves PyTorch alignment, NUMA movement, fill flags and CPU
++memory-profiler reporting. Existing tensors retain their original deleters.
++CPUWorker installs it after NUMA setup and before model loading. Environments
++without preloaded jemalloc retain their default allocator.
++
++## Matched service results
++
++Machine: Arm-codex-internal, TP4, 80 CPUs per rank, NUMA nodes 0/1/2/3, LLVM
++OpenMP, NI=-20. Same rank0-value calibration profiles, prepacked MoE cache and
++BF16 clamp-fix kernels throughout. Requests use `zh2048-001`: 2048 input tokens,
++one output token, temperature 0, top-5 logprobs, prefix caching disabled.
++Each phase has one warmup, ten measured requests at five-second intervals,
++and one separate Torch-profiled request. Profiled requests are excluded from
++the latency statistics.
++
++| Allocator and configuration | Mean request | Minor faults/request/rank |
++| --- | ---: | ---: |
++| Original mimalloc tensors; jemalloc preloaded | 4.8621 s | 245,323 |
++| Actual jemalloc; original 30-second decay | 6.1945 s | 1,146,877 |
++| Actual jemalloc; oversize disabled, 30-second decay | 6.5513 s | 1,340,441 |
++| Actual jemalloc; oversize disabled, decay disabled | 4.2180 s | 297 |
++
++The final configuration reduces mean request latency by 13.25%. Its measured
++range is 4.1820–4.2508 s. The first measured request still has approximately
++2,940 minor faults per rank; the following nine have 0–11. All measured phases
++have zero major faults. Startup/warmup faults are retained in the raw records
++but excluded from the measured-request statistics.
++
++The active launch uses:
++
++```text
++LD_PRELOAD=/usr/local/lib/libomp.so:/usr/lib64/libjemalloc.so
++MALLOC_CONF=background_thread:true,metadata_thp:auto,oversize_threshold:0,dirty_decay_ms:-1,muzzy_decay_ms:-1
++```
++
++The original oversize threshold is 8 MiB. A 224 MiB allocation was observed in
++arena 1280 with dirty/muzzy decay of zero despite the global 30-second setting.
++Disabling oversize alone did not resolve the service fault rate; disabling
++decay was also necessary in this experiment. The final benefit combines
++allocator registration and retention configuration.
++
++The service routes six experts plus one shared expert. Its internal FP32
++route buffer is 2048 × 7 × 4096 × 4 = 224 MiB per layer/rank. Passing vLLM's
++reusable output tensor does not remove this internal allocation.
++
++## Torch profile and correctness
++
++The following totals are averages across four ranks, from one matched CPU
++Torch profile per phase. They are not unprofiled latency measurements.
++
++| Scope | Original | Final |
++| --- | ---: | ---: |
++| MoE, 43 calls/rank | 2535.06 ms | 2114.80 ms |
++| shm_allreduce, 87 calls/rank | 750.13 ms | 936.16 ms |
++
++MoE scope time decreases by 16.58%. All-reduce does not decrease in this
++profile: final per-rank totals are 1239.04/163.27/1194.71/1147.61 ms. These
++durations include rank-arrival waiting and overlap across ranks. This
++experiment does not establish that communication imbalance is resolved.
++
++All twelve responses in every phase match the baseline token and top-5
++logprobs; maximum absolute logprob difference is zero. The allocator regression
++test passes both default and jemalloc cases, including release of tensors
++created before switching, alignment, cloning, actual jemalloc arena membership,
++and CPU memory-profiler reporting. Compiler warnings are errors; Ruff,
++clang-format and diff checks pass.
++
++At the last measured request, mean RSS per rank is approximately 147.90 GiB
++for the baseline and 147.19 GiB for the final configuration. Disabling decay
++retains the allocation high-water mark; this single repeated input does not
++establish memory usage for other input lengths or concurrency.
++
++## Deployment and artifacts
++
++The source change is integrated into CPU extension CMake sources and Torch
++bindings. On the machine, the allocator source was separately compiled into
++`libvllm_cpu_allocator.so` and registered with the same `_C::init_cpu_allocator`
++schema. A task-local `sitecustomize.py` on PYTHONPATH loads that DSO alongside
++the existing `_C.abi3.so`. The full vLLM `_C` extension was not rebuilt; the
++native allocator and its worker integration were tested in the live service.
++
++Remote experiment directory:
++`/home/zhangxu/final_test/tp4_diagnose_20261010/allocator-fix-20261010`.
++It contains the native source/binding, regression test, request client, four
++phases of requests and profiles, and `comparison.json`. The local mirror is
++`../tmp/tp4_diagnose_20261010/allocator-fix-20261010`.
++
++Active service directory:
++`/home/zhangxu/final_test/tp4_diagnose_20261010/serve-jemalloc-nodecay-ni20-20261010`.
++Its launch script records the allocator bootstrap and retention settings.
++
++Validation command (using the existing machine environment):
++
++```bash
++VLLM_ALLOCATOR_TEST_LIBRARY=/home/zhangxu/final_test/tp4_diagnose_20261010/allocator-fix-20261010/libvllm_cpu_allocator.so \
++  /home/zhangxu/final_test/test/bin/python -m pytest -q \
++  /home/zhangxu/final_test/tp4_diagnose_20261010/allocator-fix-20261010/test_cpu_allocator.py
++```
++
++Request measurements use `allocator_service_client.py SERVICE_RUN OUTPUT_DIR`.
++Raw records preserve the warmup, ten measured requests and one profiled request
++separately. No long-generation or multi-prompt accuracy evaluation was run.
+diff --git a/DEEPSEEK_V4_CPU_BATCH_TEST.md b/DEEPSEEK_V4_CPU_BATCH_TEST.md
+new file mode 100644
+index 000000000..4e4fc51e6
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_BATCH_TEST.md
+@@ -0,0 +1,332 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# DeepSeek V4 CPU 单请求、Batch 与持续压力测试
++
++这套脚本在 `Arm-codex-internal` 的现有环境中，通过 vLLM Completions HTTP
++接口比较 BF16、W8A8 INT8 的单请求和 batch 答案，再连续发送 batch32。
++每道题只生成一个 A/B/C/D token，测量 prefill、首 token 采样及 HTTP 返回耗时。
++
++使用 MMLU `high_school_geography` 的 5 个 dev 示例，从 test 前 40 题中选择
++按部署 tokenizer 编码后最短的 32 题。不是完整 MMLU 评测；完整评测流程见
++[DEEPSEEK_V4_CPU_MMLU.md](DEEPSEEK_V4_CPU_MMLU.md)。
++
++## 1. 脚本及数据流
++
++| 脚本 | 用途 |
++| --- | --- |
++| `scripts/mmlu/prefill_batch/prepare.py` | 生成非 thinking 的 5-shot prompt，核验 BF16/INT8 token ID 一致，保存 32 题和选项 token ID |
++| `scripts/mmlu/prefill_batch/compare.py` | 2 次单题预热、32 个串行请求、一次 native batch32、差异题重复请求及重复 batch |
++| `scripts/mmlu/prefill_batch/stress.py` | 读取同模型的单请求/batch 基线，持续发送 native batch32，保存逐波原始响应和答案变化 |
++
++每个 native batch32 请求的 `prompt` 是 **32 组独立的 token ID 数组**。
++vLLM 调度器决定一次模型执行接收哪些请求，并保留各题的独立序列边界。
++
++- `max_model_len` 限制单条请求的上下文长度。
++- `max_num_batched_tokens` 限制一次调度的总 token 数。
++- 两个值同时设为 2048、4096、8192，分别建立单请求与 batch 对照。
++- 完整序列长度和入队时间会影响合并，模型 batch 不一定恰好填满预算。
++- `max_tokens=1`，第一 token 由 prefill 产生，随后请求结束，无后续自回归 decode。
++
++## 2. 现有环境与准备数据
++
++以下命令在测试机的 Bash 中执行。服务环境已安装 vLLM、tokenizers、fused_cpp，
++模型、LLVM OpenMP、jemalloc、native CPU allocator、rank0 数值校准表及 BF16
++prepack cache 已部署。脚本不安装依赖，也不下载模型。
++
++```bash
++VLLM_ROOT="$HOME/final_test/vllm-aarch64-opt"
++PY="$HOME/final_test/test/bin/python"
++SCRIPTS="$VLLM_ROOT/scripts/mmlu/prefill_batch"
++RESULTS="$HOME/final_test/results/prefill-batch-$(date -u +%Y%m%dT%H%M%SZ)"
++mkdir -p "$RESULTS/data"
++```
++
++从 Hugging Face Dataset Viewer 获取本实验使用的公开数据。保留原始 JSON，
++再次测试时复用同一份数据，避免数据顺序变化影响选题：
++
++```bash
++curl -fL --retry 2 \
++  'https://datasets-server.huggingface.co/rows?dataset=cais%2Fmmlu&config=high_school_geography&split=test&offset=0&length=40' \
++  -o "$RESULTS/data/mmlu_geography_test40.json"
++curl -fL --retry 2 \
++  'https://datasets-server.huggingface.co/rows?dataset=cais%2Fmmlu&config=high_school_geography&split=dev&offset=0&length=5' \
++  -o "$RESULTS/data/mmlu_geography_dev5.json"
++
++"$PY" "$SCRIPTS/prepare.py" \
++  --data-dir "$RESULTS/data" --output "$RESULTS/cases" \
++  --bf16-tokenizer /mnt/models/DeepSeek-V4-Flash-BF16/tokenizer.json \
++  --int8-tokenizer /mnt/models/DeepSeek-V4-Flash-INT8/tokenizer.json
++```
++
++实测输出：32 题，每题 354–383 tokens，总计 11,743 tokens，A/B/C/D 的
++`allowed_token_ids` 为 `[35, 36, 37, 38]`。脚本核验单题加一个答案 token 不超过
++2K、总输入超过 8K，以及两种模型 tokenizer 编码一致。输出目录必须是新目录。
++
++数据来源：[cais/mmlu / high_school_geography](https://huggingface.co/datasets/cais/mmlu/tree/main/high_school_geography)。
++
++## 3. 启动服务与机器占用标志
++
++复现本次环境使用以下路径：
++
++```bash
++FUSED_ROOT="$HOME/codex/bf16-silu-delivery-fix-20261009/candidate"
++RUNTIME="$HOME/final_test/cpu_runtime"
++OBSERVER="$HOME/final_test/tp4_acceptance_20261010/bounded-memory-v1/timeout-diagnosis/prefill-path-observer-overlay"
++MARKER="$HOME/arm-codex-experiment-status.json"
++```
++
++`FUSED_ROOT` 是 SiLU 修复 candidate，对应修复提交 `744855b`。
++`RUNTIME/profiles/rank{tp_rank}.json` 的各 rank 使用 rank0 数值。
++当前默认使用混合分配器：PyTorch 保留内置 mimalloc，普通分配走 jemalloc。
++不再加载 `cpu_allocator_bootstrap` 或独立 allocator 库。以下启动示例已更新为该配置；
++文中历史测试结果仍来自当时的自定义 allocator 部署。
++`OBSERVER` 是本次实验部署的 attention 路径观测副本，记录 C4 post 的请求数、
++token 数、decode token 数和 fused 路径状态；它依赖该机器现有部署。
++
++本次实测基于 vLLM `b7c95b73d4` 加已部署的 allocator/attention 工作区修改。
++启动时保存源码路径、commit 和工作区状态，便于区分测试脚本与实际服务版本。
++
++先定义占用标志更新函数，只维护三个字段，并原子替换文件：
++
++```bash
++mark_machine() {
++  "$PY" - "$MARKER" "$1" "$2" "$RESULTS" <<'PY'
++import json
++import sys
++from pathlib import Path
++
++path = Path(sys.argv[1])
++temporary = path.with_suffix('.tmp')
++temporary.write_text(json.dumps({
++    'status': sys.argv[2], 'phase': sys.argv[3], 'results_dir': sys.argv[4],
++}, ensure_ascii=False, indent=2) + '\n')
++temporary.replace(path)
++PY
++}
++```
++
++每种权重、每个预算使用新的服务目录；两种模型共用端口 8018，按顺序运行。
++下面示例启动 BF16 2K；随后依次改为 BF16 4K、8K，W8A8 2K、4K、8K。
++账号需要已具备 NI=-20 权限：
++
++```bash
++variant=bf16                    # INT8 使用 w8a8
++budget=2048                     # 依次使用 2048、4096、8192
++run_dir="$RESULTS/serve-$variant-$budget"
++mkdir "$run_dir"
++mark_machine occupied "Starting $variant $budget"
++
++unset OMP_WAIT_POLICY KMP_BLOCKTIME
++unset OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_MAX_THREADS OPENBLAS_NUM_THREADS
++unset VECLIB_MAXIMUM_THREADS GOTO_NUM_THREADS KMP_AFFINITY KMP_TPAUSE
++unset DIAG_CONFIG DIAG_CONTROL GLOO_DEVICE_TRANSPORT
++unset VLLM_CPU_MOE_PREPACK_EXPORT_DIR VLLM_TORCH_PROFILER_SKIP_TRACE
++if [[ "$variant" == bf16 ]]; then
++  model=/mnt/models/DeepSeek-V4-Flash-BF16
++  export VLLM_CPU_MOE_PREPACKED_DIR=/mnt/models/.cache/zhangxu/DeepSeek-V4-Flash-BF16-moe-prepacked-v028-482e03e
++else
++  model=/mnt/models/DeepSeek-V4-Flash-INT8
++  unset VLLM_CPU_MOE_PREPACKED_DIR
++fi
++export FUSED_CPP_MOE_PLANNER_PROFILE="$RUNTIME/profiles/rank{tp_rank}.json"
++export FUSED_CPP_MOE_HIERARCHICAL_N_SPLIT=0
++export VLLM_CPU_MOE_PREPACK_PREFAULT=1
++export PYTHONPATH="$FUSED_ROOT/src:$FUSED_ROOT:$OBSERVER:$VLLM_ROOT"
++export LD_LIBRARY_PATH=/usr/local/lib
++export LD_PRELOAD=/usr/local/lib/libomp.so:/usr/lib64/libjemalloc.so
++export MIMALLOC_PURGE_DELAY=-1
++export MALLOC_CONF=background_thread:true,metadata_thp:auto,oversize_threshold:0,dirty_decay_ms:-1,muzzy_decay_ms:-1
++export GLOO_SOCKET_IFNAME=eno1
++export VLLM_TARGET_DEVICE=cpu VLLM_CPU_FUSED_CPP_STRICT=1
++export VLLM_CPU_KVCACHE_SPACE=32 VLLM_CPU_NUM_OF_RESERVED_CPU=0
++export VLLM_CPU_OMP_THREADS_BIND='0-79|80-159|160-239|240-319'
++export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=36000
++export VLLM_CUSTOM_SCOPES_FOR_PROFILING=1
++export PREFILL_PATH_LOG_DIR="$run_dir"
++
++nice -n -20 "$PY" -c 'import os, torch; assert os.getpriority(os.PRIO_PROCESS, 0) == -20'
++nice -n -20 "$PY" -c 'import vllm.models.deepseek_v4.cpu.attention as a; print(a.__file__); assert "prefill-path-observer-overlay" in a.__file__' \
++  > "$run_dir/source-path.txt"
++env | sort | grep -E '^(PYTHONPATH|LD_PRELOAD|LD_LIBRARY_PATH|MIMALLOC_|MALLOC_CONF|GLOO_|VLLM_|FUSED_CPP_)' \
++  > "$run_dir/environment.txt"
++git -C "$VLLM_ROOT" rev-parse HEAD > "$run_dir/vllm.commit"
++git -C "$VLLM_ROOT" status --short > "$run_dir/vllm.status"
++
++nohup nice -n -20 "$PY" -m vllm.entrypoints.openai.api_server \
++  --model "$model" --host 127.0.0.1 --port 8018 \
++  --served-model-name "dsv4-flash-$variant" \
++  --max-model-len "$budget" --max-num-batched-tokens "$budget" \
++  --max-num-seqs 128 --tensor-parallel-size 4 --dtype bfloat16 \
++  --trust-remote-code --block-size 256 --kv-cache-memory-bytes 34359738368 \
++  --gpu-memory-utilization 0.4 --enforce-eager \
++  --no-enable-chunked-prefill --no-enable-prefix-caching \
++  --numa-bind --numa-bind-node-groups 0 1 2 3 \
++  --numa-bind-cpus 0-79 80-159 160-239 240-319 \
++  > "$run_dir/server.log" 2>&1 < /dev/null &
++echo $! > "$run_dir/server.pid"
++tail -f "$run_dir/server.log"
++```
++
++看到 `Application startup complete` 后退出 `tail`，服务继续运行。检查健康状态：
++
++```bash
++curl -f http://127.0.0.1:8018/health
++```
++
++BF16 使用磁盘 prepack cache；INT8 在启动时打包权重，通常需要数分钟。
++启动时间不计入请求延迟。
++
++## 4. 单请求与 Batch32 对照
++
++保持该档服务运行，使用第二节准备的相同数据：
++
++```bash
++mark_machine occupied "Comparing $variant $budget"
++"$PY" "$SCRIPTS/compare.py" \
++  --model "dsv4-flash-$variant" --base-url http://127.0.0.1:8018 \
++  --cases-dir "$RESULTS/cases" \
++  --output "$RESULTS/$variant-$budget" \
++  > "$RESULTS/$variant-$budget-client.log" 2>&1
++cat "$RESULTS/$variant-$budget/summary.json"
++```
++
++脚本固定 temperature=0、seed=0、max_tokens=1、logprobs=4，选项 token 由
++`dataset-metadata.json` 读取。校验 usage、每题恰好一个答案 token、有限 logprob、
++结束原因和 A/B/C/D 输出，分别统计标准答案得分与相对单请求的一致率。
++
++`summary.json` 的 `batch_consistent` 才表示答案完全一致；程序正常退出仅表示
++协议测试完成。标准答案得分不是必须满分的传输校验，也不能据此隐藏答案差异。
++
++完成一档后按第六节停止服务，再启动下一档。8K 对照完成后，可以保持服务运行，
++接着执行压力测试。
++
++## 5. 连续压力测试
++
++压力测试固定使用 8K 服务和同模型 8K 对照结果作为基线。每波响应返回后立即发送
++下一波，不设置请求间隔；第一波预热排除在正式计时之外。
++
++```bash
++mark_machine occupied "Pressure $variant 8192"
++"$PY" "$SCRIPTS/stress.py" \
++  --model "dsv4-flash-$variant" --base-url http://127.0.0.1:8018 \
++  --cases-dir "$RESULTS/cases" --baseline "$RESULTS/$variant-8192" \
++  --seconds 600 --output "$RESULTS/pressure-$variant-8192" \
++  > "$RESULTS/pressure-$variant-8192-client.log" 2>&1
++cat "$RESULTS/pressure-$variant-8192/summary.json"
++```
++
++开始最后一波时可能尚未满 600 秒，脚本等待该波完整返回，因此正式时长可能略长。
++请求超时为 600 秒；HTTP/格式校验失败会保存原始响应及错误，停止本阶段并返回非零。
++
++判定时同时查看：
++
++- `duration_reached=true`、`failed_waves=0`：持续压力阶段完整运行，响应校验正常。
++- `same_as_single=completed_questions`：全部与同模型单请求基线一致。
++- `same_as_previous_batch=completed_questions`：全部与此前同模型 batch 基线一致。
++- `gold_correct`：标准答案正确数；同一组 32 题循环，题目请求数不是不同题目数。
++
++一致率或标准答案得分不足时，仍会保存结果，不能把退出码 0 写成“全部答案正确”。
++
++## 6. 停止服务与释放标志
++
++每档测试结束后停止该服务，核验记录的 API、EngineCore 和 rank PID 都已退出。
++只对该服务日志记录的 PID 操作：
++
++```bash
++"$PY" - "$run_dir" <<'PY'
++import os
++import re
++import signal
++import sys
++import time
++from pathlib import Path
++
++run = Path(sys.argv[1])
++log = (run / 'server.log').read_text()
++pids = {int((run / 'server.pid').read_text())}
++pids.update(map(int, re.findall(r'Worker_TP\d pid=(\d+)', log)))
++pids.update(map(int, re.findall(r'EngineCore(?:_DP\d+)? pid=(\d+)', log)))
++for pid in sorted(pids):
++    path = Path(f'/proc/{pid}')
++    if path.exists():
++        assert path.stat().st_uid == os.getuid()
++        try:
++            os.kill(pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++end = time.monotonic() + 20
++while time.monotonic() < end and any(Path(f'/proc/{p}').exists() for p in pids):
++    time.sleep(0.5)
++for pid in sorted(pids):
++    if Path(f'/proc/{pid}').exists():
++        try:
++            os.kill(pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++end = time.monotonic() + 5
++while time.monotonic() < end and any(Path(f'/proc/{p}').exists() for p in pids):
++    time.sleep(0.1)
++alive = [p for p in sorted(pids) if Path(f'/proc/{p}').exists()]
++assert not alive, f'Recorded PIDs still present: {alive}'
++print('Stopped recorded PIDs:', sorted(pids))
++PY
++ss -ltn sport = :8018
++```
++
++确认端口没有监听、记录的 PID 均已退出后，再启动下一档。全部实验结束或主动
++中断并完成清理后，更新标志：
++
++```bash
++mark_machine released 'Tests stopped; results saved'
++cat "$MARKER"
++```
++
++## 7. 结果文件与实际 Batch 核验
++
++| 文件 | 内容 |
++| --- | --- |
++| `cases/cases32.jsonl`、`dataset-metadata.json` | prompt、token IDs、标准答案、选项 IDs 和长度 |
++| `<模型>-<预算>/protocol.json` | 对照参数 |
++| 同目录 `single.json`、`batch32.json` | 原始 Completions 响应及逐题结果 |
++| 同目录 `repeat-singles.json`、`repeat-batch32.json` | 差异题和 batch 重复结果 |
++| 同目录 `summary.json` | 标准答案得分、一致率和耗时 |
++| `pressure-*/wave-*.json` | 每波原始响应、错误、两类基线比较及时间范围 |
++| `pressure-*/summary.json` | 正式时长、波次、延迟范围、失败数及累计一致率 |
++| `serve-*/c4-post-*.jsonl` | 每 rank、每 C4 层的实际请求数、token 数及 fused/decode 状态 |
++
++路径日志每个模型步骤会记录多个 C4 层，且有四个 rank；统计真实调度次数时选一个
++rank、固定一个 `prefix`，按请求的 `start_unix`/`end_unix` 过滤，避免重复计数。
++四个 rank 的该层请求数/token 数序列应相同。每波所有步骤的请求数合计为 32，
++输入 token 数合计为 11,743；每步不超过调度预算。纯 prefill 应为
++`decode_tokens=0`、`c4_fused_post_used=true`。
++
++## 8. 本次实测结果
++
++TP4 × 80 核/rank、KV32GiB/rank、LLVM OpenMP、jemalloc、NI=-20，
++SiLU 修复 candidate 和 rank0 数值校准表；数据及参数见上述步骤。
++
++| 模型 | 预算 | 单请求答对 | Batch答对 | 与单请求一致 | 串行32题/s | Batch32/s |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: |
++| BF16 | 2K | 28/32 | 29/32 | 31/32 | 70.57 | 36.87 |
++| BF16 | 4K | 28/32 | 29/32 | 31/32 | 72.97 | 34.91 |
++| BF16 | 8K | 28/32 | 29/32 | 31/32 | 68.37 | 33.56 |
++| INT8 | 2K | 27/32 | 27/32 | 32/32 | 59.82 | 24.06 |
++| INT8 | 4K | 27/32 | 27/32 | 32/32 | 59.47 | 20.44 |
++| INT8 | 8K | 27/32 | 27/32 | 32/32 | 62.14 | 21.90 |
++
++主要模型 batch 分别达到 5 题/~1.8K、11 题/~4K、22 题/~8K tokens。
++各 rank 边界相同，观测 C4 post 全部 fused，decode tokens 为 0。
++
++| 模型 | 正式时长/s | 波次 | 题目请求数 | 失败波次 | 平均Batch32/s | 最慢/s | 与单请求一致 | 与此前Batch一致 |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
++| BF16 | 605.24 | 18 | 576 | 0 | 33.62 | 36.16 | 558/576 | 576/576 |
++| INT8 | 608.01 | 29 | 928 | 0 | 20.96 | 24.56 | 928/928 | 928/928 |
++
++BF16 三档均有 `test014` 从单请求 A 变为 batch B，标准答案 B；重复及压力请求
++保持这个差异，具体算子原因尚未定位。INT8 三档及持续压力与单请求完全一致。
++MMLU 标准答案得分并非满分，不能写成“无回答错误”的验收通过。
++
++原始实验目录为
++`$HOME/final_test/tp4_acceptance_20261010/mmlu-prefill-batch-v1/`，保留了原始
++请求、四 rank 路径、汇总、SiLU 版本和进程清理证据。本次脚本整理后的路径参数化
++使用同样的 payload、prompt 和评分规则；这些实测数字来自此前保存的实验结果。
+diff --git a/DEEPSEEK_V4_CPU_EXPERIMENTS.md b/DEEPSEEK_V4_CPU_EXPERIMENTS.md
+new file mode 100644
+index 000000000..c5e00800d
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_EXPERIMENTS.md
+@@ -0,0 +1,442 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# DeepSeek V4 CPU 实验运行说明
++
++本文记录 `dsv4-arm-cpu-v0.28.0` 在 `Arm-codex-internal` 上的可复现实验方法。
++命令默认使用 TP4、每个 rank 80 个 CPU、严格 NUMA 绑定、fused_cpp strict
++模式和已经生成的 MoE prepack cache。
++
++## 1. 路径与版本
++
++本地工作树：
++
++```text
++/Users/zhangxu/Codes/vllm-aarch64/vllm-aarch64-v0.28.0
++/Users/zhangxu/Codes/vllm-aarch64/fused_cpp-482e03e-v028
++```
++
++远程运行目录：
++
++```text
++/home/zhangxu/codex/vllm-aarch64-v0.28.0-dsv4
++/home/zhangxu/codex/fused_cpp-482e03e-v028
++```
++
++分支和关键提交：
++
++```text
++vLLM branch:      dsv4-arm-cpu-v0.28.0
++vLLM mHC:         a81aa5c4a0 Integrate fused DeepSeek V4 CPU mHC
++vLLM NUMA:        c184b45afd Preserve strict NUMA worker binding
++
++fused_cpp branch: dsv4-arm-cpu-v0.28.0
++fused_cpp mHC:    377486a Add fused DeepSeek V4 mHC kernels
++fused_cpp W8A8:   109d87c Fix W8A8 MoE workspace reuse
++```
++
++远程 vLLM 目录是部署副本，不依赖其 Git 元数据。实验实际加载：
++
++```text
++/home/zhangxu/codex/vllm-aarch64-v0.28.0-dsv4/vllm/_C.abi3.so
++/home/zhangxu/codex/fused_cpp-482e03e-v028/src/fused_cpp/_C.cpython-312-aarch64-linux-gnu.so
++/home/zhangxu/codex/fused_cpp-482e03e-v028/src/fused_cpp/_moe_C.cpython-312-aarch64-linux-gnu.so
++```
++
++## 2. 模型、测试集与 cache
++
++```text
++BF16 model: /mnt/models/DeepSeek-V4-Flash-BF16
++INT8 model: /mnt/models/DeepSeek-V4-Flash-INT8
++
++BF16 MoE cache:
++/mnt/models/.cache/zhangxu/DeepSeek-V4-Flash-BF16-moe-prepacked-v028-482e03e
++
++INT8 MoE cache:
++/mnt/models/.cache/zhangxu/DeepSeek-V4-Flash-INT8-moe-prepacked-v028-482e03e
++
++2048-token cases:
++/mnt/models/.cache/zhangxu/benchmarks/fused-attn80-continuous30-20260821/cases31.jsonl
++
++rank-local planner profile:
++/mnt/models/.cache/zhangxu/fused_cpp-profiles/arm-codex-tp4-runtime-rank{local_rank}.json
++```
++
++标准 runner 是：
++
++```text
++tests/v1/e2e/generation_sampling/generation_prefill_suite.py
++```
++
++如果远程 v0.28 部署副本没有同步 `tests/`，可使用现有 runner 文件：
++
++```text
++/home/zhangxu/codex/vllm-aarch64-v0.22.0-dsv4/tests/v1/e2e/generation_sampling/generation_prefill_suite.py
++```
++
++该文件只负责构造 `LLM`、发送固定 token IDs、计时和写 JSON；`PYTHONPATH`、
++Python 环境、vLLM 源码和二进制仍全部指向 v0.28。
++
++## 3. 实验前检查
++
++不要在模型下载、编译或其他大内存任务运行时测性能：
++
++```bash
++ssh Arm-codex-internal '
++  uptime
++  pgrep -af "hf download|vllm|ninja|cmake" || true
++  ps -eo pid,psr,pcpu,pmem,stat,comm,args --sort=-pcpu | head -20
++  sensors
++  for cpu in 0 80 160 240; do
++    printf "cpu%s " "$cpu"
++    cat /sys/devices/system/cpu/cpu${cpu}/cpufreq/scaling_cur_freq
++  done
++'
++```
++
++已观测到 `hf download DeepSeek-V4-Pro-Base` 使用 67 个线程、跨 0-319 CPU
++调度并突发写盘时，BF16 从无干扰的约 4.86 秒下降到约 5.55 秒。因此正式结果前
++必须确认后台任务为空。
++
++## 4. 公共运行环境
++
++### 在线服务的自动校准
++
++`run.sh` 和 `run_numa_*.sh` 不再要求预先生成 MoE planner profile。若未设置
++`FUSED_CPP_MOE_PLANNER_PROFILE`，各 TP rank 会在首次初始化 fused_cpp MoE 时，
++针对该 rank 的 `VLLM_CPU_OMP_THREADS_BIND` CPU 列表执行 quick calibration，并在
++系统默认临时目录中新建目录保存 `calibration.json`。跨 rank 使用文件锁串行校准；
++worker 正常退出时清理其临时目录。因此首次启动会增加校准时间，每次重启也会重新校准。
++
++若要复用既有校准结果，仍可在启动前显式设置
++`FUSED_CPP_MOE_PLANNER_PROFILE='/path/rank{local_rank}.json'`。指定的每个文件
++必须存在，且其中的 ordered CPU 列表必须与对应 rank 的绑定一致；错误配置会在
++启动阶段失败。正式性能实验继续使用下面的预校准 profile，以避免启动过程测量和
++其他 rank 的初始化相互干扰。
++
++以下变量用于所有 BF16/INT8 实验：
++
++```bash
++VLLM_ROOT=/home/zhangxu/codex/vllm-aarch64-v0.28.0-dsv4
++FUSED_ROOT=/home/zhangxu/codex/fused_cpp-482e03e-v028
++RUNNER=/home/zhangxu/codex/vllm-aarch64-v0.22.0-dsv4/tests/v1/e2e/generation_sampling/generation_prefill_suite.py
++CASES=/mnt/models/.cache/zhangxu/benchmarks/fused-attn80-continuous30-20260821/cases31.jsonl
++PLANNER='/mnt/models/.cache/zhangxu/fused_cpp-profiles/arm-codex-tp4-runtime-rank{local_rank}.json'
++```
++
++公共环境：
++
++```bash
++env \
++  VLLM_TARGET_DEVICE=cpu \
++  LD_LIBRARY_PATH=/opt/llvm-22/lib/aarch64-unknown-linux-gnu \
++  LD_PRELOAD=/opt/llvm-22/lib/aarch64-unknown-linux-gnu/libomp.so:/usr/lib64/libjemalloc.so \
++  MALLOC_CONF=thp:always,oversize_threshold:2097152,background_thread:true \
++  GLOO_DEVICE_TRANSPORT=TCP \
++  GLOO_SOCKET_IFNAME=eno1 \
++  VLLM_CPU_KVCACHE_SPACE=5 \
++  'VLLM_CPU_OMP_THREADS_BIND=0-79|80-159|160-239|240-319' \
++  VLLM_CPU_NUM_OF_RESERVED_CPU=0 \
++  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=36000 \
++  VLLM_CPU_FUSED_CPP_STRICT=1 \
++  "FUSED_CPP_MOE_PLANNER_PROFILE=$PLANNER" \
++  FUSED_CPP_MOE_HIERARCHICAL_N_SPLIT=0 \
++  VLLM_CPU_MOE_PREPACK_PREFAULT=1 \
++  VLLM_CPU_MOE_PREPACKED_DIR="$CACHE_DIR" \
++  PYTHONPATH="$FUSED_ROOT/src:$VLLM_ROOT" \
++  "$VLLM_ROOT/.venv/bin/python" "$RUNNER" ...
++```
++
++注意：
++
++- 必须显式设置 `VLLM_TARGET_DEVICE=cpu`。远程部署副本没有完整 editable-package
++  metadata 时，省略该变量可能得到 `Device string must not be empty`。
++- strict 模式下，目标 MoE、Attention W8A8 和 fused_cpp 路径不可用时直接失败，
++  不允许静默 fallback。
++- `--block-size 256` 是 DeepSeek V4 CPU sparse MLA 的必需值。
++- NUMA 绑定为 rank0=`0-79`、rank1=`80-159`、rank2=`160-239`、
++  rank3=`240-319`，内存分别绑定 node 0/1/2/3。
++
++## 5. 快速可比 E2E：warmup + 3 条
++
++用于日常回归定位。warmup 不计时，之后每条请求间隔 10 秒。
++
++### 5.1 BF16
++
++```bash
++ssh Arm-codex-internal '
++set -euo pipefail
++VLLM_ROOT=/home/zhangxu/codex/vllm-aarch64-v0.28.0-dsv4
++FUSED_ROOT=/home/zhangxu/codex/fused_cpp-482e03e-v028
++RUNNER=/home/zhangxu/codex/vllm-aarch64-v0.22.0-dsv4/tests/v1/e2e/generation_sampling/generation_prefill_suite.py
++CASES_SRC=/mnt/models/.cache/zhangxu/benchmarks/fused-attn80-continuous30-20260821/cases31.jsonl
++OUT=/home/zhangxu/codex/dsv4-v028-results/bf16-quick
++MODEL=/mnt/models/DeepSeek-V4-Flash-BF16
++CACHE_DIR=/mnt/models/.cache/zhangxu/DeepSeek-V4-Flash-BF16-moe-prepacked-v028-482e03e
++PLANNER="/mnt/models/.cache/zhangxu/fused_cpp-profiles/arm-codex-tp4-runtime-rank{local_rank}.json"
++
++mkdir -p "$OUT"
++head -n 4 "$CASES_SRC" > "$OUT/cases4.jsonl"
++cd "$VLLM_ROOT"
++env \
++  VLLM_TARGET_DEVICE=cpu \
++  LD_LIBRARY_PATH=/opt/llvm-22/lib/aarch64-unknown-linux-gnu \
++  LD_PRELOAD=/opt/llvm-22/lib/aarch64-unknown-linux-gnu/libomp.so:/usr/lib64/libjemalloc.so \
++  MALLOC_CONF=thp:always,oversize_threshold:2097152,background_thread:true \
++  GLOO_DEVICE_TRANSPORT=TCP GLOO_SOCKET_IFNAME=eno1 \
++  VLLM_CPU_KVCACHE_SPACE=5 \
++  "VLLM_CPU_OMP_THREADS_BIND=0-79|80-159|160-239|240-319" \
++  VLLM_CPU_NUM_OF_RESERVED_CPU=0 \
++  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=36000 \
++  VLLM_CPU_FUSED_CPP_STRICT=1 \
++  "FUSED_CPP_MOE_PLANNER_PROFILE=$PLANNER" \
++  FUSED_CPP_MOE_HIERARCHICAL_N_SPLIT=0 \
++  VLLM_CPU_MOE_PREPACK_PREFAULT=1 \
++  VLLM_CPU_MOE_PREPACKED_DIR="$CACHE_DIR" \
++  PYTHONPATH="$FUSED_ROOT/src:$VLLM_ROOT" \
++  "$VLLM_ROOT/.venv/bin/python" "$RUNNER" \
++    --model "$MODEL" \
++    --cases "$OUT/cases4.jsonl" \
++    --output "$OUT/result.jsonl" \
++    --tensor-parallel-size 4 \
++    --max-model-len 2100 \
++    --block-size 256 \
++    --kv-cache-memory-bytes 5368709120 \
++    --numa-bind-cpus "0-79|80-159|160-239|240-319" \
++    --numa-bind-nodes 0,1,2,3 \
++    --expected-prompt-tokens 2048 \
++    --min-measured-cases 3 \
++    --warmup-case-index 0 \
++    --exclude-warmup-case \
++    --request-interval-seconds 10 \
++    --max-tokens 1 \
++  2>&1 | tee "$OUT/run.log"
++'
++```
++
++2026-08-27 无后台干扰的结果：
++
++```text
++5.0780, 4.8227, 4.6847 秒
++平均 4.8618 秒，中位数 4.8227 秒
++```
++
++### 5.2 INT8
++
++复用 BF16 命令，仅修改：
++
++```bash
++MODEL=/mnt/models/DeepSeek-V4-Flash-INT8
++CACHE_DIR=/mnt/models/.cache/zhangxu/DeepSeek-V4-Flash-INT8-moe-prepacked-v028-482e03e
++OUT=/home/zhangxu/codex/dsv4-v028-results/int8-quick
++```
++
++模型 config 自动选择 INT8/W8A8 路径，不额外传 quantization 参数。历史无 profiler
++E2E 约为 2.88 秒；正式结果必须重新按相同机器状态复测。
++
++## 6. 正式性能门禁
++
++BF16 和 INT8 分开执行，每个候选和 baseline 各运行 3 个独立 engine。每个 engine：
++
++1. 运行一条 warmup，排除耗时。
++2. warmup 后等待 10 秒。
++3. 运行 5 条固定 2048-token、greedy、`max_tokens=1` 请求。
++4. 每条请求之间等待 10 秒。
++5. 关闭 profiler 和额外诊断。
++
++准备 1 条 warmup + 5 条 measured：
++
++```bash
++head -n 6 "$CASES" > "$OUT/cases6.jsonl"
++```
++
++将快速命令中的参数改为：
++
++```text
++--cases cases6.jsonl
++--min-measured-cases 5
++--request-interval-seconds 10
++```
++
++每个 engine 得到 5 条平均值，最终指标取 3 个 engine 平均值的中位数：
++
++```text
++candidate / fresh_current_baseline <= 1.02
++```
++
++推荐 A/B 交错执行：
++
++```text
++baseline-1, candidate-1, baseline-2, candidate-2,
++baseline-3, candidate-3, final-baseline-drift-check
++```
++
++每个 engine 使用独立输出目录。不要追加到旧 `result.jsonl`。
++
++## 7. 正确性检查
++
++runner 使用：
++
++```text
++temperature=0
++max_tokens=1
++ignore_eos=True
++repetition_penalty=1.1
++seed=42
++```
++
++逐条比较 `generated_token_ids`，BF16/INT8 候选必须与各自 baseline 一致。当前
++BF16 三条参考输出是：
++
++```text
++zh2048-002 -> [21773]
++zh2048-003 -> [42078]
++zh2048-004 -> [16118]
++```
++
++算子级正确性另外比较：
++
++```text
++max absolute error
++relative L2
++cosine similarity
++```
++
++涉及量化转换时，不应只检查 greedy token。
++
++## 8. Component profile
++
++profile 必须使用独立 engine，结果不参与性能门禁。准备 1 条 warmup + 1 条 measured：
++
++```bash
++head -n 2 "$CASES" > "$OUT/cases2.jsonl"
++```
++
++在快速命令中增加/修改：
++
++```text
++--cases cases2.jsonl
++--min-measured-cases 1
++--profile-dir "$OUT/profile"
++--request-interval-seconds 10
++```
++
++runner 在 warmup 完成后调用 `llm.start_profile()`，因此 warmup 不进入 trace。主要
++record scope：
++
++```text
++vllm::deepseek_v4_moe
++vllm::deepseek_v4_attention
++vllm::deepseek_v4_attention/input_fused_cpp
++vllm::deepseek_v4_attention/post_fused_cpp
++vllm::deepseek_v4_attention/sparse_fused_cpp
++vllm::deepseek_v4_attention/output_inv_rope_woa_fused_cpp
++vllm::deepseek_v4_attention/output_wo_b
++vllm::deepseek_v4_attention/output_wo_b_w8a8
++```
++
++profile 需要确认：
++
++- 43 层 Flash 模型全部进入目标 Attention/MoE fused scope。
++- BF16/W8A8 MoE 共 43 次。
++- INT8 模型目标 Attention projection 进入 W8A8。
++- prepack cache 命中。
++- strict 模式无 fallback。
++- 四个 TP rank 都使用各自完整 80 核。
++
++## 9. 频率和温度采样
++
++需要记录机器状态时，在 runner 命令增加：
++
++```text
++--frequency-probe-cpus "0-79|80-159|160-239|240-319"
++--frequency-probe-interval-seconds 0.05
++--thermal-probe-zones "0,1,2,3,4,5,6,7"
++```
++
++结果写入每条 JSON 的 `frequency_mhz` 和 `thermal_c`。如果 sysfs 只报告固定
++2.9GHz，仍需结合请求时间和 `sensors` 判断机器状态；不能仅凭
++`scaling_cur_freq` 排除 thermal throttling。
++
++## 10. 连续压力测试
++
++连续测试用于观察热稳定性，不作为正式性能门禁：
++
++```text
++1 条 warmup + 30 条 measured
++--request-interval-seconds 0
++```
++
++准备 cases：
++
++```bash
++head -n 31 "$CASES" > "$OUT/cases31.jsonl"
++```
++
++2026-08-25 的 BF16 连续测试从前 10 条平均 5.60 秒恶化到最后 10 条平均
++6.97 秒，最后 5 条平均 7.24 秒。这个实验说明必须保留 10 秒间隔协议，并在
++性能门禁前清理后台负载。
++
++## 11. 结果文件
++
++runner 生成：
++
++```text
++result.jsonl
++result.jsonl.summary.json
++run.log
++profile/                 # 仅使用 --profile-dir 时存在
++```
++
++快速查看：
++
++```bash
++cat "$OUT/result.jsonl.summary.json"
++```
++
++或使用项目虚拟环境重算平均/中位数：
++
++```bash
++"$VLLM_ROOT/.venv/bin/python" -c '
++import json, statistics, sys
++values = [json.loads(line)["duration_s"] for line in open(sys.argv[1]) if line.strip()]
++print("count", len(values))
++print("mean", statistics.mean(values))
++print("median", statistics.median(values))
++print("min", min(values))
++print("max", max(values))
++' "$OUT/result.jsonl"
++```
++
++## 12. 常见问题
++
++### `Device string must not be empty`
++
++显式设置：
++
++```text
++VLLM_TARGET_DEVICE=cpu
++```
++
++### prepack cache 未命中
++
++检查模型、TP size、rank、shape、dtype、quant mode 和 fused_cpp ABI。strict 模式
++应直接失败，不要允许读取原 expert tensor 后静默重建。
++
++### 结果突然从约 4.9 秒变为 5.5 秒以上
++
++首先检查：
++
++```bash
++pgrep -af "hf download|vllm|ninja|cmake"
++ps -eo pid,psr,pcpu,pmem,stat,comm,args --sort=-pcpu | head -20
++iostat -dx 1 3
++sensors
++```
++
++相同代码和 prompt 在后台 67 线程模型下载期间平均约 5.55 秒，下载结束、机器
++空闲后恢复到 4.86 秒。
++
++### 远程 v0.28 没有 runner
++
++使用 v0.22 路径下的同一 runner 文件，同时保持 `PYTHONPATH` 和 Python executable
++指向 v0.28。不要将 v0.22 包路径加入 `PYTHONPATH`。
+diff --git a/DEEPSEEK_V4_CPU_MMLU.md b/DEEPSEEK_V4_CPU_MMLU.md
+new file mode 100644
+index 000000000..d540ae1e1
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_MMLU.md
+@@ -0,0 +1,305 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# DeepSeek V4 Flash CPU MMLU 评测
++
++在 `arm-codex-internal` 上评测 BF16 和 W8A8 INT8，保存 MMLU 汇总准确率和逐题结果。第 1–3 节完成一次安装和数据准备。第 4、5 节分别是独立的 BF16、INT8 评测流程，可以各自在新的 Bash 会话中执行；每一节内的命令在该会话中按顺序执行。两种服务共用端口 8004，运行下一种前先停止当前服务。
++
++## 系统如何工作
++
++两套 Python 环境分工如下：
++
++| 目录（均在 `$HOME/final_test` 下） | 用途 |
++| --- | --- |
++| `vllm-aarch64-opt/`、`fused_cpp/` | 服务代码和 CPU 内核 |
++| `test/` | 安装 vLLM、fused_cpp，加载模型并提供 HTTP 服务 |
++| `mmlu/.venv/` | 安装 lm-evaluation-harness，读取题目并请求服务 |
++| `mmlu/cais-mmlu/` | 本地 MMLU Parquet 数据 |
++| `mmlu/tasks/mmlu-local/` | 指向本地数据的评测任务配置 |
++| `results/` | 服务日志、评分接口响应、评测结果 |
++
++数据流：本地题目 → lm-eval 构造 5-shot 提示和候选答案 → vLLM Completions 接口返回选项的 token logprobs → lm-eval 评分 → JSON/JSONL。评测器使用服务端 tokenizer，不在 MMLU 环境里加载模型。
++
++本流程固定使用测试机的以下约定：
++
++- Linux AArch64、SVE 256 位；GCC/G++ ≥ 12.3。
++- TP4，每个 worker 使用 NUMA 4/5/6/7 中的一组 40 核：`160-199`、`200-239`、`240-279`、`280-319`。
++- 模型已在 `/mnt/models/DeepSeek-V4-Flash-BF16/` 和 `/mnt/models/DeepSeek-V4-Flash-INT8/`。
++- 服务地址 `http://127.0.0.1:8004`，上下文长度 4096；BF16 与 INT8 依次运行。
++- 评测固定为 5-shot、单请求并发；评测器和数据集固定到下面的提交。
++
++## 1. 安装服务环境
++
++测试机已有系统依赖。重装系统时用这一组命令准备：
++
++```bash
++sudo dnf install -y gcc gcc-c++ jemalloc numactl numactl-devel \
++  cmake ninja-build git git-lfs curl
++gcc --version
++g++ --version
++```
++
++克隆两个交付分支：
++
++```bash
++mkdir -p "$HOME/final_test"
++cd "$HOME/final_test"
++git clone -b dsv4-arm-cpu-v0.28.0 --single-branch \
++  https://github.com/hearth-stone/vllm-aarch64-opt.git
++git clone -b feat/fused_cpp/dsv4_v028_aot_delivery --single-branch \
++  https://github.com/hearth-stone/fused_cpp.git
++
++export VLLM_ROOT="$HOME/final_test/vllm-aarch64-opt"
++export FUSED_CPP_SRC="$HOME/final_test/fused_cpp/src"
++```
++
++安装 uv 并创建服务环境；已有 uv 时跳过前两行：
++
++```bash
++curl -LsSf https://astral.sh/uv/install.sh | sh
++source "$HOME/.local/bin/env"
++uv python install 3.12
++uv venv --python 3.12 "$HOME/final_test/test"
++source "$HOME/final_test/test/bin/activate"
++export VLLM_PYTHON="$HOME/final_test/test/bin/python"
++
++cd "$VLLM_ROOT"
++uv pip install -r requirements/build/cpu.txt --torch-backend cpu \
++  --index-strategy unsafe-best-match \
++  --default-index https://mirrors.aliyun.com/pypi/simple/
++uv pip install -r requirements/cpu.txt --torch-backend cpu \
++  --index-strategy unsafe-best-match \
++  --default-index https://mirrors.aliyun.com/pypi/simple/
++VLLM_TARGET_DEVICE=cpu MAX_JOBS=16 uv pip install -e . --no-build-isolation
++uv pip uninstall torchcodec
++
++cd "$HOME/final_test/fused_cpp"
++FUSED_CPP_SVE_VECTOR_BITS=256 MAX_JOBS=16 \
++  uv pip install -e . --no-build-isolation --no-deps
++uv pip install pytest tblib
++```
++
++移除 `torchcodec` 是因为测试机装入的 wheel 导入时缺少 `libnvrtc.so.13`；这套流程只评测文本。
++
++启动脚本要求传入 `VLLM_ROOT`、`VLLM_PYTHON`、`FUSED_CPP_SRC`。这三个路径在已有的 `codex` 部署和新建的 `final_test` 环境中不同，因此由调用者指定。NUMA、网卡 `eno1`、jemalloc 路径和模型位置已经固定在启动脚本里，无需另行配置。
++
++## 2. 验证代码安装
++
++```bash
++cd "$HOME/final_test/fused_cpp"
++PYTHONPATH="$FUSED_CPP_SRC:$VLLM_ROOT" "$VLLM_PYTHON" -m pytest -q -rs tests/
++
++mkdir -p "$VLLM_ROOT/model_configs/DeepSeek-V4-Flash-BF16"
++cp /mnt/models/DeepSeek-V4-Flash-BF16/config.json \
++  "$VLLM_ROOT/model_configs/DeepSeek-V4-Flash-BF16/config.json"
++cd "$VLLM_ROOT"
++VLLM_TARGET_DEVICE=cpu PYTHONPATH="$FUSED_CPP_SRC:$VLLM_ROOT" \
++  "$VLLM_PYTHON" -m pytest -q -rs \
++  tests/models/test_deepseek_v4_cpu_v028.py \
++  tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
++```
++
++当前交付版实测：fused_cpp 为 `1582 passed, 1 skipped`，vLLM 为 `45 passed`。唯一的 skip 测试“native backend 不可用”时的报错；本机构建已有 native backend，所以跳过。
++
++## 3. 安装 MMLU 环境与数据
++
++MMLU 环境单独创建，不把 lm-eval 装进服务环境。`MMLU_PYTHON` 是创建环境后用于执行命令的 shell 变量，没有预设值。
++
++```bash
++mkdir -p "$HOME/final_test/mmlu"
++cd "$HOME/final_test/mmlu"
++git clone https://github.com/EleutherAI/lm-evaluation-harness.git
++git -C lm-evaluation-harness checkout c1c4bea3777f73e188395264083adcf454913344
++uv venv --python 3.12 .venv
++MMLU_PYTHON="$HOME/final_test/mmlu/.venv/bin/python"
++uv pip install --python "$MMLU_PYTHON" -e './lm-evaluation-harness[api]'
++
++GIT_LFS_SKIP_SMUDGE=1 git clone \
++  https://hf-mirror.com/datasets/cais/mmlu cais-mmlu
++GIT_LFS_SKIP_SMUDGE=1 git -C cais-mmlu checkout \
++  c30699e8356da336a370243923dbaf21066bb9fe
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/download_dataset.py" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --hf-cli "$HOME/final_test/mmlu/.venv/bin/hf"
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/check_dataset.py" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu"
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/prepare_tasks.py" \
++  --harness-dir "$HOME/final_test/mmlu/lm-evaluation-harness" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --task-dir "$HOME/final_test/mmlu/tasks/mmlu-local"
++```
++
++测试机连接 `huggingface.co` 曾超时，所以这里直接使用已验证的镜像。检查应报告 176 个 Parquet 文件，`abstract_algebra` 的 `dev=5`、`test=100`。任务准备脚本将 lm-eval 的 MMLU 配置改为本地数据路径，评测时离线读取。
++
++## 4. BF16 + MMLU
++
++前提是第 1–3 节已完成，端口 8004 空闲。下面重新设置本节所需的环境变量，不依赖安装时或另一种模型评测时的 shell 状态；无需激活虚拟环境。启动脚本自动完成 MoE 校准，不需要手动准备 profile。
++
++```bash
++export VLLM_ROOT="$HOME/final_test/vllm-aarch64-opt"
++export VLLM_PYTHON="$HOME/final_test/test/bin/python"
++export FUSED_CPP_SRC="$HOME/final_test/fused_cpp/src"
++MMLU_PYTHON="$HOME/final_test/mmlu/.venv/bin/python"
++model_id=dsv4-flash-bf16
++run_dir="$HOME/final_test/results/bf16-$(date -u +%Y%m%dT%H%M%SZ)"
++
++mkdir -p "$run_dir"
++nohup bash "$VLLM_ROOT/run_numa_4567_bf16_autocalib.sh" \
++  --served-model-name "$model_id" \
++  --enable-tokenizer-info-endpoint --no-enable-prefix-caching \
++  > "$run_dir/server.log" 2>&1 < /dev/null &
++echo $! > "$run_dir/server.pid"
++tail -f "$run_dir/server.log"
++```
++
++模型加载和权重准备需要数分钟。看到 `Application startup complete` 后按 Ctrl+C 退出日志查看，服务继续运行。检查评分接口：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/check_api.py" \
++  --model "$model_id" --output-dir "$run_dir"
++```
++
++成功时打印 `Serving: dsv4-flash-bf16; prompt logprobs: 33 tokens`。然后运行 `abstract_algebra` 的两题 smoke：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/run_eval.py" \
++  --lm-eval "$HOME/final_test/mmlu/.venv/bin/lm-eval" \
++  --harness-dir "$HOME/final_test/mmlu/lm-evaluation-harness" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --task-dir "$HOME/final_test/mmlu/tasks/mmlu-local" \
++  --model "$model_id" --output-dir "$run_dir" --mode smoke
++```
++
++smoke 通过后运行完整 MMLU：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/run_eval.py" \
++  --lm-eval "$HOME/final_test/mmlu/.venv/bin/lm-eval" \
++  --harness-dir "$HOME/final_test/mmlu/lm-evaluation-harness" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --task-dir "$HOME/final_test/mmlu/tasks/mmlu-local" \
++  --model "$model_id" --output-dir "$run_dir" --mode full
++```
++
++结果保存在本节的 `run_dir`。评测完成后停止服务；只运行 smoke 时也用这组命令停止：
++
++```bash
++kill "$(cat "$run_dir/server.pid")"
++while kill -0 "$(cat "$run_dir/server.pid")" 2>/dev/null; do sleep 1; done
++```
++
++## 5. W8A8 INT8 + MMLU
++
++前提是第 1–3 节已完成，端口 8004 空闲。下面重新设置本节所需的环境变量，不依赖安装时或另一种模型评测时的 shell 状态；无需激活虚拟环境。启动脚本自动完成 MoE 校准，不需要手动准备 profile。
++
++```bash
++export VLLM_ROOT="$HOME/final_test/vllm-aarch64-opt"
++export VLLM_PYTHON="$HOME/final_test/test/bin/python"
++export FUSED_CPP_SRC="$HOME/final_test/fused_cpp/src"
++MMLU_PYTHON="$HOME/final_test/mmlu/.venv/bin/python"
++model_id=dsv4-flash-int8
++run_dir="$HOME/final_test/results/int8-$(date -u +%Y%m%dT%H%M%SZ)"
++
++mkdir -p "$run_dir"
++nohup bash "$VLLM_ROOT/run_numa_4567_w8a8_autocalib.sh" \
++  --served-model-name "$model_id" \
++  --enable-tokenizer-info-endpoint --no-enable-prefix-caching \
++  > "$run_dir/server.log" 2>&1 < /dev/null &
++echo $! > "$run_dir/server.pid"
++tail -f "$run_dir/server.log"
++```
++
++模型加载和权重准备需要数分钟。看到 `Application startup complete` 后按 Ctrl+C 退出日志查看，服务继续运行。检查评分接口：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/check_api.py" \
++  --model "$model_id" --output-dir "$run_dir"
++```
++
++成功时打印 `Serving: dsv4-flash-int8; prompt logprobs: 33 tokens`。然后运行 `abstract_algebra` 的两题 smoke：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/run_eval.py" \
++  --lm-eval "$HOME/final_test/mmlu/.venv/bin/lm-eval" \
++  --harness-dir "$HOME/final_test/mmlu/lm-evaluation-harness" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --task-dir "$HOME/final_test/mmlu/tasks/mmlu-local" \
++  --model "$model_id" --output-dir "$run_dir" --mode smoke
++```
++
++smoke 通过后运行完整 MMLU：
++
++```bash
++"$MMLU_PYTHON" "$VLLM_ROOT/scripts/mmlu/run_eval.py" \
++  --lm-eval "$HOME/final_test/mmlu/.venv/bin/lm-eval" \
++  --harness-dir "$HOME/final_test/mmlu/lm-evaluation-harness" \
++  --dataset-dir "$HOME/final_test/mmlu/cais-mmlu" \
++  --task-dir "$HOME/final_test/mmlu/tasks/mmlu-local" \
++  --model "$model_id" --output-dir "$run_dir" --mode full
++```
++
++结果保存在本节的 `run_dir`。评测完成后停止服务；只运行 smoke 时也用这组命令停止：
++
++```bash
++kill "$(cat "$run_dir/server.pid")"
++while kill -0 "$(cat "$run_dir/server.pid")" 2>/dev/null; do sleep 1; done
++```
++
++## 6. 查看结果
++
++结果都保存在本次 `run_dir`：
++
++| 文件 | 内容 |
++| --- | --- |
++| `smoke/<模型名>/results_*.json`、`full/<模型名>/results_*.json` | 汇总和各学科准确率，指标为 `acc,none` |
++| 同目录的 `samples_*.jsonl` | 逐题答案、选项得分和正确性 |
++| `smoke.log`、`full.log` | 评测过程日志 |
++| `server.log`、`server.pid` | 服务日志和进程号 |
++| `models.json`、`tokenizer-info.json`、`completion-smoke.json` | 评分接口检查的原始响应 |
++| `harness.commit`、`dataset.commit` | 本次评测器和数据集版本 |
++
++### 从已保存的文件读取分数
++
++不需要启动服务，也不需要重新发送请求。在新 Bash 会话中执行下面的命令；示例读取机器上已保存的 BF16 smoke 结果：
++
++```bash
++results_dir="$HOME/final_test/results/autocalib-bf16-20260929/smoke/dsv4-flash-bf16"
++"$HOME/final_test/mmlu/.venv/bin/python" - "$results_dir" <<'PY'
++import json
++import sys
++from pathlib import Path
++
++for path in sorted(Path(sys.argv[1]).glob("results_*.json")):
++    data = json.loads(path.read_text())
++    print(f"\n文件：{path}")
++    for task, metrics in data["results"].items():
++        if "acc,none" in metrics:
++            accuracy = metrics["acc,none"]
++            print(f"{task}: {accuracy:.6f} ({accuracy:.2%})")
++PY
++```
++
++示例输出为 `mmlu_abstract_algebra: 1.000000 (100.00%)`，对应这次 smoke 的两题全部答对。JSON 中 `n-samples.mmlu_abstract_algebra.effective` 为 `2`，是实际评测题数。
++
++读取自己的完整测试时，将 `results_dir` 改为本次结果目录下的 `full/dsv4-flash-bf16` 或 `full/dsv4-flash-int8`；读取 INT8 smoke 时使用 `smoke/dsv4-flash-int8`。目录中有多次评测文件时，命令会分别打印文件名和分数。
++
++- `acc,none` 是准确率，`0.75` 表示 `75%`。
++- 完整测试看 `mmlu` 行的汇总分数；`mmlu_abstract_algebra` 等行是各学科分数。
++- smoke 只跑 abstract algebra 的两题，其 `100%` 不能作为完整 MMLU 分数，也不能用于比较 BF16 和 INT8 的精度。
++
++## 实测记录与常见问题
++
++自动校准交付版：vLLM `b7c95b73d4`，fused_cpp `de5a940`。两种模型都使用上面的启动脚本、NUMA 4–7，未传入 planner profile；接口检查和 5-shot 两题 smoke 均通过。完整 MMLU 尚未运行。
++
++| 模型 | 两题 smoke | 已保存的结果目录 |
++| --- | --- | --- |
++| BF16 | 2/2 | `/home/zhangxu/final_test/results/autocalib-bf16-20260929/` |
++| W8A8 INT8 | 2/2 | `/home/zhangxu/final_test/results/autocalib-int8-20260929/` |
++
++| 问题 | 处理 |
++| --- | --- |
++| 服务导入报缺少 `libnvrtc.so.13` | 在服务环境中运行 `uv pip uninstall --python "$VLLM_PYTHON" torchcodec` |
++| 数据检查报告仍是 Git LFS 指针 | 重跑第 3 节的 `download_dataset.py`，再运行 `check_dataset.py` |
++| 导入到旧 vLLM/fused_cpp，或调用了错误的 Python | 核对启动脚本的三个路径；服务用 `test/bin/python`，评测用 `mmlu/.venv/bin/python` |
++| shared MLP 的三个用例因不足 8 核而跳过 | 旧 W8A8 内核会污染调用线程 affinity；更新到 `de5a940` 或之后的提交，并重新安装 fused_cpp |
++
++接手时注意：两题 smoke 只验证流程；BF16/INT8 精度比较需要完整结果和相同数据版本。服务和评测器的上下文长度都是 4096，若完整评测日志出现截断，不能将结果作为未截断的 5-shot 精度使用。
+diff --git a/DEEPSEEK_V4_CPU_PERF.md b/DEEPSEEK_V4_CPU_PERF.md
+new file mode 100644
+index 000000000..c99dd435f
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_PERF.md
+@@ -0,0 +1,34 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# 已启动 API 的 CPU 性能测试
++
++在 `arm-codex-internal` 上执行，API 已启动。脚本只使用 Python 标准库，不加载模型。
++
++使用已有中文 2K 数据集：精确 2048 个输入 token，预热 1 次，正式请求 20 次，串行运行，每次完成后等待 10 秒再发送下一次（预热后也等待 10 秒）。默认输出 1 个 token，适合比较 prefill 延迟。
++
++```bash
++VLLM_ROOT="$HOME/final_test/vllm-aarch64-opt"
++VLLM_PYTHON="$HOME/final_test/test/bin/python"
++
++# 查看服务的模型 ID；下面 --model 必须与返回的 id 一致。
++curl -s http://127.0.0.1:8004/v1/models
++
++"$VLLM_PYTHON" "$VLLM_ROOT/scripts/benchmark_cpu_api.py" \
++  --base-url http://127.0.0.1:8004 \
++  --model dsv4-flash-bf16 \
++  --cases /mnt/models/.cache/zhangxu/benchmarks/fused-attn80-continuous30-20260821/cases31.jsonl \
++  --output-dir "$HOME/final_test/results/perf-bf16-$(date -u +%Y%m%dT%H%M%SZ)"
++```
++
++INT8 使用相同命令，将模型 ID 改为实际的 INT8 ID，输出目录改为 `perf-int8-...`。其他端口修改 `--base-url`。
++
++结果目录：
++
++- `summary.json`：正式请求的平均、中位数、P95 延迟及输入 tokens/s。
++- `requests.jsonl`：每次请求的延迟、实际输入/输出 token 数和完整响应。
++- `warmup.json`：预热结果，不计入汇总。
++- `config.json`：本次参数与数据集路径。
++
++延迟从发送请求前计时到完整响应读取结束，包含 HTTP、排队和输出生成。输入 tokens/s 为总输入 token 数除以正式请求耗时之和，不包含 10 秒等待时间，不等同于服务总吞吐。非流式请求不报告 TTFT 或 TPOT。
++
++比较 BF16/INT8 时使用同一数据集、输出长度和服务配置；服务开启 prefix caching 会影响 prefill 结果，比较时两边均关闭。需要测更长输出可添加 `--max-tokens 128`，此时延迟包含 decode；`ignore_eos=true` 固定请求输出长度。
+diff --git a/DEEPSEEK_V4_CPU_PR55355_INTERFACES.md b/DEEPSEEK_V4_CPU_PR55355_INTERFACES.md
+new file mode 100644
+index 000000000..0676369d9
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_PR55355_INTERFACES.md
+@@ -0,0 +1,247 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# ARM CPU 实现与 PR #55355 的接口差异
++
++比较日期：2026-09-07。
++
++- 本地：`dsv4-arm-cpu-v0.28.0`，HEAD `31e4e4e3df`，包含当前未提交改动。
++- PR：[#55355](https://github.com/vllm-project/vllm/pull/55355)，固定 head
++  `7c10d5e680a4f69293306829f3777ea6e4599402`，仍为 Draft。
++- 方法：检查本地当前源码、PR diff 以及该 head 的 attention 基类、CPU MoE
++  完整源码。没有合并分支或执行两套后端的运行时互换测试。
++
++本文的“不兼容”指直接替换会缺字段、使用错误布局或改变计算职责；
++不意味着任一后端在自己的完整调用链中必然有错。
++
++## 总体判断
++
++外层模型/attention forward 和 modular experts 的接口已经接近，不需要
++重新设计全部 ARM kernel。真正需要协调的是 cache 表示、metadata、indexer
++返回值、shared expert 归属、mHC 融合边界及权重后处理顺序。
++
++优先级：P0 为直接互换前必须解决；P1 为共享模型框架前需要明确；P2 为
++能力范围差异，不必阻止第一版不使用该能力的贡献。
++
++## 差异清单
++
++### P0：主 attention / SWA / indexer cache 布局不同
++
++本地 `cpu/attention.py`：
++
++- SWA cache、主压缩 cache 和 indexer K cache 使用 BF16。
++- cache 通过 `[block, offset, feature]` 寻址，支持 page padding。
++- `get_kv_cache_spec()` 使用 BF16 dtype；本地 sparse backend 只声明
++  `supported_kv_cache_dtypes = ["auto"]`。
++
++PR `cpu/cpu_sparse.py::_fused_qnorm_rope_kv_insert()`：
++
++- 明确断言 SWA cache 为 `torch.uint8`，只支持 `fp8_ds_mla`。
++- 主 attention 的 packed cache 包含 FP8 数据、scale 与 BF16 RoPE 部分。
++- indexer 基类使用 packed uint8 K cache；FP8 路径包含 128 个数据字节和
++  4 个 FP32 scale 字节，而非 128 个 BF16 元素。
++- `forward_mqa()` 将 paged cache 展平为 2D 并交给 C++ kernel。
++
++后果：你的 cache 不能直接传给 PR kernel；其 uint8 cache 也不能直接由
++你的 BF16 gather/attention 代码读取。修改 dtype 标记或函数名无法解决。
++FP8 cache 还会改变数值路径，性能/精度对照必须记录 cache 格式。
++
++建议：共同接口显式表达 cache layout/capability，保留独立 backend 和
++KVCacheSpec。第一版 ARM 不必为了共用模型而强制改为 FP8 cache，也不应
++每 token 转换整个 cache 来假装兼容。
++
++### P0：metadata 类型与字段契约不同
++
++本地：`cpu/sparse_mla.py` 定义自己的
++`DeepseekV4CPUSparseMLAMetadata`、`DeepseekV4CPUSWAMetadata` 和
++`DeepseekV4CPUCompressorMetadata`。主 sparse metadata 明确携带
++`req_id_per_token`、`storage_block_size`、C4 prefill ranges、C128 top-k。
++
++PR：`cpu/cpu_mla.py` 继承共享 sparse MLA/indexer/SWA builders，使用
++`DeepseekV4FlashMLAMetadata`、`DeepseekSparseSWAMetadata`；compressor
++还会断言 `isinstance(state_metadata, CompressorMetadata)`。
++其 attention 从 SWA metadata 读取 `token_to_req_indices`，压缩 cache
++寻址使用 `flashmla_metadata.block_size // compress_ratio`。
++
++PR CPU builder 刻意不生成 C128 top-k metadata，由 `forward_mqa()` 根据
++positions 计算；本地 fused sparse 路径使用本地 metadata 提供的数据。
++
++后果：即使字段形状接近，也不能交叉使用 builder 和 consumer；可能直接
++缺字段/类型断言失败，或因 logical block 与 storage block 混用而读错 cache。
++两种 block-size 表达方式未必数值不同，但适配时必须验证单位关系。
++
++建议：先对齐逻辑 token/物理 slot/压缩 block 的定义，再适配各自 builder；
++不要通过去掉 assert 或简单字段重命名绕过。
++
++### P0：indexer 的返回值和计算职责不同
++
++本地 `DeepseekV4CPUIndexer.forward(...) -> Tensor`：
++完成 compressor、query 投影、打分和 top-k，直接返回 `[T, topk]` 的
++请求内压缩索引。attention 把该结果传给后续候选收集/稀疏计算。
++
++PR 同名类的 `forward(..., qr_scale=None) -> (q, q_scale, weights)`：
++一般返回 query 和 weights，后续 `indexer_op` 才写共享
++`topk_indices_buffer`；短上下文分支直接填 buffer 并返回三个 None。
++
++后果：替换类会让调用方将索引 Tensor 当成 tuple，或将 query tuple 当成
++top-k；即使改了签名，也会漏算/重复算 indexer。
++
++建议：明确公共边界选在“query preparation”还是“完整 indexer”；若保留
++ARM 完整 indexer，需要在 adapter 中写公共 top-k buffer，并跳过重复打分。
++
++### P0：shared expert 归属与权重所有权不同
++
++本地：
++
++- `FusedMoEFactory(shared_experts=None)`。
++- 将 MLP 放到 `routed_experts._dsv4_shared_experts`，供 ARM 后端联合准备。
++- `FusedCppArmExperts.fuses_shared_experts = True`，输出已包含 routed+shared。
++- 后处理会释放 routed 权重及 shared MLP 原始权重。
++- 未融合时由模型自行加 shared MLP，其 down projection 使用默认 reduction。
++
++PR：
++
++- 当前 `is_fused_shared_expert_enabled = False`。
++- `shared_experts=self.shared_experts` 传给 factory/runner。
++- shared MLP 的 `reduce_results=False`，计算组合和 reduction 交给既有
++  MoE 执行链，不由模型 forward 再加一次。
++
++后果：把 ARM backend 直接放进 PR 模型，会缺少 `_dsv4_shared_experts`
++而失败；若只补属性，runner 仍可能重复执行 shared expert，或读取已被
++ARM prepare 释放的空权重。还需确认 TP reduction 不重复、不遗漏。
++
++建议：将“后端融合 shared expert”的能力与权重所有权显式传给 factory/
++runner；或者首版 ARM 只处理 routed experts，随后独立接回联合融合。
++保留融合时需要共同接口，不能只靠私有属性旁路。
++
++### P0：全零 hash table 回退语义与 PR router 冲突
++
++本地 `disable_placeholder_hash_routing()` 将全零表解释为 placeholder，
++清除 router 的 `_hash_indices_table`，改走 score routing。
++hash 层本身没有 `e_score_correction_bias`。
++
++PR `CPURouter._compute_routing()` 对 sqrt-softplus 分支断言 hash table
++或 correction bias 至少有一个；不提供两者皆 None 的分支，并使用
++`hash_topk_cpu` / `biased_topk_cpu` 专用算子。
++
++后果：将本地全零表回退原样带到 PR router，会触发断言。直接沿用 PR
++行为则继续使用全零表，改变本地 checkpoint 的 expert 选择。
++
++建议：先核实实际 checkpoint 中全零表是否确为 placeholder，再明确模型
++策略及无 bias score-routing 接口。不能把这一模型语义差异当成普通重命名。
++
++两边 GateLinear 都声明 FP32 输出，但本地额外强制/请求 fused_cpp 的
++BF16 GEMM→FP32 路径。相同输出 dtype 不证明计算与舍入等价，需要比较
++router logits 和实际 top-k。
++
++### P1：mHC 融合边界、参数和 decoder 输入不同
++
++本地：`cpu/mhc.py` 接受 prepared weight，融合 mHC pre/post-pre 与紧接的
++RMSNorm；末尾还融合 post+head+RMSNorm。decoder 的 `_pre()` 在需要时
++扩展残差流，第一层可从 `[T,H]` 输入开始。
++
++PR：通过 `MHCPreOp`、`MHCPostOp`、`HCHeadOp` 分发；CPU wrapper 使用
++原始权重。decoder 在 mHC 之后单独调用 `attn_norm` / `ffn_norm`，head
++之后单独调用 `self.norm`。模型入口先将 embedding 扩展为 `[T,hc_mult,H]`。
++
++具体参数差异：本地参考函数使用一个 `hc_eps`；PR wrapper 暴露
++`hc_pre_eps` 和 `hc_sinkhorn_eps`，当前 CPU 实现要求二者相等，并要求
++post multiplier 为 2.0。完整 `mhc_pre` 返回顺序都是
++`(post_mix, comb_mix, layer_input)`，这部分无需重排；PR decoder 的
++`hc_pre` helper 另行重排成 `(layer_input, post_mix, res_mix)`。
++
++后果：直接将已融合 RMSNorm 的 ARM 函数注册为普通 MHCPreOp，会被模型
++再次归一化；只替换第一层 decoder 还可能传错残差维度。prepared weight
++也不能当作原始 Tensor 传给现有 wrapper。
++
++建议：保留普通 mHC 算子契约；要保留 ARM 跨算子融合，则增加明确的
++fused mHC+norm 路径及 capability，让调用方跳过对应 norm。
++
++### P0：权重后处理顺序和布局不同
++
++本地 attention 将多个 projection 标记为 `_cpu_keep_raw_weight` /
++`_cpu_fused_cpp_joint_int8_owned`；deferred/model post-load 联合准备输入、
++post、WO_A 等权重，strict 时才释放不再需要的原始张量。
++
++PR 在 attention 构造时包装 `wo_a.quant_method.process_weights_after_loading`：
++先反量化为 BF16、调用 `convert_weight_packed`，保存 `_wo_a_packed`，随后
++执行原 hook 并释放原 weight/scale。输出阶段由 `bmm_cpu` 消费该 packed
++对象。本地则使用 fused inverse-RoPE+WO_A 对象或原始 WO_A。
++
++后果：PR 的 hook 若先执行，ARM 联合 prepare 可能只能看到空权重；若直接
++复用 `_wo_a_packed`，其布局并不满足 ARM prepare 的原始 `[N,K]` 契约。
++
++本地另有 `cpu_fp8_to_int8` 流式转换、TP 预切片标记以及
++`VLLM_CPU_MOE_PREPACKED_DIR` 触发的 expert 权重跳读；这些不是 PR 原有
++加载接口的一部分，必须单独迁移或禁用，不可默认兼容。
++
++建议：每个 projection 的 prepare/release 只能由一个后端拥有；在原权重
++被消费/释放之前完成选择，将转换及磁盘 prepack 作为独立能力验证。
++
++### P1：torch.compile 与有状态 attention 的边界不同
++
++本地 attention.forward 直接调用 Python `_forward_impl`，后者读写
++forward context 中的 cache，并有依赖 metadata 的分支。
++
++PR 使用注册的 `torch.ops.vllm.deepseek_v4_cpu_prepare_and_attn` opaque
++边界，把 cache mutation 和输出投影一并包住。其注释明确说明：避免 CPU
++`DYNAMO_TRACE_ONCE` 在 warmup metadata 为 None 时固化分支、消除真实计算。
++PR 模型也有 `support_torch_compile` 装饰。
++
++后果：eager 下能运行的 ARM Python 路径，不保证放进 PR 编译模型后仍正确。
++
++建议：第一版明确使用经验证的 eager 设置；若接入 PR 编译路径，保留
++有状态算子的边界并检查 fake implementation、输出形状与 warmup 后行为。
++
++### P2：MTP 能力差异
++
++本地 `cpu/mtp.py` 有完整的 predictor/权重加载实现，并有 MTP 专用权重
++处理。PR 的同名入口 `DeepSeekV4MTP` 是直接抛出 NotImplementedError 的
++占位类；它不提供可直接替换的 CPU MTP 实现。
++
++建议：保留独立能力/后续 PR。不要用 PR 的文件覆盖本地后仍声称支持 MTP。
++
++## 已接近兼容的部分
++
++- `DeepseekV4ForCausalLM.forward(input_ids, positions, intermediate_tensors,
++  inputs_embeds)`、`compute_logits`、`load_weights` 等外层入口相近。
++- attention 外层 `forward(positions, hidden_states, llama_4_scaling=None)`
++  相近；差异主要在内部状态和后端依赖。
++- 本地 `FusedCppArmExperts` 与 PR `CPUUnquantizedExperts` 都使用 modular
++  experts：`apply(output, hidden_states, w1, w2, topk_weights, topk_ids, ...)`
++  的参数顺序相同，并使用 `TopKWeightAndReduceNoOP`。因此 routed experts
++  是较好的适配切入点；shared 融合与权重生命周期仍须处理。
++- BF16 MoE 输入、FP32 router logits 的目标一致，但不是数值等价证明。
++
++## 建议讨论顺序
++
++1. CPU cache layout 是否允许按后端选择 BF16 与 packed FP8；builder 和
++   consumer 如何绑定，避免强制统一内部表示。
++2. modular MoE 如何声明 routed+shared 融合，明确输出和 TP reduction 归属。
++3. mHC 是否允许跨 norm 融合，以及原始/prepared 权重的生命周期。
++4. 确定 indexer 公共边界后再适配 metadata；将 hash placeholder 策略作为
++   明确的 checkpoint 兼容问题讨论。
++5. 在共同模型上先验证 BF16 eager 的真实 prefill/decode；compile、量化、
++   prepack 和 MTP 分别验收。
++
++不建议整文件替换 `cpu/model.py` 后修到能 import 就认定兼容；这里多个
++问题即使 Python 签名能对上，仍会改变实际计算。
++
++## 源码定位
++
++本地：
++
++- [attention/cache/indexer](vllm/models/deepseek_v4/cpu/attention.py)
++- [metadata/builders](vllm/models/deepseek_v4/cpu/sparse_mla.py)
++- [model/MoE/decoder](vllm/models/deepseek_v4/cpu/model.py)
++- [mHC adapters](vllm/models/deepseek_v4/cpu/mhc.py)
++- [ARM modular experts](vllm/model_executor/layers/fused_moe/experts/fused_cpp_cpu_moe.py)
++
++PR 固定版本：
++
++- [attention/indexer](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/models/deepseek_v4/cpu/cpu_sparse.py)
++- [metadata builders](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/models/deepseek_v4/cpu/cpu_mla.py)
++- [compressor](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/models/deepseek_v4/cpu/cpu_compressor.py)
++- [model](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/models/deepseek_v4/cpu/model.py)
++- [CPU router](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/model_executor/layers/fused_moe/router/cpu_router.py)
++- [CPU mHC](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/model_executor/kernels/mhc/cpu.py)
++- [CPU MTP stub](https://github.com/vllm-project/vllm/blob/7c10d5e680a4f69293306829f3777ea6e4599402/vllm/models/deepseek_v4/cpu/mtp.py)
+diff --git a/DEEPSEEK_V4_CPU_TORCH_AUDIT.md b/DEEPSEEK_V4_CPU_TORCH_AUDIT.md
+new file mode 100644
+index 000000000..5275c202c
+--- /dev/null
++++ b/DEEPSEEK_V4_CPU_TORCH_AUDIT.md
+@@ -0,0 +1,93 @@
++<!-- Copyright (c) 2026 Huawei Technologies Co., Ltd. -->
++
++# DeepSeek V4 ARM CPU Torch fallback 审计
++
++审计日期：2026-09-07。基于 `dsv4-arm-cpu-v0.28.0` 的
++`31e4e4e3df` 及当前工作区改动。本文是本地实现审计，不是已完成的
++ARM 真实权重端到端验证，也不是上游 PR 的就绪声明。
++
++## 结论与基线范围
++
++当前有较完整的 attention、indexer、compressor 和 mHC Torch 参考代码，
++但尚不存在一个能保证整个 DeepSeek V4 模型走 Torch 的显式模式。
++`VLLM_CPU_FUSED_CPP_STRICT=0` 仅允许 fallback，仍会优先准备和使用
++`fused_cpp`；普通 CPU MoE fallback 也依赖自定义 kernel。
++
++建议第一版参考模式使用 BF16 权重、现有 ARM 可用的 vLLM 调度及通信，
++将模型特有计算切换为 Torch；先验证 prefill/decode，暂不以量化或 MTP
++作为首版验收条件。已有实验文档记录了 BF16 模型，但本次未连接服务器
++核实权重可用性、内存余量或运行结果。TP 取决于实际模型内存需求。
++
++## 路径清单
++
++| 模块 | 已有实现与入口 | 缺口或处理要求 |
++| --- | --- | --- |
++| 模型与 metadata | `cpu/model.py`、`cpu/sparse_mla.py`，Torch slot mapping、CPU cache specs | 可复用；需真实调度下覆盖分块 prefill、decode、多个请求和分页边界 |
++| attention 输入 | `attention.py::_input_projections`、`_prepare_q_kv`，Torch RMSNorm/RoPE/cache write | `process_weights_after_loading` 会尝试 fused 权重准备；显式模式必须在准备前分流 |
++| compressor | `ops.py::save_compressor_states`、`compress_and_store` | 本次修复 cache 未写回；仍需 C4 overlap、C128 和跨 prefill/decode 的数值测试 |
++| indexer | `attention.py::DeepseekV4CPUIndexer.forward`，逐 token、逐 head 的 Torch 打分和 top-k | 有参考实现；需验证压缩 cache 与 causal 可见范围，不应以性能作为首版通过条件 |
++| sparse MLA | `ops.py::sparse_mla_reference`，Torch 打分、sink 分母和加权求和 | `_run_fused_prefill`、`_run_fused_sparse` 会先尝试 fused；需要明确旁路 |
++| 输出投影 | `attention.py::_o_proj`，Torch inverse RoPE 和 grouped einsum | 依赖原始 `wo_a` 权重；`wo_b` 仍有 fused linear/INT8 路径 |
++| mHC | `mhc.py::mhc_pre`、`mhc_post`、`mhc_fused_post_pre`、`hc_head` | 参考公式已存在；post-load 仍自动尝试 fused mHC，需显式禁止准备 |
++| 普通 linear | `layers/utils.py::dispatch_cpu_unquantized_gemm` 最终可回退 `F.linear` | 自动 dispatch 不保证 Torch；部分投影标记要求/启用 fused，需限定模型范围的选择机制 |
++| router logits | `cpu/model.py::_configure_cpu_router_gate` 标记 fused BF16 GEMM、FP32 输出 | 需定义 Torch 的乘法/累加/输出精度；简单 BF16 输出再转 FP32 不能当作等价实现 |
++| sqrt-softplus/hash 路由 | `_custom_ops.py::topk_hash_softplus_sqrt` 已有 CPU Torch fallback | 目前以扩展符号是否存在作为条件；显式模式需保证选择 Torch，并验证 hash、bias、scaling 和无效 token |
++| BF16 routed MoE | `oracle/unquantized.py` 在 ARM 优先 fused_cpp，再 CPU；`CPUUnquantizedExperts` 调用 prepack 和 `cpu_fused_moe` | 没有完整 Torch experts 执行后端；应优先复用 modular router，再接 Torch experts，避免重写模型层路由 |
++| shared experts | `cpu/model.py::DeepseekV4MLP`，模型检测 kernel 是否融合 shared experts | Torch routed backend 不融合 shared 时必须保留单独执行，并验证缩放及 TP reduction 次数 |
++| INT8 linear/MoE | `scaled_mm/cpu.py`、`fused_cpp_cpu_moe.py` | joint-owned INT8 linear 跳过普通后处理，依赖后续 fused prepare；不能仅禁止 fused 就声明支持 W8A8 |
++| FP8/FP4 权重 | `fp8_requant.py` 有分块 FP8 转 INT8/BF16 工具，模型按量化配置加载 | 不等于官方所有混合精度权重均有 Torch 执行路径；需另行确定转换范围、scale 布局及内存需求 |
++| loader/prepack | `default_loader.py` 依据 `VLLM_CPU_MOE_PREPACKED_DIR` 跳过原始 expert 权重和 scale | Torch 模式不能使用 fused prepack 代替原始权重，需提前拒绝冲突配置 |
++| MTP | `cpu/mtp.py` 使用 CPU decoder | 继承上述依赖；作为后续独立验收项 |
++
++上表 `cpu/` 简写为 `vllm/models/deepseek_v4/cpu/`；
++`layers/` 为 `vllm/model_executor/layers/`。
++
++## 本次修复
++
++`save_compressor_states` 对 `state_cache[blocks, offsets]` 进行高级索引，
++得到的是副本。原代码只修改这个副本，后续 compression 读取不到写入的
++KV 和加上 APE 的 scores。现已显式写回原始 cache。
++
++在已有 `tests/models/test_deepseek_v4_cpu_v028.py` 中增加一个行为测试：
++验证非连续、带 page padding 的 cache 实际发生写入，负 slot 被忽略，
++未使用的存储和 padding 保持原值。
++
++测试设计：模块负责持久化 compressor state；输入是 KV、scores、APE、
++位置和物理 slot，输出是原地更新的 cache；防止高级索引副本写入丢失；
++最小验证层级为单元测试，无需加载模型。
++
++已在本机 `.venv`（Python 3.12、Torch 2.13.0）验证：
++
++- 修改前原有套件：24 passed。
++- 新回归测试在修复前：1 failed，8 个应写入元素均不匹配。
++- 修复后完整套件：25 passed，14 warnings。
++- `git diff --check`：通过。
++
++运行命令：
++
++```bash
++.venv/bin/python -m pytest tests/models/test_deepseek_v4_cpu_v028.py -q --disable-warnings
++```
++
++这些结果只证明已有局部测试及本次 cache 修复通过，不证明模型精度、
++ARM Linux 端到端执行或性能达标。由于修复影响模型计算，正式 PR 前必须
++运行真实模型评测。
++
++## 补齐顺序与通过条件
++
++1. 确认第一版权重格式。推荐已有 BF16 checkpoint；核对实际配置中是否
++   仍含量化子模块，不能只看目录名。
++2. 增加限定 DeepSeek V4 CPU 的显式 Torch 模式，配置检查应发生在加载
++   权重之前；拒绝 strict、fused prepack 和暂未支持的量化组合。
++3. 旁路 attention、mHC 和 linear 的 fused 准备，保留原始权重；在
++   `fused_cpp` 已安装时也必须保持 Torch 行为，并记录实际后端。
++4. 补充 BF16 Torch modular experts，复用已有 router；按 expert/token
++   分块，避免展开为全部 token × top-k × 权重的巨大临时张量。
++5. 覆盖 router FP32 语义、SwiGLU clamp、routed/shared scaling、hash
++   路由、TP reduction、空 token 和 padding；通过模块级数值测试。
++6. 在目标 ARM Linux 环境验证真实权重加载、prefill、decode 和连续生成，
++   再运行模型评测。保存命令、模型 revision、代码版本和原始结果。
++
++完成第 6 项前，不能将此分支描述为“纯 Torch ARM 已跑通”。
++后续上游工作与 PR #55355 协调共同 CPU 模型和算子接口，避免重复提交
++整套 CPU 模型骨架：<https://github.com/vllm-project/vllm/pull/55355。>

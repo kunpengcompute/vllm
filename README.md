@@ -2,6 +2,7 @@
 
 ## 最新消息
 
+- [2026.11]：面向鲲鹏950/920B Pro处理器，发布 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），详见[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)。
 - [2026.06.30]：面向鲲鹏920新型号处理器，发布针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
 
 ## 项目介绍
@@ -20,8 +21,15 @@ vllm-ops/
 │   ├── 0005-vllm_0.11.0-refactor-extract_all_gather_for_cuda_graph.patch  
 │   ├── 0006-vllm_0.11.0-optimize-reduce_numpy_split_operations.patch                
 │   └── 0007-vllm_metax_0.11.0-dev-move_compute_to_gpu.patch
+│   ├── 0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch                 # DeepSeek V4 CPU 平台与模型路径
+│   ├── 0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch                    # DSv4 CPU MoE/量化集成
+│   ├── 0010-vllm_0.28.0-dsv4-cpu-tests.patch                              # DSv4 CPU 测试
+│   ├── 0011-vllm_0.28.0-dsv4-cpu-scripts-and-tools.patch                  # DSv4 CPU 启动/验收/性能脚本
+│   ├── 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch        # DSv4 CPU profile/配置
+│   └── 0013-vllm_0.28.0-dsv4-cpu-docs.patch                               # DSv4 CPU 设计与验证文档
 ├── docs
 |   └── zh                                                                    # 中文文档目录
+│      ├── dsv4_cpu_prefill_opt.md                                            # DSv4 CPU Prefill 优化说明
 │      ├── feature_introduction.md                                            # 特性说明文档
 │      ├── menu_vllm_ops.md                                                   # 文档指南
 │      ├── release_notes.md                                                   # 每个发布版本的基础信息和特性更新信息
