@@ -25,7 +25,7 @@
 | 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch | 调优 profile、benchmark 数据集说明与模型配置 |
 | 0013-vllm_0.28.0-dsv4-cpu-docs.patch | DSv4 CPU 设计与验证文档 |
 
-注：`vllm/model_executor/layers/fused_moe/experts/fused_cpp_cpu_moe.py`（fused_cpp 集成层）与 `vllm/models/deepseek_v4/cpu/sparse_mla.py`（Sparse MLA）为两个独立高价值变更，单独提交便于评审。
+注：`vllm/model_executor/layers/fused_moe/experts/fused_cpp_cpu_moe.py`（fused_cpp 集成层）与 `vllm/models/deepseek_v4/cpu/sparse_mla.py`（Sparse MLA）两个模块单独提交。
 
 ## 使用方法
 
