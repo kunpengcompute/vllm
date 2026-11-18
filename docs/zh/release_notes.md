@@ -53,7 +53,7 @@ vLLM-ops是针对鲲鹏920新型号处理作为机头搭载沐曦曦云C500 GPU�
 
 ### 更新说明
 
-vLLM-ops针对鲲鹏950 / 920B Pro处理器提供DeepSeek V4模型纯CPU Prefill推理优化。本版本与社区版vLLM 0.28.0配套，兼容openEuler 24.03 LTS SP1。
+本补丁合集面向950 / 920B Pro服务器，提供DeepSeek V4模型纯CPU Prefill推理优化。本版本与社区版vLLM 0.28.0配套，兼容openEuler 24.03 LTS SP1。
 
 新增：DeepSeek V4 CPU纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖 BF16 与 W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA 绑核与路由调度优化、启动/验收脚本、调优 profile 与测试用例，详见《DeepSeek V4 CPU纯CPU Prefill优化说明》。
 
@@ -79,9 +79,9 @@ vLLM-ops针对鲲鹏950 / 920B Pro处理器提供DeepSeek V4模型纯CPU Prefill
 
 | 文档名称 | 内容简介 | 交付方式|
 | ------------ | ------------ | ---|
-| 版本说明书| 提供vLLM-ops每个发布版本的基础信息和特性更新信息。 | 开源仓 |
-| 用户指南|提供vLLM-ops优化使用说明。 | 开源仓 |
-| 特性介绍 | 提供vLLM-ops优化说明。 | 开源仓 |
+| 版本说明书| 提供每个发布版本的基础信息和特性更新信息。 | 开源仓 |
+| 用户指南|提供优化使用说明。 | 开源仓 |
+| 特性介绍 | 提供优化说明。 | 开源仓 |
 | 优化说明 | 提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 | 开源仓 |
 
 ### 获取文档的方法

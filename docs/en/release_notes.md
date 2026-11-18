@@ -53,7 +53,7 @@ None
 
 ### Change Description
 
-vLLM-ops provides DeepSeek V4 pure-CPU Prefill inference optimization for Kunpeng 950 / 920B Pro processors. This version works with the community vLLM 0.28.0 and is compatible with openEuler 24.03 LTS SP1.
+This patch collection provides DeepSeek V4 pure-CPU Prefill inference optimization on 950 / 920B Pro servers. It works with the community vLLM 0.28.0 and is compatible with openEuler 24.03 LTS SP1.
 
 New: DeepSeek V4 CPU pure-CPU Prefill optimization patch collection (vLLM 0.28.0), covering both BF16 and W8A8 (INT8) precision paths, including platform and model paths, MoE/quantization integration, NUMA binding and routing scheduling optimization, startup/acceptance scripts, tuning profiles, and test cases. For details, see "DeepSeek V4 CPU Prefill Optimization Description".
 
@@ -79,9 +79,9 @@ None
 
 | Document| Description| Delivery Mode|
 | ------------ | ------------ | ---|
-| Release Notes| Provides basic information and feature updates of each vLLM-ops version.| Open-source repository|
-| User Guide|Provides vLLM-ops optimization usage description.| Open-source repository|
-| Feature Description| Provides vLLM-ops optimization description.| Open-source repository|
+| Release Notes| Provides basic information and feature updates of each version.| Open-source repository|
+| User Guide|Provides optimization usage description.| Open-source repository|
+| Feature Description| Provides optimization description.| Open-source repository|
 | Optimization Description| Provides the usage and verification description of the DeepSeek V4 CPU Prefill optimization patches.| Open-source repository|
 
 ### Obtaining Documentation

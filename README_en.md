@@ -1,6 +1,6 @@
 # Introduction to vLLM-ops
 
-This document describes vLLM-ops, a patch collection that provides inference performance optimization for the community vLLM through CPU-side code optimization and affinity scheduling. It is intended for users who need to optimize vLLM inference performance on Kunpeng processor platforms.
+This document describes the DeepSeek V4 pure-CPU Prefill optimization patch collection (vLLM 0.28.0), covering both BF16 and W8A8 (INT8) precision paths. It is intended for users who deploy DeepSeek V4 pure-CPU inference on 950 / 920B Pro servers.
 
 ## Latest Updates
 

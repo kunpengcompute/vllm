@@ -1,6 +1,6 @@
 # DeepSeek V4 CPU Prefill Optimization Description
 
-This document describes the optimization patch collection for DeepSeek V4 pure-CPU Prefill inference on vLLM 0.28.0, covering the patch list, usage, and verification results. It is intended for users who deploy DeepSeek V4 pure-CPU inference on Kunpeng processor platforms.
+This document describes the optimization patch collection for DeepSeek V4 pure-CPU Prefill inference on vLLM 0.28.0, covering the patch list, usage, and verification results. It is intended for users who deploy DeepSeek V4 pure-CPU inference on 950 / 920B Pro servers.
 
 ## Overview
 

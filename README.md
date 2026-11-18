@@ -1,6 +1,6 @@
 # vLLM-ops介绍
 
-本文档介绍vLLM-ops，针对社区版vLLM提供推理性能优化补丁合集，通过CPU侧代码优化、亲和性调度等手段提升推理吞吐，适用于需要在鲲鹏处理器平台上优化vLLM推理性能的用户。
+本文档介绍DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖BF16与W8A8（INT8）两条精度路径，适用于需要在950 / 920B Pro服务器上部署DeepSeek V4纯CPU推理的用户。
 
 ## 最新消息
 

@@ -1,6 +1,6 @@
 # DeepSeek V4 CPU Prefill优化说明
 
-本文档介绍DeepSeek V4模型在vLLM 0.28.0上的纯CPU Prefill推理优化补丁合集，覆盖补丁清单、使用方法与验证结果，适用于需要在鲲鹏处理器平台上部署DeepSeek V4纯CPU推理的用户。
+本文档介绍DeepSeek V4模型在vLLM 0.28.0上的纯CPU Prefill推理优化补丁合集，覆盖补丁清单、使用方法与验证结果，适用于需要在950 / 920B Pro服务器上部署DeepSeek V4纯CPU推理的用户。
 
 ## 概述
 
