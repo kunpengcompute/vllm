@@ -96,6 +96,7 @@ payload_size > 512B
 
    其中：
 
+   - --host为服务主机地址。
    - --port为服务监听端口。
    - --block_size为KV Cache块大小，按显存与序列长度调整。
    - --max_model_len为最大序列长度，需与模型上下文匹配。

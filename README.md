@@ -6,7 +6,7 @@
 
 ## 项目介绍
 
-vLLM-ops面向以鲲鹏920新型号处理器作为机头、搭载沐曦曦云C500 GPU的部署场景进行推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。优化补丁合集"并补全谓语，建议改为"本项目提供针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
+vLLM-ops面向以鲲鹏920新型号处理器作为机头、搭载沐曦曦云C500 GPU的部署场景进行推理性能提升，采用了CPU侧Python代码优化、减少CPU和GPU之间数据传输、OS侧调优等手段提升吞吐，并提供针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
 
 ## 目录结构
 
@@ -54,7 +54,7 @@ vLLM-ops本身的版本说明，具体请参见《[版本说明书](./docs/zh/re
 ## 许可证书
 
 本项目采用Apache License 2.0，详见[LICENSE](./LICENSE)文件。
-本项目文档适用CC-BY 4.0许可证，具体请参见[CC-BY](./docs/LICENSE)文件。
+本项目文档适用CC-BY 4.0许可证，具体请参见[LICENSE](./docs/LICENSE)文件。
 
 ## 致谢
 
