@@ -14,8 +14,11 @@
 
 设置BIOS CPU性能参数，设置路径如下。
 
-CPU PERFORMANCE > MODE，设置为HPC/PERFORMANCE模式
-payload_size > 512B
+|BIOS配置项|推荐配置值|配置项说明|
+|----|----|----|
+|Max Payload Size|512B|Pcle最大数据负载大小，该参数与PCle链路的传送效率成正比，设置为512B可提升PCle链路带宽的利用率 <br>菜单路径：“Advanced > PCle Configuration > CPU X PCle Configuration > CPU X PCle - Port Y > Max Payload Size”|
+|Power Policy|Performance|电源配置策略，配置为Performance可让系统有限保障性能输出。 <br>菜单路径：“Advanced > Power And Performance Configuration > Power Policy”|
+|Performance Profile|HPC|性能配置文件，配置为HPC（高性能计算）模式以适配高负载计算场景。 <br>菜单路径：“Advanced > Power And Performance Configuration > Performance Profile”|
 
 ### 安装高性能内存库
 
