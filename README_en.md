@@ -76,10 +76,3 @@ vLLM-ops is jointly developed by the following Huawei department:
 Kunpeng Computing BoostKit Development Dept
 
 Thank you to everyone in the community for your PRs. We warmly welcome contributions to vLLM-ops!
-
-## Revision Record
-
-|Document Version| Release Date | Description |
-|----------| ---------- | ---------------- |
-|01| 2026-06-30 | First official release. |
-|02| 2026-11-18 | Added the DeepSeek V4 CPU pure-CPU Prefill optimization patch collection (vLLM 0.28.0) description. |

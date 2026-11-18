@@ -39,9 +39,7 @@
 
 ### Change Description
 
-vLLM-ops is a performance improvement patch repository for large language model (LLM) inference based on the new Kunpeng 920 processor model and MetaX C500. It uses Python code optimization on the CPU side to reduce data transmission between the CPU and GPU, and OS-side optimization to improve throughput. This version works with vLLM 0.11.0 and MetaX vLLM-metax 0.11.0-dev, and is compatible with openEuler 24.03 LTS SP1. This is the first release with no upgrade risks.
-
-New: vLLM-ops inference performance optimization (CPU-side Python code optimization, reduced CPU-GPU data transmission, and OS-side tuning) to improve inference throughput.
+vLLM-ops is a performance improvement patch repository for large language model (LLM) inference based on the new Kunpeng 920 processor model and MetaX C500. It uses Python code optimization on the CPU side to reduce data transmission between the CPU and GPU, and OS-side optimization to improve throughput.
 
 ### Resolved Issues
 
@@ -55,7 +53,7 @@ None
 
 ### Change Description
 
-vLLM-ops provides DeepSeek V4 pure-CPU Prefill inference optimization for Kunpeng 950 / 920B Pro processors. This version works with the community vLLM 0.28.0 and is compatible with openEuler 24.03 LTS SP1. Compared with V1.0.0, it is a new patch collection with no upgrade risks.
+vLLM-ops provides DeepSeek V4 pure-CPU Prefill inference optimization for Kunpeng 950 / 920B Pro processors. This version works with the community vLLM 0.28.0 and is compatible with openEuler 24.03 LTS SP1.
 
 New: DeepSeek V4 CPU pure-CPU Prefill optimization patch collection (vLLM 0.28.0), covering both BF16 and W8A8 (INT8) precision paths, including platform and model paths, MoE/quantization integration, NUMA binding and routing scheduling optimization, startup/acceptance scripts, tuning profiles, and test cases. For details, see "DeepSeek V4 CPU Prefill Optimization Description".
 
@@ -89,10 +87,3 @@ None
 ### Obtaining Documentation
 
 Visit the [open-source repository](https://gitcode.com/boostkit/vllm-ops) to view or download related documents.
-
-## Revision Record
-
-|Document Version| Release Date | Description |
-|----------| ---------- | ---------------- |
-|01| 2026-06-30 | First official release. |
-|02| 2026-11-18 | Added the V1.1.0 version description and the DeepSeek V4 CPU pure-CPU Prefill optimization patch collection information. |
