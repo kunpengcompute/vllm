@@ -2,3 +2,4 @@
 - [特性介绍](./feature_introduction.md)
 - [版本说明书](./release_notes.md)
 - [用户指南](./user_guide.md)
+- [优化说明](./dsv4_cpu_prefill_opt.md)

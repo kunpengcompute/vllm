@@ -1,34 +1,46 @@
 # Introduction to vLLM-ops
 
+This document describes vLLM-ops, a patch collection that provides inference performance optimization for the community vLLM through CPU-side code optimization and affinity scheduling. It is intended for users who need to optimize vLLM inference performance on Kunpeng processor platforms.
+
 ## Latest Updates
 
+- [2026-11]: Released the DeepSeek V4 CPU pure-CPU Prefill optimization patch collection (vLLM 0.28.0). For details, see [Optimization Description](./docs/en/dsv4_cpu_prefill_opt.md).
 - [2026-06-30]: Released optimization patch collection for the community vLLM 0.11.0 and MetaX vLLM-metax 0.11.0-dev, targeting the new Kunpeng 920 processor model.
 
 ## Project Introduction
 
 vLLM-ops is a performance improvement patch repository for large language model (LLM) inference based on the new Kunpeng 920 processor model and MetaX C500. It uses Python code optimization on the CPU side to reduce data transmission between the CPU and GPU, and OS-side optimization to improve throughput. This project provides optimization patches for the community vLLM 0.11.0 and MetaX vLLM-metax 0.11.0-dev.
 
+For the DeepSeek V4 pure-CPU Prefill scenario, this project provides an optimization patch collection based on the community vLLM 0.28.0. For details, see [Optimization Description](./docs/en/dsv4_cpu_prefill_opt.md).
+
 ## Directory Structure
 
 ```text
 vllm-ops/
-├── patch                                                                    # Patch file directory              
-│   ├── 0001-vllm_0.11.0-optimize-schedular.patch                            
-│   ├── 0002-vllm_0.11.0-optimize-sched_yield_on_arm.patch                   
-│   ├── 0003-vllm_0.11.0-optimize-JIT.patch                                  
-│   ├── 0004-vllm_0.11.0-optimize-batch_update_np_array.patch  
-│   ├── 0005-vllm_0.11.0-refactor-extract_all_gather_for_cuda_graph.patch  
-│   ├── 0006-vllm_0.11.0-optimize-reduce_numpy_split_operations.patch                
-│   └── 0007-vllm_metax_0.11.0-dev-move_compute_to_gpu.patch
+├── patch                                                                    # Patch file directory
+│   ├── 0001-vllm_0.11.0-optimize-schedular.patch
+│   ├── 0002-vllm_0.11.0-optimize-sched_yield_on_arm.patch
+│   ├── 0003-vllm_0.11.0-optimize-JIT.patch
+│   ├── 0004-vllm_0.11.0-optimize-batch_update_np_array.patch
+│   ├── 0005-vllm_0.11.0-refactor-extract_all_gather_for_cuda_graph.patch
+│   ├── 0006-vllm_0.11.0-optimize-reduce_numpy_split_operations.patch
+│   ├── 0007-vllm_metax_0.11.0-dev-move_compute_to_gpu.patch
+│   ├── 0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch                 # DeepSeek V4 CPU platform and model paths
+│   ├── 0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch                    # DeepSeek V4 CPU MoE/quantization integration
+│   ├── 0010-vllm_0.28.0-dsv4-cpu-tests.patch                              # DeepSeek V4 CPU tests
+│   ├── 0011-vllm_0.28.0-dsv4-cpu-scripts-and-tools.patch                  # DeepSeek V4 CPU startup/acceptance/performance scripts
+│   ├── 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch        # DeepSeek V4 CPU profiles/configurations
+│   └── 0013-vllm_0.28.0-dsv4-cpu-docs.patch                               # DeepSeek V4 CPU design and verification documents
 ├── docs
-|   └── en                                                                    # English document directory
-│      ├── feature_introduction.md                                            # Feature description document
-│      ├── menu_vllm_ops.md                                                   # Document guide
-│      ├── release_notes.md                                                   # Basic information and feature updates of each release version
-│      └── user_guide.md                                                      # User Guide
-├── LICENSE                                                                   # Open-source license file
-├── CC-BY                                                                     # Open-source document license file
-└── README_en.md                                                              # Project introduction
+│   └── en                                                                   # English document directory
+│       ├── dsv4_cpu_prefill_opt.md                                         # DeepSeek V4 CPU Prefill optimization description
+│       ├── feature_introduction.md                                         # Feature description document
+│       ├── menu_vllm_ops.md                                                # Document guide
+│       ├── release_notes.md                                                # Basic information and feature updates of each release version
+│       └── user_guide.md                                                   # User Guide
+├── LICENSE                                                                  # Open-source license file
+├── CC-BY                                                                    # Open-source document license file
+└── README_en.md                                                             # Project introduction
 ```
 
 ## Release Notes
@@ -42,6 +54,7 @@ For details about the vLLM-ops version description, see [Release Notes](./docs/e
 | [Release Notes](./docs/en/release_notes.md) | Provides basic information and feature updates of each vLLM-ops version. |
 |  [Feature Introduction](./docs/en/feature_introduction.md)|  Provides vLLM-ops optimization description.|
 |  [User Guide](./docs/en/user_guide.md)|  Provides vLLM-ops optimization usage description.|
+|  [Optimization Description](./docs/en/dsv4_cpu_prefill_opt.md)|  Provides the usage and verification description of the DeepSeek V4 CPU Prefill optimization patches.|
 
 ## Contribution Statement
 
@@ -63,3 +76,10 @@ vLLM-ops is jointly developed by the following Huawei department:
 Kunpeng Computing BoostKit Development Dept
 
 Thank you to everyone in the community for your PRs. We warmly welcome contributions to vLLM-ops!
+
+## Revision Record
+
+|Document Version| Release Date | Description |
+|----------| ---------- | ---------------- |
+|01| 2026-06-30 | First official release. |
+|02| 2026-11-18 | Added the DeepSeek V4 CPU pure-CPU Prefill optimization patch collection (vLLM 0.28.0) description. |

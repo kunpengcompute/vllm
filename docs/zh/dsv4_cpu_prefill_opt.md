@@ -1,4 +1,6 @@
-# DeepSeek V4 CPU 纯 CPU Prefill 优化说明
+# DeepSeek V4 CPU Prefill优化说明
+
+本文档介绍DeepSeek V4模型在vLLM 0.28.0上的纯CPU Prefill推理优化补丁合集，覆盖补丁清单、使用方法与验证结果，适用于需要在鲲鹏处理器平台上部署DeepSeek V4纯CPU推理的用户。
 
 ## 概述
 
@@ -6,7 +8,7 @@
 
 - DeepSeek V4 CPU 平台支持与模型执行路径（稀疏注意力 Sparse MLA、注意力阶段融合、Decoder 执行、MTP 集成、mHC 集成）。
 - MoE 后端与量化路径集成（Plan V2 MoE backend、W8A8 权重加载、FP8 权重量化重排）。
-- 亲和性与调度优化（NUMA worker 绑定/节点组、Router 按 token 跨 TP rank 拆分、混合 decode/prefill 批次）。
+- 亲和性与调度优化（NUMA worker 绑定/节点组、Router 按 token 跨 TP rank 拆分、混合 decode/Prefill 批次）。
 - 配套的启动脚本、验收脚本、性能与精度测试用例、调优 profile 与模型配置。
 
 ## 适用版本
@@ -18,12 +20,12 @@
 
 | 补丁 | 内容 |
 | ------------ | ------------ |
-| 0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch | DSv4 CPU 平台注册、模型执行路径（attention 融合、decoder、MTP、mHC、fp8 requant）等 |
+| 0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch | DeepSeek V4 CPU 平台注册、模型执行路径（attention 融合、decoder、MTP、mHC、fp8 requant）等 |
 | 0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch | MoE/量化集成（Plan V2 后端控制、权重预打包缓存、路由采集等，fused_cpp 桥接文件单独提交） |
-| 0010-vllm_0.28.0-dsv4-cpu-tests.patch | 单元测试与 prefill 工作流测试 |
+| 0010-vllm_0.28.0-dsv4-cpu-tests.patch | 单元测试与 Prefill 工作流测试 |
 | 0011-vllm_0.28.0-dsv4-cpu-scripts-and-tools.patch | 启动/验收/性能脚本与工具（serve、accept、2K benchmark、MMLU 等） |
 | 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch | 调优 profile、benchmark 数据集说明与模型配置 |
-| 0013-vllm_0.28.0-dsv4-cpu-docs.patch | DSv4 CPU 设计与验证文档 |
+| 0013-vllm_0.28.0-dsv4-cpu-docs.patch | DeepSeek V4 CPU 设计与验证文档 |
 
 注：`vllm/model_executor/layers/fused_moe/experts/fused_cpp_cpu_moe.py`（fused_cpp 集成层）与 `vllm/models/deepseek_v4/cpu/sparse_mla.py`（Sparse MLA）两个模块单独提交。
 
@@ -52,3 +54,9 @@ git apply patch/0013-vllm_0.28.0-dsv4-cpu-docs.patch
 ## 遗留问题
 
 无
+
+## 修订记录
+
+|文档版本| 发布日期   | 修改说明         |
+|----------| ---------- | ---------------- |
+|01| 2026-11-18 | 第一次正式发布。 |

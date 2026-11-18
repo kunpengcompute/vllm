@@ -1,5 +1,7 @@
 # vLLM-ops介绍
 
+本文档介绍vLLM-ops，针对社区版vLLM提供推理性能优化补丁合集，通过CPU侧代码优化、亲和性调度等手段提升推理吞吐，适用于需要在鲲鹏处理器平台上优化vLLM推理性能的用户。
+
 ## 最新消息
 
 - [2026.11]：发布 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），详见[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)。
@@ -9,34 +11,36 @@
 
 vLLM-ops是面向鲲鹏920新型号处理作为机头并搭载沐曦曦云C500 GPU时进行的推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。本项目针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev输出优化补丁。
 
+针对DeepSeek V4 CPU纯CPU Prefill场景，本项目基于社区版vLLM 0.28.0提供优化补丁合集，详见[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)。
+
 ## 目录结构
 
 ```text
 vllm-ops/
-├── patch                                                                    # 补丁文件目录               
-│   ├── 0001-vllm_0.11.0-optimize-schedular.patch                            
-│   ├── 0002-vllm_0.11.0-optimize-sched_yield_on_arm.patch                   
-│   ├── 0003-vllm_0.11.0-optimize-JIT.patch                                  
-│   ├── 0004-vllm_0.11.0-optimize-batch_update_np_array.patch  
-│   ├── 0005-vllm_0.11.0-refactor-extract_all_gather_for_cuda_graph.patch  
-│   ├── 0006-vllm_0.11.0-optimize-reduce_numpy_split_operations.patch                
-│   └── 0007-vllm_metax_0.11.0-dev-move_compute_to_gpu.patch
+├── patch                                                                    # 补丁文件目录
+│   ├── 0001-vllm_0.11.0-optimize-schedular.patch
+│   ├── 0002-vllm_0.11.0-optimize-sched_yield_on_arm.patch
+│   ├── 0003-vllm_0.11.0-optimize-JIT.patch
+│   ├── 0004-vllm_0.11.0-optimize-batch_update_np_array.patch
+│   ├── 0005-vllm_0.11.0-refactor-extract_all_gather_for_cuda_graph.patch
+│   ├── 0006-vllm_0.11.0-optimize-reduce_numpy_split_operations.patch
+│   ├── 0007-vllm_metax_0.11.0-dev-move_compute_to_gpu.patch
 │   ├── 0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch                 # DeepSeek V4 CPU 平台与模型路径
-│   ├── 0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch                    # DSv4 CPU MoE/量化集成
-│   ├── 0010-vllm_0.28.0-dsv4-cpu-tests.patch                              # DSv4 CPU 测试
-│   ├── 0011-vllm_0.28.0-dsv4-cpu-scripts-and-tools.patch                  # DSv4 CPU 启动/验收/性能脚本
-│   ├── 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch        # DSv4 CPU profile/配置
-│   └── 0013-vllm_0.28.0-dsv4-cpu-docs.patch                               # DSv4 CPU 设计与验证文档
+│   ├── 0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch                    # DeepSeek V4 CPU MoE/量化集成
+│   ├── 0010-vllm_0.28.0-dsv4-cpu-tests.patch                              # DeepSeek V4 CPU 测试
+│   ├── 0011-vllm_0.28.0-dsv4-cpu-scripts-and-tools.patch                  # DeepSeek V4 CPU 启动/验收/性能脚本
+│   ├── 0012-vllm_0.28.0-dsv4-cpu-benchmarks-profiles-configs.patch        # DeepSeek V4 CPU profile/配置
+│   └── 0013-vllm_0.28.0-dsv4-cpu-docs.patch                               # DeepSeek V4 CPU 设计与验证文档
 ├── docs
-|   └── zh                                                                    # 中文文档目录
-│      ├── dsv4_cpu_prefill_opt.md                                            # DSv4 CPU Prefill 优化说明
-│      ├── feature_introduction.md                                            # 特性说明文档
-│      ├── menu_vllm_ops.md                                                   # 文档指南
-│      ├── release_notes.md                                                   # 每个发布版本的基础信息和特性更新信息
-│      └── user_guide.md                                                      # 用户指南
-├── LICENSE                                                                   # 开源许可证文件
-├── CC-BY                                                                     # 开源文档许可证文件
-└── README.md                                                                 # 项目说明文档
+│   └── zh                                                                   # 中文文档目录
+│       ├── dsv4_cpu_prefill_opt.md                                         # DeepSeek V4 CPU Prefill 优化说明
+│       ├── feature_introduction.md                                         # 特性说明文档
+│       ├── menu_vllm_ops.md                                                # 文档指南
+│       ├── release_notes.md                                                # 每个发布版本的基础信息和特性更新信息
+│       └── user_guide.md                                                   # 用户指南
+├── LICENSE                                                                  # 开源许可证文件
+├── CC-BY                                                                    # 开源文档许可证文件
+└── README.md                                                                # 项目说明文档
 ```
 
 ## 版本说明
@@ -47,13 +51,14 @@ vLLM-ops本身的版本说明，具体请参见《[版本说明书](./docs/zh/re
 
 |  资源名称 |资源简介   |
 | ------------ | ------------ |
-| [版本说明书](./docs/zh/release_notes.md)  | 提供vLLM-ops每个发布版本的基础信息和特性更新信息。  |
+|  [版本说明书](./docs/zh/release_notes.md)  | 提供vLLM-ops每个发布版本的基础信息和特性更新信息。  |
 |  [特性介绍](./docs/zh/feature_introduction.md) |  提供vLLM-ops优化说明。 |
 |  [用户指南](./docs/zh/user_guide.md) |  提供vLLM-ops优化使用说明。 |
+|  [优化说明](./docs/zh/dsv4_cpu_prefill_opt.md) |  提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 |
 
 ## 贡献声明
 
-欢迎大家为社区做贡献，如果使用过程中有任何问题/建议，或者需要反馈特性需求和bug报告，可以提交issues联系我们，具体贡献方法可参考[这里](https://gitcode.com/boostkit/community/blob/master/docs/contributor/contributing.md)。同时也欢迎大家在[讨论专区](https://gitcode.com/boostkit/community/discussions)展开讨论交流。感谢您的支持。
+欢迎大家为社区做贡献，如果使用过程中有任何问题/建议，或者需要反馈特性需求和bug报告，可以提交issues联系我们，具体贡献方法可参考[贡献指南](https://gitcode.com/boostkit/community/blob/master/docs/contributor/contributing.md)。同时也欢迎大家在[讨论专区](https://gitcode.com/boostkit/community/discussions)展开讨论交流。感谢您的支持。
 
 ## 免责声明
 
@@ -62,7 +67,7 @@ vLLM-ops本身的版本说明，具体请参见《[版本说明书](./docs/zh/re
 ## 许可证书
 
 本项目采用Apache License 2.0，详见[LICENSE](./LICENSE)文件。
-本项目文档适用CC-BY 4.0许可证，具体请参见[LICENSE](./docs/LICENSE)文件。
+本项目文档适用CC-BY 4.0许可证，具体请参见[CC-BY](./docs/LICENSE)文件。
 
 ## 致谢
 
@@ -71,3 +76,10 @@ vLLM-ops由华为公司的下列部门联合贡献：
 鲲鹏计算Boostkit开发部
 
 感谢来自社区的每一个PR，欢迎贡献vLLM-ops！
+
+## 修订记录
+
+|文档版本| 发布日期   | 修改说明         |
+|----------| ---------- | ---------------- |
+|01| 2026-06-30 | 第一次正式发布。 |
+|02| 2026-11-18 | 新增 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0）说明。 |
