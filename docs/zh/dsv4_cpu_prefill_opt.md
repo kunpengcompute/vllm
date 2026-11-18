@@ -11,7 +11,7 @@
 
 ## 适用版本
 
-- 基线：vLLM 0.28.0（社区版，基线提交 `1af5a386c`）。
+- 基线：社区版 vLLM 官方 release tag `v0.28.0`（提交 `2cf0a6915`）。补丁在该 tag 及其发布前基线提交 `1af5a386c` 上均已验证可干净应用。
 - 配套算子库：fused_cpp（DeepSeek V4 CPU 内核，BF16/W8A8，Linux AArch64，依赖 SVE/i8mm），见 boostkit/kdnn-pre 仓库。
 
 ## 补丁清单
@@ -30,7 +30,7 @@
 ## 使用方法
 
 ```bash
-git checkout 1af5a386c   # vLLM 0.28.0 基线
+git checkout v0.28.0      # vLLM 0.28.0 官方 release tag
 git apply patch/0008-vllm_0.28.0-dsv4-cpu-platform-and-model.patch
 git apply patch/0009-vllm_0.28.0-dsv4-cpu-moe-integration.patch
 git apply patch/0010-vllm_0.28.0-dsv4-cpu-tests.patch
