@@ -38,9 +38,7 @@
 
 ### 更新说明
 
-vLLM-ops是针对鲲鹏920新型号处理器作为机头搭载沐曦曦云C500 GPU时进行的推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。本版本与vLLM 0.11.0、vLLM-metax 0.11.0-dev配套，兼容openEuler 24.03 LTS SP1；首次发布，无升级风险。
-
-新增：vLLM-ops推理性能优化（CPU侧Python代码优化、减少CPU与GPU间数据传输、OS侧调优），提升推理吞吐。
+vLLM-ops是针对鲲鹏920新型号处理器作为机头搭载沐曦曦云C500 GPU时进行的推理性能提升，采用了CPU侧Python代码优化，减少CPU和GPU之间数据传输，OS侧调优等手段提升吞吐。
 
 ### 已解决的问题
 
