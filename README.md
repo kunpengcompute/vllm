@@ -2,7 +2,7 @@
 
 ## 最新消息
 
-- [2026.11]：面向鲲鹏950/920B Pro处理器，发布 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），详见[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)。
+- [2026.11]：发布 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），详见[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)。
 - [2026.06.30]：面向鲲鹏920新型号处理器，发布针对社区版vLLM 0.11.0及沐曦版vLLM-metax 0.11.0-dev的优化补丁合集。
 
 ## 项目介绍

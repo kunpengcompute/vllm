@@ -52,7 +52,7 @@ vLLM-ops是针对鲲鹏920新型号处理作为机头搭载沐曦曦云C500 GPU�
 
 ### 更新说明
 
-新增 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），面向鲲鹏 950 / 鲲鹏 920B Pro 处理器，覆盖 BF16 与 W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA 绑核与路由调度优化、启动/验收脚本、调优 profile 与测试用例，详见《DeepSeek V4 CPU 纯 CPU Prefill 优化说明》。
+新增 DeepSeek V4 CPU 纯 CPU Prefill 优化补丁合集（vLLM 0.28.0），覆盖 BF16 与 W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA 绑核与路由调度优化、启动/验收脚本、调优 profile 与测试用例，详见《DeepSeek V4 CPU 纯 CPU Prefill 优化说明》。
 
 ### 已解决的问题
 

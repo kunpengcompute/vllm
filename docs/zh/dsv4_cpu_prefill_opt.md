@@ -2,7 +2,7 @@
 
 ## 概述
 
-本补丁集面向鲲鹏 950 / 鲲鹏 920B Pro 服务器，提供 DeepSeek V4（DeepSeek-V4-Flash / Pro）模型在 vLLM 0.28.0 上的纯 CPU Prefill 推理优化，覆盖 BF16 与 W8A8（INT8）两条精度路径。主要内容包括：
+本补丁集面向 950 / 920B Pro 服务器，提供 DeepSeek V4（DeepSeek-V4-Flash / Pro）模型在 vLLM 0.28.0 上的纯 CPU Prefill 推理优化，覆盖 BF16 与 W8A8（INT8）两条精度路径。主要内容包括：
 
 - DeepSeek V4 CPU 平台支持与模型执行路径（稀疏注意力 Sparse MLA、注意力阶段融合、Decoder 执行、MTP 集成、mHC 集成）。
 - MoE 后端与量化路径集成（Plan V2 MoE backend、W8A8 权重加载、FP8 权重量化重排）。
@@ -41,8 +41,8 @@ git apply patch/0013-vllm_0.28.0-dsv4-cpu-docs.patch
 
 ## 验证结果
 
-- 鲲鹏 920B Pro（W8A8，TP4，每 rank 80 核，2048 token×51 cases，10s 间隔，50 样本）：平均 3.043s，吞吐 673.0 tok/s。
-- 鲲鹏 950（W8A8，TP4，每 NUMA 44 物理核，同口径）：平均 3.490s，吞吐 586.8 tok/s。
+- 920B Pro（W8A8，TP4，每 rank 80 核，2048 token×51 cases，10s 间隔，50 样本）：平均 3.043s，吞吐 673.0 tok/s。
+- 950（W8A8，TP4，每 NUMA 44 物理核，同口径）：平均 3.490s，吞吐 586.8 tok/s。
 - 精度验收（四字段提取用例 24 例，覆盖 512~8192 输入长度）：920B Pro 与 950 均 24/24 正确，无乱码、无截断、无错误。
 
 ## 已解决的问题
