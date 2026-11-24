@@ -14,7 +14,7 @@
 
 本补丁合集面向950 / 920B Pro服务器，提供DeepSeek V4模型纯CPU Prefill推理优化。本版本与社区版vLLM 0.28.0配套，兼容openEuler 24.03 LTS SP1。
 
-新增：DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖BF16与W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA绑核与路由调度优化、启动/验收脚本、调优profile与测试用例，详见《[DeepSeek V4 CPU Prefill优化说明](./dsv4_cpu_prefill_opt.md)》。
+新增：DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖BF16与W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA绑核与路由调度优化、启动/验收脚本、调优profile与测试用例，详见[《DeepSeek V4 CPU Prefill优化说明》](./dsv4_cpu_prefill_opt.md)。
 
 ### 已解决的问题
 
