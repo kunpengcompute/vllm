@@ -49,4 +49,10 @@ We welcome your contributions to the community. If you have any questions/sugges
 ## License
 
 This project is released under the Apache License 2.0. For details, see [LICENSE](./LICENSE).
-The documents of this project are licensed under CC-BY 4.0. For details, see [CC-BY](./docs/LICENSE).
+The documents of this project are licensed under CC-BY 4.0. For details, see [LICENSE](./docs/LICENSE).
+
+## Revision Record
+
+|Document Version| Release Date | Description |
+|----------| ---------- | ---------------- |
+|01| 2026-11-18 | First official release. |

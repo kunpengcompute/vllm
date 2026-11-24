@@ -14,7 +14,7 @@
 
 本补丁合集面向950 / 920B Pro服务器，提供DeepSeek V4模型纯CPU Prefill推理优化。本版本与社区版vLLM 0.28.0配套，兼容openEuler 24.03 LTS SP1。
 
-新增：DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖 BF16 与 W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA 绑核与路由调度优化、启动/验收脚本、调优 profile 与测试用例，详见《[DeepSeek V4 CPU Prefill优化说明](./dsv4_cpu_prefill_opt.md)》。
+新增：DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），覆盖BF16与W8A8（INT8）两条精度路径，包含平台与模型路径、MoE/量化集成、NUMA绑核与路由调度优化、启动/验收脚本、调优profile与测试用例，详见[《DeepSeek V4 CPU Prefill优化说明》](./dsv4_cpu_prefill_opt.md)。
 
 ### 已解决的问题
 
@@ -30,9 +30,15 @@
 
 | 文档名称 | 内容简介 | 交付方式|
 | ------------ | ------------ | ---|
-| 版本说明书| 提供每个发布版本的基础信息和特性更新信息。 | 开源仓 |
-| 优化说明 | 提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 | 开源仓 |
+| 《版本说明书》| 提供每个发布版本的基础信息和特性更新信息。 | 开源仓 |
+| 《优化说明》 | 提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 | 开源仓 |
 
 ### 获取文档的方法
 
 您可以通过访问[开源仓](https://gitcode.com/boostkit/vllm)浏览和获取相关文档。
+
+## 修订记录
+
+|文档版本| 发布日期   | 修改说明         |
+|----------| ---------- | ---------------- |
+|01| 2026-11-18 | 第一次正式发布。 |

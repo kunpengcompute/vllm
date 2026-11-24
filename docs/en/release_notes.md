@@ -36,3 +36,9 @@ None
 ### Obtaining Documentation
 
 Visit the [open-source repository](https://gitcode.com/boostkit/vllm) to view or download related documents.
+
+## Revision Record
+
+|Document Version| Release Date | Description |
+|----------| ---------- | ---------------- |
+|01| 2026-11-18 | First official release. |
