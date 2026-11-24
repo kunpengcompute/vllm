@@ -4,11 +4,11 @@
 
 ## 最新消息
 
-- [2026-11-18]：发布DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），详见[《优化说明》](./docs/zh/dsv4_cpu_prefill_opt.md)。
+- [2026-11-18]：发布DeepSeek V4纯CPU Prefill优化补丁合集（vLLM 0.28.0），详见《[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)》。
 
 ## 项目介绍
 
-本项目面向950 / 920B Pro服务器，基于社区版vLLM 0.28.0提供DeepSeek V4（DeepSeek-V4-Flash / Pro）模型纯CPU Prefill推理优化。优化内容包括平台与模型执行路径、MoE量化集成、NUMA绑核与路由调度等，覆盖BF16与W8A8（INT8）两条精度路径，用于提升Prefill吞吐。补丁的使用与验证方法详见[《优化说明》](./docs/zh/dsv4_cpu_prefill_opt.md)。
+本项目面向950 / 920B Pro服务器，基于社区版vLLM 0.28.0提供DeepSeek V4（DeepSeek-V4-Flash / Pro）模型纯CPU Prefill推理优化。优化内容包括平台与模型执行路径、MoE量化集成、NUMA绑核与路由调度等，覆盖BF16与W8A8（INT8）两条精度路径，用于提升Prefill吞吐。补丁的使用与验证方法详见《[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)》。
 
 ## 目录结构
 
@@ -33,14 +33,14 @@ vllm/
 
 ## 版本说明
 
-本补丁合集的版本说明，具体请参见[《版本说明书》](./docs/zh/release_notes.md)。
+本补丁合集的版本说明，具体请参见《[版本说明书](./docs/zh/release_notes.md)》。
 
 ## 学习文档
 
 |  资源名称 |资源简介   |
 | ------------ | ------------ |
-|  [《版本说明书》](./docs/zh/release_notes.md)  | 提供每个发布版本的基础信息和特性更新信息。  |
-|  [《优化说明》](./docs/zh/dsv4_cpu_prefill_opt.md) |  提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 |
+|  《[版本说明书](./docs/zh/release_notes.md)》  | 提供每个发布版本的基础信息和特性更新信息。  |
+|  《[优化说明](./docs/zh/dsv4_cpu_prefill_opt.md)》 |  提供DeepSeek V4 CPU Prefill优化补丁的使用与验证说明。 |
 
 ## 贡献声明
 
@@ -53,6 +53,6 @@ vllm/
 
 ## 修订记录
 
-|文档版本| 发布日期   | 修改说明         |
-|----------| ---------- | ---------------- |
-|01| 2026-11-18 | 第一次正式发布。 |
+| 文档版本 | 发布日期 | 修订记录 |
+| ---------- | ---------- | -------- |
+| 01 | 2026-11-18 | 第一次正式发布。 |

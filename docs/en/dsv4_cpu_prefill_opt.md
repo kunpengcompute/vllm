@@ -55,8 +55,8 @@ None
 
 None
 
-## Revision Record
+## Change History
 
-|Document Version| Release Date | Description |
-|----------| ---------- | ---------------- |
-|01| 2026-11-18 | First official release. |
+| Version | Date | Description |
+| ---- | ---- | ---- |
+| 01 | 2026-11-18 | This is the first official release. |
