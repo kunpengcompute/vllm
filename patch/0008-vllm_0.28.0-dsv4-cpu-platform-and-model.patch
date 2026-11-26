@@ -1,0 +1,4524 @@
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+index 5d63ffa0d..6e7f63f51 100644
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -2453,6 +2454,54 @@ def topk_hash_softplus_sqrt(
+     hash_indices_table: torch.Tensor | None = None,
+     is_padding: torch.Tensor | None = None,
+ ) -> None:
++    if gating_output.device.type == "cpu" and not hasattr(
++        torch.ops._moe_C, "topk_softplus_sqrt"
++    ):
++        # The stable MoE extension only builds this operator for CUDA/ROCm.
++        # Preserve its exact public semantics for DeepSeek V4 on CPU.
++        scores = torch.nn.functional.softplus(gating_output.float()).sqrt()
++        selection_scores = scores
++        if e_score_correction_bias is not None:
++            selection_scores = scores + e_score_correction_bias.unsqueeze(0)
++        if hash_indices_table is not None:
++            if input_tokens is None:
++                raise ValueError("input_tokens is required for hashed routing")
++            selected_ids = hash_indices_table[input_tokens.long()]
++        else:
++            selected_ids = torch.topk(
++                selection_scores,
++                k=topk_weights.shape[-1],
++                dim=-1,
++                sorted=envs.VLLM_BATCH_INVARIANT,
++            ).indices
++        selected_weights = scores.gather(1, selected_ids.long())
++        if renormalize:
++            selected_weights = selected_weights / selected_weights.sum(
++                dim=-1, keepdim=True
++            )
++        selected_weights *= routed_scaling_factor
++
++        invalid = torch.isnan(gating_output).any(dim=-1)
++        if is_padding is not None:
++            invalid |= is_padding
++        selected_weights.masked_fill_(invalid.unsqueeze(-1), 0)
++        selected_ids = selected_ids.masked_fill(invalid.unsqueeze(-1), -1)
++        topk_weights.copy_(selected_weights)
++        topk_indices.copy_(selected_ids)
++        source_rows = torch.arange(
++            gating_output.shape[0], dtype=torch.int32, device=gating_output.device
++        ).unsqueeze(1)
++        source_rows = (
++            source_rows
++            + torch.arange(
++                topk_weights.shape[1],
++                dtype=torch.int32,
++                device=gating_output.device,
++            ).unsqueeze(0)
++            * gating_output.shape[0]
++        )
++        token_expert_indices.copy_(source_rows)
++        return
+     torch.ops._moe_C.topk_softplus_sqrt(
+         topk_weights,
+         topk_indices,
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index 83c4e6fe5..06575a8c6 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -295,6 +296,11 @@ class ParallelConfig:
+     GPU-to-NUMA topology. The values are passed to `numactl --membind`
+     and `--cpunodebind`, so they must be valid `numactl` NUMA node indices.
+     """
++    numa_bind_node_groups: list[str] | None = None
++    """NUMA nodes for each worker, as comma-separated groups such as
++    `["0,1", "2,3", "4,5", "6,7"]`. Each worker binds its memory to its
++    group. Cannot be combined with `numa_bind_nodes`.
++    """
+     numa_bind_cpus: list[str] | None = None
+     """Optional CPU lists to bind each GPU worker to.
+ 
+@@ -422,6 +428,20 @@ class ParallelConfig:
+             raise ValueError("numa_bind_nodes must contain non-negative integers.")
+         return value
+ 
++    @field_validator("numa_bind_node_groups")
++    @classmethod
++    def _validate_numa_bind_node_groups(
++        cls, value: list[str] | None
++    ) -> list[str] | None:
++        if value is not None and (
++            not value
++            or any(not re.fullmatch(r"\d+(?:,\d+)*", group) for group in value)
++        ):
++            raise ValueError(
++                "numa_bind_node_groups must contain comma-separated node IDs."
++            )
++        return value
++
+     @field_validator("numa_bind_cpus")
+     @classmethod
+     def _validate_numa_bind_cpus(cls, value: list[str] | None) -> list[str] | None:
+@@ -483,12 +503,18 @@ class ParallelConfig:
+                 "data_parallel_external_lb can only be set when data_parallel_size > 1"
+             )
+ 
+-        if not self.numa_bind and (
+-            self.numa_bind_nodes is not None or self.numa_bind_cpus is not None
+-        ):
+-            raise ValueError(
+-                "numa_bind_nodes and numa_bind_cpus require numa_bind=True."
++        if self.numa_bind_nodes is not None and self.numa_bind_node_groups is not None:
++            raise ValueError("numa_bind_nodes and numa_bind_node_groups are exclusive.")
++
++        if not self.numa_bind and any(
++            value is not None
++            for value in (
++                self.numa_bind_nodes,
++                self.numa_bind_node_groups,
++                self.numa_bind_cpus,
+             )
++        ):
++            raise ValueError("NUMA binding options require numa_bind=True.")
+ 
+         if self.enable_eplb:
+             if not current_platform.is_cuda_alike():
+@@ -819,6 +845,7 @@ class ParallelConfig:
+             # `_get_numa_node`), which would otherwise diverge the DP hash.
+             "numa_bind",
+             "numa_bind_nodes",
++            "numa_bind_node_groups",
+             "numa_bind_cpus",
+             "assigned_physical_gpu_ids",
+         }
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index 44ee837c6..ad0899567 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -476,6 +477,7 @@ class EngineArgs:
+     )
+     numa_bind: bool = ParallelConfig.numa_bind
+     numa_bind_nodes: list[int] | None = ParallelConfig.numa_bind_nodes
++    numa_bind_node_groups: list[str] | None = ParallelConfig.numa_bind_node_groups
+     numa_bind_cpus: list[str] | None = ParallelConfig.numa_bind_cpus
+     device_ids: list[int | str] | None = None
+     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
+@@ -1031,6 +1033,9 @@ class EngineArgs:
+         parallel_group.add_argument(
+             "--numa-bind-nodes", **parallel_kwargs["numa_bind_nodes"]
+         )
++        parallel_group.add_argument(
++            "--numa-bind-node-groups", **parallel_kwargs["numa_bind_node_groups"]
++        )
+         parallel_group.add_argument(
+             "--numa-bind-cpus", **parallel_kwargs["numa_bind_cpus"]
+         )
+@@ -2283,6 +2288,7 @@ class EngineArgs:
+             fault_tolerance_config=self.fault_tolerance_config,
+             numa_bind=self.numa_bind,
+             numa_bind_nodes=self.numa_bind_nodes,
++            numa_bind_node_groups=self.numa_bind_node_groups,
+             numa_bind_cpus=self.numa_bind_cpus,
+         )
+ 
+diff --git a/vllm/envs.py b/vllm/envs.py
+index ed62659cf..e1c9af18d 100755
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -50,6 +51,11 @@ if TYPE_CHECKING:
+     VLLM_PP_LAYER_PARTITION: str | None = None
+     VLLM_CPU_KVCACHE_SPACE: int | None = 0
+     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
++    VLLM_CPU_FUSED_CPP_STRICT: bool = False
++    VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT: bool = True
++    VLLM_CPU_MOE_PREPACKED_DIR: str | None = None
++    VLLM_CPU_MOE_PREPACK_EXPORT_DIR: str | None = None
++    VLLM_CPU_MOE_PREPACK_PREFAULT: bool = False
+     VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
+     VLLM_CPU_ATTN_SPLIT_KV: bool = True
+     VLLM_ZENTORCH_WEIGHT_PREPACK: bool = True
+@@ -874,6 +880,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # (CPU backend only) CPU core ids bound by OpenMP threads, e.g., "0-31",
+     # "0,1,2", "0-31,33". CPU cores of different ranks are separated by '|'.
+     "VLLM_CPU_OMP_THREADS_BIND": lambda: os.getenv("VLLM_CPU_OMP_THREADS_BIND", "auto"),
++    # (Arm CPU backend only) require every DeepSeek V4 fused_cpp target path
++    # to be available instead of silently selecting an upstream fallback.
++    "VLLM_CPU_FUSED_CPP_STRICT": lambda: bool(
++        int(os.getenv("VLLM_CPU_FUSED_CPP_STRICT", "0"))
++    ),
++    # (CPU backend, DeepSeek V4, TP > 1) route each rank's share of the prefill
++    # tokens and all-gather the top-k instead of running the replicated router
++    # gate on every rank. Results are identical; 0 restores the replicated gate.
++    "VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT": lambda: bool(
++        int(os.getenv("VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT", "1"))
++    ),
++    "VLLM_CPU_MOE_PREPACKED_DIR": lambda: os.getenv("VLLM_CPU_MOE_PREPACKED_DIR"),
++    "VLLM_CPU_MOE_PREPACK_EXPORT_DIR": lambda: os.getenv(
++        "VLLM_CPU_MOE_PREPACK_EXPORT_DIR"
++    ),
++    "VLLM_CPU_MOE_PREPACK_PREFAULT": lambda: bool(
++        int(os.getenv("VLLM_CPU_MOE_PREPACK_PREFAULT", "0"))
++    ),
+     # (CPU backend only) CPU cores not used by OMP threads .
+     # Those CPU cores will not be used by OMP threads of a rank.
+     "VLLM_CPU_NUM_OF_RESERVED_CPU": lambda: (
+@@ -2290,6 +2314,9 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_V1_OUTPUT_PROC_CHUNK_SIZE",
+         "VLLM_CPU_KVCACHE_SPACE",
+         "VLLM_CPU_MOE_PREPACK",
++        "VLLM_CPU_MOE_PREPACKED_DIR",
++        "VLLM_CPU_MOE_PREPACK_EXPORT_DIR",
++        "VLLM_CPU_MOE_PREPACK_PREFAULT",
+         "VLLM_ZENTORCH_WEIGHT_PREPACK",
+         "VLLM_TEST_FORCE_LOAD_FORMAT",
+         "VLLM_ENABLE_CUDA_COMPATIBILITY",
+diff --git a/vllm/models/deepseek_v4/__init__.py b/vllm/models/deepseek_v4/__init__.py
+index c7dd948f7..058bf21aa 100644
+--- a/vllm/models/deepseek_v4/__init__.py
++++ b/vllm/models/deepseek_v4/__init__.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """DeepSeek V4 model — hardware-isolated entry point.
+@@ -14,7 +15,13 @@ from .quant_config import DeepseekV4FP8Config
+ # Pick the per-platform implementation. The NVIDIA branch is the static
+ # default that mypy sees; the ROCm/XPU branches override at runtime and are
+ # kept type-compatible via ``# type: ignore[assignment]``.
+-if current_platform.is_rocm():
++if current_platform.is_cpu():
++    from .cpu.dspark import (  # type: ignore[assignment]
++        DSparkDeepseekV4ForCausalLM,
++    )
++    from .cpu.model import DeepseekV4ForCausalLM  # type: ignore[assignment]
++    from .cpu.mtp import DeepSeekV4MTP  # type: ignore[assignment]
++elif current_platform.is_rocm():
+     from .amd.dspark import (  # type: ignore[assignment]
+         DSparkDeepseekV4ForCausalLM,
+     )
+diff --git a/vllm/models/deepseek_v4/cpu/__init__.py b/vllm/models/deepseek_v4/cpu/__init__.py
+new file mode 100644
+index 000000000..9f1902c95
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/__init__.py
+@@ -0,0 +1,19 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU implementation of the DeepSeek V4 model family.
++
++This package is deliberately isolated from the CUDA, ROCm, XPU, Triton, and
++TileLang implementations.  Importing DeepSeek V4 on a CPU host must therefore
++remain possible in a minimal Torch + fused_cpp installation.
++"""
++
++from .dspark import DSparkDeepseekV4ForCausalLM
++from .model import DeepseekV4ForCausalLM
++from .mtp import DeepSeekV4MTP
++
++__all__ = [
++    "DSparkDeepseekV4ForCausalLM",
++    "DeepSeekV4MTP",
++    "DeepseekV4ForCausalLM",
++]
+diff --git a/vllm/models/deepseek_v4/cpu/attention.py b/vllm/models/deepseek_v4/cpu/attention.py
+new file mode 100644
+index 000000000..7b89a220a
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/attention.py
+@@ -0,0 +1,1459 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek V4 sparse MLA for CPU.
++
++The class follows the v0.28 attention data flow, but every fallback in this
++module is implemented with regular Torch CPU operators.  Fused Arm operators
++are prepared lazily after checkpoint loading and never import a GPU backend.
++"""
++
++import os
++from typing import Any, cast
++
++import torch
++import torch.nn as nn
++
++import vllm.envs as envs
++from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    tensor_model_parallel_all_reduce,
++)
++from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
++from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    MergedColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.models.utils import extract_layer_index
++from vllm.model_executor.utils import replace_parameter, set_weight_attrs
++from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
++from vllm.utils.cpu_resource_utils import parse_id_list
++from vllm.utils.math_utils import cdiv
++from vllm.v1.attention.backend import AttentionBackend
++from vllm.v1.kv_cache_interface import (
++    KVCacheSpec,
++    MLAAttentionSpec,
++    SlidingWindowMLASpec,
++)
++from vllm.v1.utils import record_function_or_nullcontext
++
++from .ops import (
++    apply_rope_tail,
++    compress_and_store,
++    gather_paged_cache,
++    rms_norm,
++    save_compressor_states,
++    sparse_mla_reference,
++    write_paged_cache,
++)
++from .sparse_mla import (
++    DeepseekV4CPUCompressorBackend,
++    DeepseekV4CPUCompressorMetadata,
++    DeepseekV4CPUSparseMLABackend,
++    DeepseekV4CPUSparseMLAMetadata,
++    DeepseekV4CPUSWABackend,
++    DeepseekV4CPUSWAMetadata,
++)
++
++logger = init_logger(__name__)
++
++
++def _linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
++    output = module(x)
++    return output[0] if isinstance(output, tuple) else output
++
++
++def _compressed_prefill_ranges(
++    positions: torch.Tensor,
++    req_ids: torch.Tensor,
++    seq_lens: torch.Tensor,
++    compress_ratio: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Build fused indexer ranges without per-token Python synchronization."""
++    compressed_lens = torch.div(seq_lens, compress_ratio, rounding_mode="floor").to(
++        torch.int32
++    )
++    cu_seq_lens = torch.cat((compressed_lens.new_zeros(1), compressed_lens.cumsum(0)))
++    starts = cu_seq_lens[req_ids.to(torch.long)]
++    ends = starts + torch.div(
++        positions.to(torch.int64) + 1,
++        compress_ratio,
++        rounding_mode="floor",
++    ).to(torch.int32)
++    return cu_seq_lens, starts, ends
++
++
++def _mark_joint_weight(module: nn.Module) -> None:
++    module._cpu_keep_raw_weight = True
++
++
++def _cpu_core_ids() -> tuple[int, ...]:
++    binding = envs.VLLM_CPU_OMP_THREADS_BIND
++    rank = get_tensor_model_parallel_rank()
++    if binding not in ("auto", "nobind"):
++        rank_bindings = binding.split("|")
++        if rank < len(rank_bindings):
++            ids = tuple(parse_id_list(rank_bindings[rank]))
++            if ids:
++                return ids
++    if hasattr(os, "sched_getaffinity"):
++        return tuple(sorted(os.sched_getaffinity(0)))
++    return tuple(range(torch.get_num_threads()))
++
++
++class _CPUCacheLayer(nn.Module, AttentionLayerBase):
++    def __init__(
++        self,
++        *,
++        head_dim: int,
++        dtype: torch.dtype,
++        block_size: int,
++        prefix: str,
++        backend_cls: type[AttentionBackend],
++        compress_ratio: int = 1,
++        sliding_window: int | None = None,
++    ) -> None:
++        super().__init__()
++        self.head_dim = head_dim
++        self.dtype = dtype
++        self.block_size = block_size
++        self.prefix = prefix
++        self.backend_cls = backend_cls
++        self.compress_ratio = compress_ratio
++        self.sliding_window = sliding_window
++        self.kv_cache = torch.tensor([])
++        context = get_current_vllm_config().compilation_config.static_forward_context
++        if prefix in context:
++            raise ValueError(f"Duplicate layer name: {prefix}")
++        context[prefix] = self
++
++    def get_attn_backend(self) -> type[AttentionBackend]:
++        return self.backend_cls
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
++        if self.sliding_window is not None:
++            return SlidingWindowMLASpec(
++                block_size=self.block_size,
++                num_kv_heads=1,
++                head_size=self.head_dim,
++                dtype=self.dtype,
++                sliding_window=self.sliding_window,
++                alignment=max(1, self.head_dim * self.dtype.itemsize),
++            )
++        return MLAAttentionSpec(
++            block_size=self.block_size,
++            num_kv_heads=1,
++            head_size=self.head_dim,
++            dtype=self.dtype,
++            compress_ratio=self.compress_ratio,
++            alignment=max(1, self.head_dim * self.dtype.itemsize),
++            model_version="deepseek_v4",
++        )
++
++    def forward(self): ...
++
++
++class DeepseekV4CPUCompressor(nn.Module):
++    def __init__(
++        self,
++        *,
++        vllm_config: VllmConfig,
++        compress_ratio: int,
++        hidden_size: int,
++        head_dim: int,
++        prefix: str,
++        output_cache_prefix: str,
++    ) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.compress_ratio = compress_ratio
++        self.head_dim = head_dim
++        self.rope_dim = config.qk_rope_head_dim
++        self.overlap = compress_ratio == 4
++        self.coff = 2 if self.overlap else 1
++        self.prefix = prefix
++        self.output_cache_prefix = output_cache_prefix
++        self.norm_eps = config.rms_norm_eps
++
++        self.ape = nn.Parameter(
++            torch.empty(compress_ratio, self.coff * head_dim, dtype=torch.float32),
++            requires_grad=False,
++        )
++        self.fused_wkv_wgate = MergedColumnParallelLinear(
++            hidden_size,
++            [self.coff * head_dim, self.coff * head_dim],
++            bias=False,
++            return_bias=False,
++            quant_config=None,
++            disable_tp=True,
++            prefix=f"{prefix}.fused_wkv_wgate",
++        )
++        _mark_joint_weight(self.fused_wkv_wgate)
++        self.norm = RMSNorm(head_dim, self.norm_eps)
++        state_block_size = 4 if compress_ratio == 4 else 8
++        self.state_cache = _CPUCacheLayer(
++            head_dim=2 * self.coff * head_dim,
++            dtype=torch.float32,
++            block_size=state_block_size,
++            prefix=f"{prefix}.state_cache",
++            backend_cls=DeepseekV4CPUCompressorBackend,
++            sliding_window=self.coff * compress_ratio,
++        )
++        self._static_forward_context = (
++            vllm_config.compilation_config.static_forward_context
++        )
++
++    def project(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return _linear(self.fused_wkv_wgate, hidden_states).float()
++
++    def forward(
++        self,
++        projected_kv_score: torch.Tensor,
++        positions: torch.Tensor,
++        rotary_emb: nn.Module,
++    ) -> None:
++        metadata = get_forward_context().attn_metadata
++        if not isinstance(metadata, dict):
++            return
++        state_metadata = cast(
++            DeepseekV4CPUCompressorMetadata,
++            metadata[self.state_cache.prefix],
++        )
++        output_metadata = cast(
++            DeepseekV4CPUSparseMLAMetadata,
++            metadata[self.output_cache_prefix],
++        )
++        kv, score = projected_kv_score.split(
++            [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
++        )
++        save_compressor_states(
++            kv,
++            score,
++            self.ape,
++            positions,
++            self.state_cache.kv_cache,
++            state_metadata.slot_mapping,
++            self.compress_ratio,
++        )
++        output_layer = self._static_forward_context[self.output_cache_prefix]
++        compress_and_store(
++            state_cache=self.state_cache.kv_cache,
++            state_metadata=state_metadata,
++            output_cache=output_layer.kv_cache,
++            output_metadata=output_metadata,
++            positions=positions,
++            norm_weight=self.norm.weight,
++            norm_eps=self.norm_eps,
++            cos_sin_cache=rotary_emb.cos_sin_cache,
++            head_dim=self.head_dim,
++            rope_dim=self.rope_dim,
++            compress_ratio=self.compress_ratio,
++            overlap=self.overlap,
++        )
++
++
++class DeepseekV4CPUIndexer(nn.Module):
++    def __init__(
++        self,
++        *,
++        vllm_config: VllmConfig,
++        hidden_size: int,
++        q_lora_rank: int,
++        quant_config: QuantizationConfig | None,
++        cache_config: CacheConfig,
++        compress_ratio: int,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.prefix = prefix
++        self.n_heads = config.index_n_heads
++        self.head_dim = config.index_head_dim
++        self.rope_dim = config.qk_rope_head_dim
++        self.topk = config.index_topk
++        self.compress_ratio = compress_ratio
++        self.softmax_scale = self.head_dim**-0.5
++        self.head_scale = self.n_heads**-0.5
++
++        self.wq_b = ReplicatedLinear(
++            q_lora_rank,
++            self.n_heads * self.head_dim,
++            bias=False,
++            return_bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wq_b",
++        )
++        self.weights_proj = ReplicatedLinear(
++            hidden_size,
++            self.n_heads,
++            bias=False,
++            return_bias=False,
++            quant_config=None,
++            prefix=f"{prefix}.weights_proj",
++        )
++        _mark_joint_weight(self.wq_b)
++        _mark_joint_weight(self.weights_proj)
++        self.k_cache = _CPUCacheLayer(
++            head_dim=self.head_dim,
++            dtype=torch.bfloat16,
++            block_size=cache_config.block_size,
++            prefix=f"{prefix}.k_cache",
++            backend_cls=DeepseekV4CPUSparseMLABackend,
++            compress_ratio=compress_ratio,
++        )
++        self.compressor = DeepseekV4CPUCompressor(
++            vllm_config=vllm_config,
++            compress_ratio=compress_ratio,
++            hidden_size=hidden_size,
++            head_dim=self.head_dim,
++            prefix=f"{prefix}.compressor",
++            output_cache_prefix=self.k_cache.prefix,
++        )
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        qr: torch.Tensor,
++        projected_kv_score: torch.Tensor,
++        projected_weights: torch.Tensor,
++        positions: torch.Tensor,
++        rotary_emb: nn.Module,
++    ) -> torch.Tensor:
++        self.compressor(projected_kv_score, positions, rotary_emb)
++        q = _linear(self.wq_b, qr).reshape(-1, self.n_heads, self.head_dim)
++        q = apply_rope_tail(q, positions, rotary_emb.cos_sin_cache, self.rope_dim)
++        weights = projected_weights.float() * self.softmax_scale * self.head_scale
++
++        metadata_dict = get_forward_context().attn_metadata
++        if not isinstance(metadata_dict, dict):
++            return torch.full(
++                (q.shape[0], self.topk),
++                -1,
++                dtype=torch.int32,
++                device=q.device,
++            )
++        metadata = cast(
++            DeepseekV4CPUSparseMLAMetadata,
++            metadata_dict[self.k_cache.prefix],
++        )
++        output = torch.full(
++            (q.shape[0], self.topk),
++            -1,
++            dtype=torch.int32,
++            device=q.device,
++        )
++        for token in range(q.shape[0]):
++            count = int((int(positions[token].item()) + 1) // self.compress_ratio)
++            if count <= 0:
++                continue
++            req = int(metadata.req_id_per_token[token].item())
++            logical = torch.arange(count, device=q.device)
++            reqs = torch.full_like(logical, req)
++            block_numbers = metadata.block_table[
++                reqs, logical // metadata.storage_block_size
++            ].to(torch.long)
++            slots = (
++                block_numbers * metadata.storage_block_size
++                + logical % metadata.storage_block_size
++            )
++            keys = gather_paged_cache(self.k_cache.kv_cache, slots).float()
++            scores = torch.zeros(count, dtype=torch.float32, device=q.device)
++            for head in range(self.n_heads):
++                scores.add_(
++                    torch.relu(keys @ q[token, head].float()) * weights[token, head]
++                )
++            take = min(self.topk, count)
++            output[token, :take] = torch.topk(scores, take, sorted=False).indices.to(
++                torch.int32
++            )
++        return output
++
++
++class DeepseekV4CPUAttention(nn.Module, AttentionLayerBase):
++    backend_cls = DeepseekV4CPUSparseMLABackend
++
++    @classmethod
++    def get_padded_num_q_heads(cls, num_heads: int) -> int:
++        return num_heads
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        prefix: str,
++        topk_indices_buffer: torch.Tensor | None = None,
++        **_: Any,
++    ) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        quant_config = vllm_config.quant_config
++        cache_config = vllm_config.cache_config
++        assert cache_config is not None
++        tp_size = vllm_config.parallel_config.tensor_parallel_size
++        layer_id = extract_layer_index(prefix)
++
++        self.prefix = prefix
++        self.hidden_size = config.hidden_size
++        self.n_heads = config.num_attention_heads
++        self.n_local_heads = self.n_heads // tp_size
++        self.q_lora_rank = config.q_lora_rank
++        self.o_lora_rank = config.o_lora_rank
++        self.head_dim = config.head_dim
++        self.rope_dim = config.qk_rope_head_dim
++        self.nope_dim = self.head_dim - self.rope_dim
++        self.n_groups = config.o_groups
++        self.n_local_groups = self.n_groups // tp_size
++        self.heads_per_group = self.n_local_heads // self.n_local_groups
++        self.window_size = config.sliding_window
++        self.compress_ratio = (
++            max(1, config.compress_ratios[layer_id])
++            if layer_id < config.num_hidden_layers
++            else 1
++        )
++        self.eps = config.rms_norm_eps
++        self.scale = self.head_dim**-0.5
++        self.topk_indices_buffer = topk_indices_buffer
++        self.layer_id = layer_id
++        self.is_mtp_block = layer_id >= config.num_hidden_layers
++        self.max_model_len = vllm_config.model_config.max_model_len
++        self.max_num_batched_tokens = (
++            vllm_config.scheduler_config.max_num_batched_tokens
++        )
++        self._fused_input_weights: Any | None = None
++        self._fused_post_weights: Any | None = None
++        self._fused_inv_woa_weights: Any | None = None
++        self._fused_inv_woa_cos_sin_cache: torch.Tensor | None = None
++        self._fused_wo_b_w8a8: Any | None = None
++        self._fused_ops: dict[str, Any] | None = None
++        self._fused_disabled_reason: str | None = None
++        self._weights_prepared = False
++        self._cores = _cpu_core_ids()
++
++        self.attn_sink = nn.Parameter(
++            torch.full((self.n_local_heads,), -float("inf"), dtype=torch.float32),
++            requires_grad=False,
++        )
++
++        def load_attn_sink(
++            parameter: torch.nn.Parameter, loaded_weight: torch.Tensor
++        ) -> None:
++            rank = get_tensor_model_parallel_rank()
++            start = rank * self.n_local_heads
++            local = loaded_weight[start : start + self.n_local_heads]
++            parameter.fill_(-float("inf"))
++            parameter[: local.shape[0]].copy_(local)
++
++        set_weight_attrs(self.attn_sink, {"weight_loader": load_attn_sink})
++        self.fused_wqa_wkv = MergedColumnParallelLinear(
++            self.hidden_size,
++            [self.q_lora_rank, self.head_dim],
++            bias=False,
++            # The checkpoint keeps WQ_A/WKV_A in BF16. The synthetic fused
++            # module name does not match its compressed-tensors ignore rules.
++            quant_config=None,
++            disable_tp=True,
++            prefix=f"{prefix}.fused_wqa_wkv",
++        )
++        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
++        self.kv_norm = RMSNorm(self.head_dim, self.eps)
++        self.wq_b = ColumnParallelLinear(
++            self.q_lora_rank,
++            self.n_heads * self.head_dim,
++            bias=False,
++            return_bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wq_b",
++        )
++        self.wo_a = ColumnParallelLinear(
++            self.n_heads * self.head_dim // self.n_groups,
++            self.n_groups * self.o_lora_rank,
++            bias=False,
++            return_bias=False,
++            # Grouped WO_A remains BF16; only WO_B is a W8A8 target.
++            quant_config=None,
++            prefix=f"{prefix}.wo_a",
++        )
++        self.wo_a.is_bmm = True
++        self.wo_a.bmm_batch_size = self.n_local_groups
++        self.wo_b = RowParallelLinear(
++            self.n_groups * self.o_lora_rank,
++            self.hidden_size,
++            bias=False,
++            return_bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wo_b",
++        )
++        for module in (self.fused_wqa_wkv, self.wq_b, self.wo_a):
++            _mark_joint_weight(module)
++        self.wo_b._cpu_fused_cpp_linear_enabled = True
++        self.wo_b._cpu_fused_cpp_linear_required = envs.VLLM_CPU_FUSED_CPP_STRICT
++        if not self.is_mtp_block:
++            for module in (self.wq_b, self.wo_b):
++                module._cpu_fused_cpp_joint_int8_owned = True
++        else:
++            # The real checkpoint MTP block is intentionally outside the 107
++            # full-model W8A8 projection targets.  Materialize its two INT8
++            # linears once as BF16 and keep the ordinary vLLM call sites.
++            for module in (self.wq_b, self.wo_b):
++                module._cpu_int8_dequantize_to_bf16 = True
++
++        self.rotary_emb = build_deepseek_v4_rope(
++            config,
++            head_dim=self.head_dim,
++            rope_head_dim=self.rope_dim,
++            max_position_embeddings=config.max_position_embeddings,
++            compress_ratio=self.compress_ratio,
++        )
++        self.indexer_rotary_emb = self.rotary_emb
++        self.kv_cache = torch.tensor([])
++        context = vllm_config.compilation_config.static_forward_context
++        if prefix in context:
++            raise ValueError(f"Duplicate layer name: {prefix}")
++        context[prefix] = self
++
++        self.swa_cache_layer = _CPUCacheLayer(
++            head_dim=self.head_dim,
++            dtype=torch.bfloat16,
++            block_size=64,
++            prefix=f"{prefix}.swa_cache",
++            backend_cls=DeepseekV4CPUSWABackend,
++            sliding_window=self.window_size,
++        )
++        self.compressor: DeepseekV4CPUCompressor | None = None
++        if self.compress_ratio > 1:
++            self.compressor = DeepseekV4CPUCompressor(
++                vllm_config=vllm_config,
++                compress_ratio=self.compress_ratio,
++                hidden_size=self.hidden_size,
++                head_dim=self.head_dim,
++                prefix=f"{prefix}.compressor",
++                output_cache_prefix=prefix,
++            )
++
++        self.indexer: DeepseekV4CPUIndexer | None = None
++        if self.compress_ratio == 4:
++            self.indexer = DeepseekV4CPUIndexer(
++                vllm_config=vllm_config,
++                hidden_size=self.hidden_size,
++                q_lora_rank=self.q_lora_rank,
++                quant_config=quant_config,
++                cache_config=cache_config,
++                compress_ratio=self.compress_ratio,
++                prefix=f"{prefix}.indexer",
++            )
++            if not self.is_mtp_block:
++                self.indexer.wq_b._cpu_fused_cpp_joint_int8_owned = True
++
++    def get_attn_backend(self) -> type[AttentionBackend]:
++        return self.backend_cls
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
++        if self.compress_ratio <= 1:
++            return None
++        return MLAAttentionSpec(
++            block_size=vllm_config.cache_config.block_size,
++            num_kv_heads=1,
++            head_size=self.head_dim,
++            dtype=torch.bfloat16,
++            compress_ratio=self.compress_ratio,
++            alignment=self.head_dim * torch.bfloat16.itemsize,
++            model_version="deepseek_v4",
++        )
++
++    def _input_projections(
++        self, hidden_states: torch.Tensor
++    ) -> tuple[
++        torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
++    ]:
++        qr_kv = _linear(self.fused_wqa_wkv, hidden_states)
++        main_score = (
++            self.compressor.project(hidden_states)
++            if self.compressor is not None
++            else None
++        )
++        index_score = None
++        index_weights = None
++        if self.indexer is not None:
++            index_score = self.indexer.compressor.project(hidden_states)
++            index_weights = _linear(self.indexer.weights_proj, hidden_states)
++        return qr_kv, main_score, index_score, index_weights
++
++    def _prepare_q_kv(
++        self,
++        qr: torch.Tensor,
++        kv: torch.Tensor,
++        positions: torch.Tensor,
++        swa_metadata: DeepseekV4CPUSWAMetadata,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        q = _linear(self.wq_b, qr).reshape(-1, self.n_local_heads, self.head_dim)
++        q = rms_norm(q, None, self.eps)
++        q = apply_rope_tail(q, positions, self.rotary_emb.cos_sin_cache, self.rope_dim)
++        kv = apply_rope_tail(
++            kv, positions, self.rotary_emb.cos_sin_cache, self.rope_dim
++        )
++        write_paged_cache(
++            self.swa_cache_layer.kv_cache,
++            kv,
++            swa_metadata.slot_mapping,
++        )
++        return q, kv
++
++    @staticmethod
++    def _logical_slots(
++        logical: torch.Tensor,
++        req: int,
++        metadata: DeepseekV4CPUSparseMLAMetadata,
++    ) -> torch.Tensor:
++        reqs = torch.full_like(logical, req)
++        blocks = metadata.block_table[reqs, logical // metadata.storage_block_size].to(
++            torch.long
++        )
++        return (
++            blocks * metadata.storage_block_size + logical % metadata.storage_block_size
++        )
++
++    def _candidate_rows(
++        self,
++        token: int,
++        positions: torch.Tensor,
++        swa_metadata: DeepseekV4CPUSWAMetadata,
++        sparse_metadata: DeepseekV4CPUSparseMLAMetadata | None,
++        indexer_topk: torch.Tensor | None,
++    ) -> torch.Tensor:
++        if token < swa_metadata.num_decode_tokens:
++            swa_slots = swa_metadata.decode_swa_indices[token]
++            swa_len = int(swa_metadata.decode_swa_lens[token].item())
++        else:
++            assert swa_metadata.prefill_swa_indices is not None
++            assert swa_metadata.prefill_swa_lens is not None
++            local = token - swa_metadata.num_decode_tokens
++            swa_slots = swa_metadata.prefill_swa_indices[local]
++            swa_len = int(swa_metadata.prefill_swa_lens[local].item())
++        rows = [
++            gather_paged_cache(
++                self.swa_cache_layer.kv_cache,
++                swa_slots[:swa_len].to(torch.long),
++            )
++        ]
++        if sparse_metadata is not None and self.compress_ratio > 1:
++            count = int((int(positions[token].item()) + 1) // self.compress_ratio)
++            if self.compress_ratio == 4 and indexer_topk is not None:
++                logical = indexer_topk[token]
++                logical = logical[logical >= 0].to(torch.long)
++                logical = logical[logical < count]
++            else:
++                logical = torch.arange(count, device=positions.device)
++            if logical.numel():
++                req = int(sparse_metadata.req_id_per_token[token].item())
++                slots = self._logical_slots(logical, req, sparse_metadata)
++                rows.insert(0, gather_paged_cache(self.kv_cache, slots))
++        return torch.cat(rows, dim=0)
++
++    def _execute_fused_input(
++        self, hidden_states: torch.Tensor
++    ) -> (
++        tuple[
++            torch.Tensor,
++            torch.Tensor,
++            torch.Tensor | None,
++            torch.Tensor | None,
++            torch.Tensor | None,
++        ]
++        | None
++    ):
++        if self._fused_input_weights is None or self._fused_ops is None:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp attention input weights missing")
++            return None
++        try:
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_attention/input_fused_cpp"
++            ):
++                return self._fused_ops["input_normed"](
++                    hidden_states,
++                    self._fused_input_weights,
++                    self.q_norm.weight,
++                    self.kv_norm.weight,
++                    self.q_lora_rank,
++                    self.head_dim,
++                    self.eps,
++                    self._cores,
++                )
++        except (RuntimeError, TypeError, ValueError) as exc:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp attention input failed") from exc
++            logger.warning_once(
++                "DeepSeek V4 fused_cpp input stage failed (%s); using Torch.", exc
++            )
++            return None
++
++    def _compressor_state(
++        self,
++        compressor: DeepseekV4CPUCompressor,
++        metadata: dict[str, Any],
++    ) -> Any:
++        assert self._fused_ops is not None
++        state = cast(
++            DeepseekV4CPUCompressorMetadata,
++            metadata[compressor.state_cache.prefix],
++        )
++        output = cast(
++            DeepseekV4CPUSparseMLAMetadata,
++            metadata[compressor.output_cache_prefix],
++        )
++        output_layer = compressor._static_forward_context[
++            compressor.output_cache_prefix
++        ]
++        return self._fused_ops["CompressorState"](
++            ape=compressor.ape,
++            state_cache=compressor.state_cache.kv_cache,
++            state_slot_mapping=state.slot_mapping,
++            token_to_req_indices=state.token_to_req_indices,
++            block_table=state.block_table,
++            kv_cache=output_layer.kv_cache,
++            kv_slot_mapping=output.slot_mapping,
++            norm_weight=compressor.norm.weight,
++            compress_ratio=compressor.compress_ratio,
++            rms_norm_eps=compressor.norm_eps,
++        )
++
++    def _c4_prefill_metadata(
++        self,
++        positions: torch.Tensor,
++        sparse_metadata: DeepseekV4CPUSparseMLAMetadata,
++        swa_metadata: DeepseekV4CPUSWAMetadata,
++    ) -> Any | None:
++        if self._fused_ops is None or self.indexer is None:
++            return None
++        if (
++            swa_metadata.num_decode_tokens
++            or swa_metadata.num_prefill_tokens != positions.shape[0]
++        ):
++            return None
++        cu_seq_lens = sparse_metadata.c4a_prefill_cu_seq_lens
++        starts = sparse_metadata.c4a_prefill_starts
++        ends = sparse_metadata.c4a_prefill_ends
++        if cu_seq_lens is None or starts is None or ends is None:
++            cu_seq_lens, starts, ends = _compressed_prefill_ranges(
++                positions,
++                sparse_metadata.req_id_per_token,
++                swa_metadata.seq_lens,
++                self.compress_ratio,
++            )
++        return self._fused_ops["Prefill"](
++            cu_seq_lens=cu_seq_lens,
++            cu_seqlen_ks=starts,
++            cu_seqlen_ke=ends,
++            block_table=sparse_metadata.block_table,
++            topk_tokens=self.indexer.topk,
++        )
++
++    def _execute_fused_post(
++        self,
++        qr: torch.Tensor,
++        kv: torch.Tensor,
++        main_score: torch.Tensor | None,
++        index_score: torch.Tensor | None,
++        index_weights: torch.Tensor | None,
++        positions: torch.Tensor,
++        metadata: dict[str, Any],
++    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
++        if self._fused_post_weights is None or self._fused_ops is None:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT and not self.is_mtp_block:
++                raise RuntimeError("required fused_cpp post-GEMM weights missing")
++            return None
++        swa_metadata = cast(
++            DeepseekV4CPUSWAMetadata,
++            metadata[self.swa_cache_layer.prefix],
++        )
++        sparse_metadata = (
++            cast(DeepseekV4CPUSparseMLAMetadata, metadata[self.prefix])
++            if self.compress_ratio > 1
++            else None
++        )
++        prefill = None
++        if self.indexer is not None:
++            assert sparse_metadata is not None
++            indexer_meta = cast(
++                DeepseekV4CPUSparseMLAMetadata,
++                metadata[self.indexer.k_cache.prefix],
++            )
++            prefill = self._c4_prefill_metadata(positions, indexer_meta, swa_metadata)
++            if prefill is None:
++                # The packed C4A post kernel only accepts a pure prefill batch.
++                # Decode and mixed batches use the Torch Q/RoPE/indexer path.
++                logger.warning_once(
++                    "DeepSeek V4 C4A fused post is prefill-only; "
++                    "decode and mixed batches use the Torch post path."
++                )
++                return None
++        try:
++            swa = self._fused_ops["SWAState"](
++                kv_cache=self.swa_cache_layer.kv_cache,
++                slot_mapping=swa_metadata.slot_mapping,
++            )
++            main_compressor = (
++                self._compressor_state(self.compressor, metadata)
++                if self.compressor is not None
++                else None
++            )
++            indexer_compressor = (
++                self._compressor_state(self.indexer.compressor, metadata)
++                if self.indexer is not None
++                else None
++            )
++            inputs = self._fused_ops["PostInputs"](
++                qr=qr,
++                kv=kv,
++                positions=positions.to(torch.int64),
++                main_wq_b_weight=getattr(self.wq_b, "weight", torch.empty(0)),
++                main_cos_sin_cache=self.rotary_emb.cos_sin_cache,
++                swa=swa,
++                main_head_dim=self.head_dim,
++                q_eps=self.eps,
++                kv_score=main_score,
++                indexer_kv_score=index_score,
++                indexer_weights=index_weights,
++                indexer_wq_b_weight=(
++                    getattr(self.indexer.wq_b, "weight", None)
++                    if self.indexer is not None
++                    else None
++                ),
++                indexer_cos_sin_cache=(
++                    self.indexer_rotary_emb.cos_sin_cache
++                    if self.indexer is not None
++                    else None
++                ),
++                mla_compressor=main_compressor,
++                indexer_compressor=indexer_compressor,
++                topk_indices_buffer=(
++                    self.topk_indices_buffer if self.indexer is not None else None
++                ),
++                prefill=prefill,
++                prepared_weights=self._fused_post_weights,
++            )
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_attention/post_fused_cpp"
++            ):
++                return self._fused_ops["post"](inputs, self._fused_post_weights)
++        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp post-GEMM stage failed") from exc
++            logger.warning_once(
++                "DeepSeek V4 fused_cpp post stage failed (%s); using Torch.", exc
++            )
++            return None
++
++    def _run_fused_sparse(
++        self,
++        q: torch.Tensor,
++        key_rows: list[torch.Tensor],
++        out: torch.Tensor,
++    ) -> bool:
++        if self._fused_ops is None:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp sparse MLA op is unavailable")
++            return False
++        total = sum(rows.shape[0] for rows in key_rows)
++        if total == 0:
++            out.zero_()
++            return True
++        width = max(rows.shape[0] for rows in key_rows)
++        kv = torch.cat(key_rows, dim=0).unsqueeze(1)
++        indices = torch.full(
++            (len(key_rows), 1, width),
++            -1,
++            dtype=torch.int32,
++            device=q.device,
++        )
++        lengths = torch.empty(len(key_rows), dtype=torch.int32, device=q.device)
++        offset = 0
++        for token, rows in enumerate(key_rows):
++            count = rows.shape[0]
++            lengths[token] = count
++            indices[token, 0, :count] = torch.arange(
++                offset, offset + count, dtype=torch.int32, device=q.device
++            )
++            offset += count
++        try:
++            self._fused_ops["sparse"](
++                q,
++                kv,
++                indices,
++                self.scale,
++                d_v=self.head_dim,
++                attn_sink=self.attn_sink,
++                topk_length=lengths,
++                out=out,
++                return_stats=False,
++            )
++            return True
++        except (RuntimeError, TypeError, ValueError) as exc:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp sparse MLA failed") from exc
++            logger.warning_once(
++                "DeepSeek V4 fused_cpp sparse MLA failed (%s); using Torch.", exc
++            )
++            return False
++
++    def _run_sparse_candidates(
++        self,
++        q: torch.Tensor,
++        positions: torch.Tensor,
++        swa_metadata: DeepseekV4CPUSWAMetadata,
++        sparse_metadata: DeepseekV4CPUSparseMLAMetadata | None,
++        indexer_topk: torch.Tensor | None,
++        out: torch.Tensor,
++    ) -> None:
++        # Mixed batches replicate cached keys per query before concatenation.
++        # Bound these live copies instead of gathering an entire long prefill.
++        query_chunk_size = 32
++        for start in range(0, q.shape[0], query_chunk_size):
++            end = min(start + query_chunk_size, q.shape[0])
++            rows = [
++                self._candidate_rows(
++                    token, positions, swa_metadata, sparse_metadata, indexer_topk
++                )
++                for token in range(start, end)
++            ]
++            if not self._run_fused_sparse(q[start:end], rows, out[start:end]):
++                sparse_mla_reference(
++                    q[start:end], rows, self.scale, self.attn_sink, out[start:end]
++                )
++            del rows
++
++    def _run_fused_prefill(
++        self,
++        q: torch.Tensor,
++        positions: torch.Tensor,
++        sparse_metadata: DeepseekV4CPUSparseMLAMetadata | None,
++        swa_metadata: DeepseekV4CPUSWAMetadata,
++        indexer_topk: torch.Tensor | None,
++        out: torch.Tensor,
++    ) -> bool:
++        all_prefill = (
++            not swa_metadata.num_decodes
++            and swa_metadata.num_prefill_tokens == q.shape[0]
++        )
++        if not all_prefill:
++            return False
++        if self._fused_ops is None or not self._fused_ops["prefill_available"]:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp sparse prefill is unavailable")
++            return False
++        seq_lens = cast(torch.Tensor, swa_metadata.prefill_seq_lens)
++        gather_lens = cast(torch.Tensor, swa_metadata.prefill_gather_lens)
++        num_reqs = seq_lens.shape[0]
++        has_compressed = sparse_metadata is not None and self.compress_ratio > 1
++        N = cdiv(self.max_model_len, self.compress_ratio) if has_compressed else 0
++        M = N + self.window_size + self.max_num_batched_tokens
++        gathered = torch.empty(
++            num_reqs, M, self.head_dim, dtype=torch.bfloat16, device=q.device
++        )
++        compressed_cache = (
++            self.kv_cache if has_compressed else self.swa_cache_layer.kv_cache
++        )
++        compressed_lens = (
++            torch.div(seq_lens, self.compress_ratio, rounding_mode="floor")
++            if has_compressed
++            else seq_lens
++        )
++        compressed_table = (
++            sparse_metadata.block_table
++            if sparse_metadata is not None
++            else swa_metadata.block_table
++        )
++        compressed_block_size = (
++            sparse_metadata.storage_block_size if sparse_metadata is not None else 1
++        )
++        try:
++            self._fused_ops["dual_gather"](
++                gathered,
++                compressed_cache,
++                compressed_lens,
++                compressed_table,
++                compressed_block_size,
++                0,
++                has_compressed,
++                self.swa_cache_layer.kv_cache,
++                seq_lens,
++                gather_lens,
++                swa_metadata.block_table,
++                swa_metadata.block_size,
++                N,
++            )
++            if self.compress_ratio == 4:
++                assert indexer_topk is not None
++                topk_indices = indexer_topk[: q.shape[0]]
++                topk = topk_indices.shape[-1]
++            elif self.compress_ratio == 128:
++                assert sparse_metadata is not None
++                topk_indices = cast(
++                    torch.Tensor, sparse_metadata.c128a_prefill_topk_indices
++                )
++                topk = topk_indices.shape[-1]
++            else:
++                topk_indices = torch.empty(
++                    q.shape[0], 0, dtype=torch.int32, device=q.device
++                )
++                topk = 0
++            combined, lengths = self._fused_ops["combine"](
++                topk_indices,
++                swa_metadata.query_start_loc,
++                seq_lens,
++                gather_lens,
++                self.window_size,
++                self.compress_ratio,
++                topk,
++                M,
++                N,
++            )
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_attention/sparse_fused_cpp"
++            ):
++                self._fused_ops["sparse"](
++                    q,
++                    gathered.view(-1, 1, self.head_dim),
++                    combined.unsqueeze(1),
++                    self.scale,
++                    d_v=self.head_dim,
++                    attn_sink=self.attn_sink,
++                    topk_length=lengths,
++                    out=out,
++                    return_stats=False,
++                )
++            return True
++        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused_cpp sparse prefill failed") from exc
++            logger.warning_once(
++                "DeepSeek V4 fused_cpp sparse prefill failed (%s); using Torch.",
++                exc,
++            )
++            return False
++
++    def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
++        if self._fused_inv_woa_weights is not None and self._fused_ops is not None:
++            assert self._fused_inv_woa_cos_sin_cache is not None
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_attention/output_inv_rope_woa_fused_cpp"
++            ):
++                z = self._fused_ops["inv_woa"](
++                    o,
++                    positions,
++                    self._fused_inv_woa_cos_sin_cache,
++                    self._fused_inv_woa_weights,
++                    core_ids=self._cores,
++                )
++        else:
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                raise RuntimeError("required fused inverse-RoPE WO_A weights missing")
++            o = apply_rope_tail(
++                o,
++                positions,
++                self.rotary_emb.cos_sin_cache,
++                self.rope_dim,
++                inverse=True,
++            )
++            grouped = o.reshape(
++                o.shape[0],
++                self.n_local_groups,
++                self.heads_per_group * self.head_dim,
++            )
++            weight = self.wo_a.weight.reshape(
++                self.n_local_groups,
++                self.o_lora_rank,
++                self.heads_per_group * self.head_dim,
++            )
++            z = torch.einsum("bgr,gdr->bgd", grouped.float(), weight.float()).to(
++                o.dtype
++            )
++        z_flat = z.flatten(1)
++        if self._fused_wo_b_w8a8 is not None:
++            assert self._fused_ops is not None
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_attention/output_wo_b_w8a8"
++            ):
++                output = self._fused_ops["wo_b_w8a8"](
++                    z_flat,
++                    self._fused_wo_b_w8a8,
++                    num_threads=len(self._cores),
++                )
++                if self.wo_b.reduce_results and self.wo_b.tp_size > 1:
++                    output = tensor_model_parallel_all_reduce(output)
++                return output
++        with record_function_or_nullcontext("vllm::deepseek_v4_attention/output_wo_b"):
++            return _linear(self.wo_b, z_flat)
++
++    def process_weights_after_loading(self, dtype: torch.dtype | None = None) -> None:
++        """Prepare joint fused_cpp attention weights after all loads complete."""
++
++        del dtype
++        # v0.28 invokes deferred-attention hooks before the model-level hook.
++        # Keep this idempotent because both paths can visit the same module.
++        if self._weights_prepared:
++            return
++
++        joint_int8_modules = [self.wq_b, self.wo_b]
++        if self.indexer is not None:
++            joint_int8_modules.append(self.indexer.wq_b)
++        requires_fused_w8a8 = any(
++            getattr(module, "_cpu_fused_cpp_joint_int8_owned", False)
++            and isinstance((weight := getattr(module, "weight", None)), torch.Tensor)
++            and weight.dtype == torch.int8
++            and weight.numel() > 0
++            for module in joint_int8_modules
++        )
++
++        def fail_or_fallback(reason: str, cause: Exception | None = None) -> None:
++            self._fused_disabled_reason = reason
++            if envs.VLLM_CPU_FUSED_CPP_STRICT or requires_fused_w8a8:
++                raise RuntimeError(reason) from cause
++
++        try:
++            from fused_cpp import (
++                deepseek_v4_attn_gemm_fused as attn_gemm_ops,
++            )
++            from fused_cpp.deepseek_v4_inv_rope_woa import (
++                _HAS_DEEPSEEK_V4_INV_ROPE_WOA,
++                deepseek_v4_inv_rope_grouped_woa,
++                prepare_deepseek_v4_inv_rope_woa,
++            )
++            from fused_cpp.deepseek_v4_post_gemm_stage import (
++                _HAS_DEEPSEEK_V4_POST_GEMM_C128A_PREPACKED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_DENSE_PREPACKED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_PROJECTED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_STAGE_PREPACKED,
++                CompressorState,
++                PostGemmStageInputs,
++                SparseIndexerPrefillMetadata,
++                SWACacheState,
++                post_gemm_parallel_stage_cpp_prepacked,
++                prepare_deepseek_v4_post_gemm_w8a8_quantized_weights,
++                prepare_deepseek_v4_post_gemm_weights,
++            )
++            from fused_cpp.deepseek_v4_prefill_cache import (
++                _HAS_DEEPSEEK_V4_PREFILL_CACHE_OPS,
++                combine_topk_swa_indices_cpp,
++                dequantize_and_gather_dual_k_cache_cpp,
++            )
++            from fused_cpp.deepseek_v4_w8a8 import (
++                _HAS_DEEPSEEK_V4_W8A8,
++                deepseek_v4_wo_b_w8a8,
++                prepare_deepseek_v4_w8a8_linear_quantized_weight,
++            )
++            from fused_cpp.sparse_mla import flash_mla_sparse_fwd
++        except (ImportError, AttributeError) as exc:
++            fail_or_fallback(f"fused_cpp import failed: {exc}", exc)
++            return
++
++        if not attn_gemm_ops._HAS_DEEPSEEK_V4_ATTN_GEMM_FUSED:
++            fail_or_fallback("attention input fused kernel is unavailable")
++            return
++        self._fused_ops = {
++            "input": attn_gemm_ops.deepseek_v4_attn_gemm_fused_prepacked,
++            "input_normed": (
++                attn_gemm_ops.deepseek_v4_attn_gemm_fused_prepacked_normed
++            ),
++            "post": post_gemm_parallel_stage_cpp_prepacked,
++            "PostInputs": PostGemmStageInputs,
++            "SWAState": SWACacheState,
++            "CompressorState": CompressorState,
++            "Prefill": SparseIndexerPrefillMetadata,
++            "inv_woa": deepseek_v4_inv_rope_grouped_woa,
++            "dual_gather": dequantize_and_gather_dual_k_cache_cpp,
++            "combine": combine_topk_swa_indices_cpp,
++            "sparse": flash_mla_sparse_fwd,
++            "wo_b_w8a8": deepseek_v4_wo_b_w8a8,
++            "post_flags": (
++                _HAS_DEEPSEEK_V4_POST_GEMM_DENSE_PREPACKED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_C128A_PREPACKED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_STAGE_PREPACKED,
++                _HAS_DEEPSEEK_V4_POST_GEMM_PROJECTED,
++            ),
++            "prefill_available": _HAS_DEEPSEEK_V4_PREFILL_CACHE_OPS,
++        }
++
++        def kt(module: nn.Module, name: str) -> torch.Tensor:
++            weight = getattr(module, "weight", None)
++            if (
++                not isinstance(weight, torch.Tensor)
++                or weight.dtype != torch.bfloat16
++                or weight.device.type != "cpu"
++                or weight.ndim != 2
++                or weight.numel() == 0
++            ):
++                raise RuntimeError(f"{name} must retain a CPU BF16 [N, K] weight")
++            return weight.detach().t().contiguous()
++
++        try:
++            self._fused_input_weights = (
++                attn_gemm_ops.prepare_deepseek_v4_attn_gemm_weights(
++                    kt(self.fused_wqa_wkv, "fused_wqa_wkv"),
++                    (
++                        kt(
++                            self.compressor.fused_wkv_wgate,
++                            "compressor projection",
++                        )
++                        if self.compressor is not None
++                        else None
++                    ),
++                    (
++                        kt(
++                            self.indexer.compressor.fused_wkv_wgate,
++                            "indexer compressor projection",
++                        )
++                        if self.indexer is not None
++                        else None
++                    ),
++                    (
++                        kt(
++                            self.indexer.weights_proj,
++                            "indexer weights projection",
++                        )
++                        if self.indexer is not None
++                        else None
++                    ),
++                )
++            )
++        except (RuntimeError, TypeError, ValueError) as exc:
++            fail_or_fallback(f"input preparation failed: {exc}", exc)
++            return
++
++        main_weight = getattr(self.wq_b, "weight", None)
++        indexer_weight = (
++            getattr(self.indexer.wq_b, "weight", None)
++            if self.indexer is not None
++            else None
++        )
++        if not self.is_mtp_block and isinstance(main_weight, torch.Tensor):
++            if main_weight.dtype == torch.int8:
++                if (
++                    not _HAS_DEEPSEEK_V4_W8A8
++                    or not _HAS_DEEPSEEK_V4_POST_GEMM_PROJECTED
++                ):
++                    raise RuntimeError(
++                        "required DeepSeek V4 W8A8 post stage is unavailable"
++                    )
++                main_scale = getattr(self.wq_b, "weight_scale", None)
++                indexer_scale = (
++                    getattr(self.indexer.wq_b, "weight_scale", None)
++                    if self.indexer is not None
++                    else None
++                )
++                if not isinstance(main_scale, torch.Tensor):
++                    raise RuntimeError("main wq_b W8A8 scale is unavailable")
++                self._fused_post_weights = (
++                    prepare_deepseek_v4_post_gemm_w8a8_quantized_weights(
++                        main_weight,
++                        main_scale.reshape(-1).float().contiguous(),
++                        indexer_weight,
++                        (
++                            indexer_scale.reshape(-1).float().contiguous()
++                            if isinstance(indexer_scale, torch.Tensor)
++                            else None
++                        ),
++                    )
++                )
++            elif main_weight.dtype == torch.bfloat16:
++                self._fused_post_weights = prepare_deepseek_v4_post_gemm_weights(
++                    main_weight.contiguous(),
++                    (
++                        indexer_weight.contiguous()
++                        if isinstance(indexer_weight, torch.Tensor)
++                        else None
++                    ),
++                )
++        elif not self.is_mtp_block:
++            raise RuntimeError("required main wq_b source weight is unavailable")
++
++        if _HAS_DEEPSEEK_V4_INV_ROPE_WOA:
++            wo_a_weight = getattr(self.wo_a, "weight", None)
++            if (
++                isinstance(wo_a_weight, torch.Tensor)
++                and wo_a_weight.dtype == torch.bfloat16
++            ):
++                self._fused_inv_woa_weights = prepare_deepseek_v4_inv_rope_woa(
++                    wo_a_weight.contiguous(),
++                    n_groups=self.n_local_groups,
++                    heads_per_group=self.heads_per_group,
++                    head_dim=self.head_dim,
++                    rope_dim=self.rope_dim,
++                    backend="arm_sve_bf16",
++                )
++                self._fused_inv_woa_cos_sin_cache = (
++                    self.rotary_emb.cos_sin_cache.detach().float().contiguous()
++                )
++        if envs.VLLM_CPU_FUSED_CPP_STRICT and self._fused_inv_woa_weights is None:
++            raise RuntimeError("required inverse-RoPE grouped WO_A is unavailable")
++
++        wo_b_weight = getattr(self.wo_b, "weight", None)
++        if (
++            not self.is_mtp_block
++            and isinstance(wo_b_weight, torch.Tensor)
++            and wo_b_weight.dtype == torch.int8
++        ):
++            if not _HAS_DEEPSEEK_V4_W8A8:
++                raise RuntimeError(
++                    "required DeepSeek V4 WO_B W8A8 backend is unavailable"
++                )
++            wo_b_scale = getattr(self.wo_b, "weight_scale", None)
++            if not isinstance(wo_b_scale, torch.Tensor):
++                raise RuntimeError("WO_B W8A8 scale is unavailable")
++            self._fused_wo_b_w8a8 = prepare_deepseek_v4_w8a8_linear_quantized_weight(
++                wo_b_weight,
++                wo_b_scale.reshape(-1).float().contiguous(),
++            )
++
++        if envs.VLLM_CPU_FUSED_CPP_STRICT and not self.is_mtp_block:
++            dense, c128a, c4a, projected = self._fused_ops["post_flags"]
++            post_available = (
++                dense
++                if self.compress_ratio <= 1
++                else (c4a if self.compress_ratio == 4 else c128a)
++            )
++            if not post_available or self._fused_post_weights is None:
++                raise RuntimeError(
++                    "required DeepSeek V4 post-GEMM stage is unavailable"
++                )
++            if not self._fused_ops["prefill_available"]:
++                raise RuntimeError(
++                    "required DeepSeek V4 prefill cache ops are unavailable"
++                )
++
++        def release(module: nn.Module, names: tuple[str, ...] = ("weight",)) -> None:
++            for name in names:
++                value = getattr(module, name, None)
++                if isinstance(value, torch.Tensor):
++                    replace_parameter(
++                        module,
++                        name,
++                        torch.empty(0, dtype=value.dtype, device=value.device),
++                    )
++
++        # Required paths own their packed objects and can release all raw
++        # projection tensors.  W8A8 targets are always required, independent
++        # of the global strict switch.
++        if envs.VLLM_CPU_FUSED_CPP_STRICT:
++            release(self.fused_wqa_wkv)
++            if self.compressor is not None:
++                release(self.compressor.fused_wkv_wgate)
++            if self.indexer is not None:
++                release(self.indexer.compressor.fused_wkv_wgate)
++                release(self.indexer.weights_proj)
++            release(self.wo_a)
++            # wq_b and indexer.wq_b stay resident. Prefill uses the packed
++            # post weights; decode multiplies these raw tensors in Torch.
++        if self._fused_wo_b_w8a8 is not None:
++            release(self.wo_b, ("weight", "weight_scale"))
++
++        logger.info_once(
++            "Prepared fused_cpp DeepSeek V4 CPU attention layer "
++            "(variant=%s, W8A8_post=%s, W8A8_wo_b=%s, threads=%d).",
++            "c4a"
++            if self.indexer is not None
++            else ("c128a" if self.compressor is not None else "dense"),
++            main_weight is not None and main_weight.dtype == torch.int8,
++            self._fused_wo_b_w8a8 is not None,
++            len(self._cores),
++        )
++        self._weights_prepared = True
++
++    def _forward_impl(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        llama_4_scaling: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        del llama_4_scaling
++        fused_input = self._execute_fused_input(hidden_states)
++        if fused_input is not None:
++            qr, kv, main_score, index_score, index_weights = fused_input
++        else:
++            qr_kv, main_score, index_score, index_weights = self._input_projections(
++                hidden_states
++            )
++            qr, kv = qr_kv.split((self.q_lora_rank, self.head_dim), dim=-1)
++            qr = rms_norm(qr, self.q_norm.weight, self.eps)
++            kv = rms_norm(kv, self.kv_norm.weight, self.eps)
++
++        metadata_dict = get_forward_context().attn_metadata
++        if not isinstance(metadata_dict, dict):
++            o = hidden_states.new_zeros(
++                hidden_states.shape[0], self.n_local_heads, self.head_dim
++            )
++            return self._o_proj(o, positions)
++        swa_metadata = cast(
++            DeepseekV4CPUSWAMetadata,
++            metadata_dict[self.swa_cache_layer.prefix],
++        )
++        sparse_metadata = (
++            cast(DeepseekV4CPUSparseMLAMetadata, metadata_dict[self.prefix])
++            if self.compress_ratio > 1
++            else None
++        )
++        fused_post = self._execute_fused_post(
++            qr,
++            kv,
++            main_score,
++            index_score,
++            index_weights,
++            positions,
++            metadata_dict,
++        )
++        if fused_post is not None:
++            q, indexer_topk = fused_post
++        else:
++            q, _ = self._prepare_q_kv(qr, kv, positions, swa_metadata)
++            if self.compressor is not None:
++                assert main_score is not None
++                self.compressor(main_score, positions, self.rotary_emb)
++            indexer_topk = None
++            if self.indexer is not None:
++                assert index_score is not None and index_weights is not None
++                indexer_topk = self.indexer(
++                    hidden_states,
++                    qr,
++                    index_score,
++                    index_weights,
++                    positions,
++                    self.indexer_rotary_emb,
++                )
++
++        o = torch.empty_like(q)
++        if self._run_fused_prefill(
++            q,
++            positions,
++            sparse_metadata,
++            swa_metadata,
++            indexer_topk,
++            o,
++        ):
++            return self._o_proj(o, positions)
++
++        self._run_sparse_candidates(
++            q, positions, swa_metadata, sparse_metadata, indexer_topk, o
++        )
++        return self._o_proj(o, positions)
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        llama_4_scaling: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        with record_function_or_nullcontext("vllm::deepseek_v4_attention"):
++            return self._forward_impl(positions, hidden_states, llama_4_scaling)
++
++
++__all__ = [
++    "DeepseekV4CPUAttention",
++    "DeepseekV4CPUCompressor",
++    "DeepseekV4CPUIndexer",
++]
+diff --git a/vllm/models/deepseek_v4/cpu/dspark.py b/vllm/models/deepseek_v4/cpu/dspark.py
+new file mode 100644
+index 000000000..fe9e1b3cf
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/dspark.py
+@@ -0,0 +1,18 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DSpark registration guard for the CPU-isolated DeepSeek V4 package."""
++
++import torch.nn as nn
++
++
++class DSparkDeepseekV4ForCausalLM(nn.Module):
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__()
++        raise NotImplementedError(
++            "DeepSeek V4 DSpark drafting is not supported by the CPU backend; "
++            "use the CPU MTP draft model or disable speculative decoding."
++        )
++
++
++__all__ = ["DSparkDeepseekV4ForCausalLM"]
+diff --git a/vllm/models/deepseek_v4/cpu/fp8_requant.py b/vllm/models/deepseek_v4/cpu/fp8_requant.py
+new file mode 100644
+index 000000000..da1030227
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/fp8_requant.py
+@@ -0,0 +1,366 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Streaming FP8 checkpoint conversion for DeepSeek V4 CPU W8A8."""
++
++import re
++from collections.abc import Iterable, Iterator
++from dataclasses import dataclass
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
++_EXPERT_RE = re.compile(
++    r"(?:^|\.)ffn\.(?:experts\.\d+|shared_experts)\.w[123]\.weight$"
++)
++_EXPERT_COLUMN_RE = re.compile(
++    r"(?:^|\.)ffn\.(?:experts\.\d+|shared_experts)\.w[13]\.weight$"
++)
++_ATTENTION_INT8_SUFFIXES = (
++    ".attn.wq_b.weight",
++    ".attn.wo_b.weight",
++    ".attn.indexer.wq_b.weight",
++)
++_COLUMN_PARALLEL_SUFFIXES = (
++    ".attn.wq_b.weight",
++    ".attn.wo_a.weight",
++)
++_TP_PRE_SHARDED_ATTR = "_vllm_tp_pre_sharded"
++_FP8_DTYPES = tuple(
++    dtype
++    for dtype in (
++        getattr(torch, "float8_e4m3fn", None),
++        getattr(torch, "float8_e4m3fnuz", None),
++    )
++    if dtype is not None
++)
++
++
++@dataclass
++class _PendingWeight:
++    name: str
++    value: torch.Tensor
++
++
++def is_cpu_w8a8_target(name: str) -> bool:
++    """Return whether a checkpoint weight uses an existing CPU W8A8 kernel."""
++    return bool(_EXPERT_RE.search(name)) or name.endswith(_ATTENTION_INT8_SUFFIXES)
++
++
++def is_column_parallel_fp8_weight(name: str) -> bool:
++    """Return whether a V4 FP8 checkpoint matrix is TP-sharded over rows."""
++    return bool(_EXPERT_COLUMN_RE.search(name)) or name.endswith(
++        _COLUMN_PARALLEL_SUFFIXES
++    )
++
++
++def _slice_column_parallel_pair(
++    name: str,
++    weight: torch.Tensor,
++    scales: torch.Tensor,
++    *,
++    tp_rank: int,
++    tp_size: int,
++    block_rows: int,
++) -> tuple[torch.Tensor, torch.Tensor, bool]:
++    if tp_size == 1 or not is_column_parallel_fp8_weight(name):
++        return weight, scales, False
++    if not 0 <= tp_rank < tp_size:
++        raise ValueError(f"invalid TP rank {tp_rank} for TP size {tp_size}")
++    if weight.shape[0] % tp_size != 0:
++        raise ValueError(
++            f"column-parallel rows {weight.shape[0]} are not divisible by TP {tp_size}"
++        )
++    rows_per_rank = weight.shape[0] // tp_size
++    row_start = tp_rank * rows_per_rank
++    if row_start % block_rows or rows_per_rank % block_rows:
++        raise ValueError(
++            "column-parallel FP8 shard boundaries must align to scale blocks: "
++            f"start={row_start}, rows={rows_per_rank}, block_rows={block_rows}"
++        )
++    scale_start = row_start // block_rows
++    scale_rows = rows_per_rank // block_rows
++    return (
++        weight.narrow(0, row_start, rows_per_rank),
++        scales.narrow(0, scale_start, scale_rows),
++        True,
++    )
++
++
++def _expanded_block_scales(
++    scales: torch.Tensor,
++    *,
++    row_start: int,
++    row_end: int,
++    columns: int,
++    block_size: tuple[int, int],
++) -> torch.Tensor:
++    block_rows, block_columns = block_size
++    first_block = row_start // block_rows
++    last_block = (row_end + block_rows - 1) // block_rows
++    expanded = scales[first_block:last_block].float().repeat_interleave(
++        block_rows, dim=0
++    )
++    offset = row_start - first_block * block_rows
++    expanded = expanded[offset : offset + row_end - row_start]
++    return expanded.repeat_interleave(block_columns, dim=1)[:, :columns]
++
++
++def convert_block_fp8_weight(
++    weight: torch.Tensor,
++    scales: torch.Tensor,
++    *,
++    to_int8: bool,
++    block_size: tuple[int, int] = (128, 128),
++    rows_per_chunk: int = 2048,
++) -> tuple[torch.Tensor, torch.Tensor | None]:
++    """Convert one block-scaled FP8 matrix without a full FP32 materialization.
++
++    Args:
++        weight: FP8 matrix in ``[N, K]`` checkpoint layout.
++        scales: Dequantization scales in ``[ceil(N/Bn), ceil(K/Bk)]``.
++        to_int8: Produce per-output-channel symmetric INT8 when true, otherwise
++            BF16.
++        block_size: FP8 scale block shape ``(Bn, Bk)``.
++        rows_per_chunk: Maximum output rows expanded to FP32 at once.
++
++    Returns:
++        Converted weight and an FP32 ``[N, 1]`` scale for INT8, or ``None``
++        for BF16.
++
++    Raises:
++        ValueError: If tensor dtypes, ranks, scale shape, or chunk size do not
++            satisfy the conversion contract.
++    """
++    if weight.dtype not in _FP8_DTYPES or weight.ndim != 2:
++        raise ValueError("DeepSeek V4 conversion requires a 2D E4M3 FP8 weight")
++    if scales.dtype != torch.float32 or scales.ndim != 2:
++        raise ValueError("DeepSeek V4 conversion requires a 2D FP32 block scale")
++    if rows_per_chunk <= 0:
++        raise ValueError("rows_per_chunk must be positive")
++
++    rows, columns = weight.shape
++    block_rows, block_columns = block_size
++    expected = (
++        (rows + block_rows - 1) // block_rows,
++        (columns + block_columns - 1) // block_columns,
++    )
++    if tuple(scales.shape) != expected:
++        raise ValueError(
++            f"FP8 scale shape mismatch: expected {expected}, got {tuple(scales.shape)}"
++        )
++
++    chunk_rows = max(block_rows, rows_per_chunk // block_rows * block_rows)
++    output_dtype = torch.int8 if to_int8 else torch.bfloat16
++    output = torch.empty(weight.shape, dtype=output_dtype, device=weight.device)
++    output_scales = (
++        torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
++        if to_int8
++        else None
++    )
++    vmax = torch.iinfo(torch.int8).max
++
++    for row_start in range(0, rows, chunk_rows):
++        row_end = min(row_start + chunk_rows, rows)
++        expanded_scales = _expanded_block_scales(
++            scales,
++            row_start=row_start,
++            row_end=row_end,
++            columns=columns,
++            block_size=block_size,
++        )
++        dequantized = weight[row_start:row_end].float() * expanded_scales
++        if output_scales is None:
++            output[row_start:row_end].copy_(dequantized.to(torch.bfloat16))
++            continue
++        channel_scales = dequantized.abs().amax(dim=1, keepdim=True) / vmax
++        safe_scales = torch.where(
++            channel_scales > 0,
++            channel_scales,
++            torch.ones_like(channel_scales),
++        )
++        quantized = dequantized.div(safe_scales).round().clamp(-vmax, vmax)
++        output[row_start:row_end].copy_(quantized.to(torch.int8))
++        output_scales[row_start:row_end].copy_(safe_scales)
++
++    return output, output_scales
++
++
++def convert_fp8_checkpoint_for_cpu_w8a8(
++    weights: Iterable[tuple[str, torch.Tensor]],
++    *,
++    block_size: tuple[int, int] = (128, 128),
++    rows_per_chunk: int = 2048,
++    tp_rank: int = 0,
++    tp_size: int = 1,
++) -> Iterator[tuple[str, torch.Tensor]]:
++    """Convert a DeepSeek V4 block-FP8 stream to the CPU hybrid format.
++
++    FP8 weights backed by an existing CPU W8A8 kernel become INT8 plus an
++    FP32 per-channel scale. Other FP8 weights become BF16. The input stream is
++    expected to keep each ``.scale`` close to its corresponding ``.weight``;
++    only unmatched pairs remain buffered.
++
++    Args:
++        weights: Raw checkpoint ``(name, tensor)`` pairs before name mapping.
++        block_size: FP8 checkpoint scale block shape.
++        rows_per_chunk: Maximum rows converted through FP32 at once.
++        tp_rank: Tensor-parallel rank receiving this stream.
++        tp_size: Tensor-parallel world size. Column-parallel matrices are
++            narrowed as mmap views before conversion.
++
++    Yields:
++        Converted checkpoint tensors suitable for compressed-tensors INT8
++        modules and unquantized BF16 modules.
++
++    Raises:
++        ValueError: If an FP8 weight or block scale is missing its pair.
++    """
++    pending_scales: dict[str, torch.Tensor] = {}
++    pending_weights: dict[str, _PendingWeight] = {}
++    converted_int8 = 0
++    converted_bf16 = 0
++    layer_counts: dict[int, list[int]] = {}
++
++    def convert_pair(
++        stem: str, pending: _PendingWeight, scale: torch.Tensor
++    ) -> Iterator[tuple[str, torch.Tensor]]:
++        nonlocal converted_int8, converted_bf16
++        source_weight, source_scale, pre_sharded = _slice_column_parallel_pair(
++            pending.name,
++            pending.value,
++            scale,
++            tp_rank=tp_rank,
++            tp_size=tp_size,
++            block_rows=block_size[0],
++        )
++        to_int8 = is_cpu_w8a8_target(pending.name)
++        converted, int8_scale = convert_block_fp8_weight(
++            source_weight,
++            source_scale,
++            to_int8=to_int8,
++            block_size=block_size,
++            rows_per_chunk=rows_per_chunk,
++        )
++        layer_match = _LAYER_RE.search(pending.name)
++        if layer_match is not None:
++            counts = layer_counts.setdefault(int(layer_match.group(1)), [0, 0])
++            counts[0 if to_int8 else 1] += 1
++        if to_int8:
++            converted_int8 += 1
++            assert int8_scale is not None
++            if pre_sharded:
++                setattr(converted, _TP_PRE_SHARDED_ATTR, True)
++                setattr(int8_scale, _TP_PRE_SHARDED_ATTR, True)
++            yield pending.name, converted
++            yield f"{stem}.weight_scale", int8_scale
++        else:
++            converted_bf16 += 1
++            if pre_sharded:
++                setattr(converted, _TP_PRE_SHARDED_ATTR, True)
++            yield pending.name, converted
++
++    for name, value in weights:
++        if name.endswith(".scale"):
++            stem = name.removesuffix(".scale")
++            pending = pending_weights.pop(stem, None)
++            if pending is None:
++                pending_scales[stem] = value
++            else:
++                yield from convert_pair(stem, pending, value)
++            continue
++
++        if name.endswith(".weight") and value.dtype in _FP8_DTYPES:
++            stem = name.removesuffix(".weight")
++            scale = pending_scales.pop(stem, None)
++            pending = _PendingWeight(name, value)
++            if scale is None:
++                pending_weights[stem] = pending
++            else:
++                yield from convert_pair(stem, pending, scale)
++            continue
++
++        yield name, value
++
++    if pending_weights or pending_scales:
++        missing_scales = sorted(pending_weights)
++        missing_weights = sorted(pending_scales)
++        raise ValueError(
++            "unpaired DeepSeek V4 FP8 checkpoint tensors: "
++            f"missing_scales={missing_scales[:8]}, "
++            f"missing_weights={missing_weights[:8]}"
++        )
++    for layer, (int8_count, bf16_count) in sorted(layer_counts.items()):
++        logger.info(
++            "Converted DeepSeek V4 layer %d FP8 weights: INT8=%d, BF16=%d",
++            layer,
++            int8_count,
++            bf16_count,
++        )
++    logger.info(
++        "Converted DeepSeek V4 FP8 checkpoint weights: INT8=%d, BF16=%d, "
++        "TP=%d/%d, threads=%d",
++        converted_int8,
++        converted_bf16,
++        tp_rank,
++        tp_size,
++        torch.get_num_threads(),
++    )
++
++
++def make_cpu_w8a8_quantization_config(num_hidden_layers: int) -> dict[str, object]:
++    """Build the compressed-tensors W8A8 config for a DeepSeek V4 CPU view."""
++    ignore = ["head"]
++    for layer in range(num_hidden_layers):
++        prefix = f"layers.{layer}.attn"
++        ignore.extend((f"{prefix}.wq_a", f"{prefix}.wkv", f"{prefix}.wo_a"))
++        ignore.extend((f"{prefix}.compressor.wgate", f"{prefix}.compressor.wkv"))
++        if layer >= 2 and layer % 2 == 0:
++            ignore.extend(
++                (
++                    f"{prefix}.indexer.weights_proj",
++                    f"{prefix}.indexer.compressor.wgate",
++                    f"{prefix}.indexer.compressor.wkv",
++                )
++            )
++    ignore.extend(
++        (
++            "mtp.0.attn.wq_a",
++            "mtp.0.attn.wkv",
++            "mtp.0.attn.wo_a",
++            "mtp.0.attn.wq_b",
++            "mtp.0.attn.wo_b",
++            "mtp.0.head",
++        )
++    )
++    return {
++        "config_groups": {
++            "group_0": {
++                "targets": ["Linear"],
++                "input_activations": {
++                    "dynamic": True,
++                    "num_bits": 8,
++                    "observer": "memoryless",
++                    "strategy": "token",
++                    "symmetric": True,
++                    "type": "int",
++                },
++                "weights": {
++                    "dynamic": False,
++                    "num_bits": 8,
++                    "observer": "minmax",
++                    "strategy": "channel",
++                    "symmetric": True,
++                    "type": "int",
++                },
++            }
++        },
++        "format": "int-quantized",
++        "ignore": ignore,
++        "quant_method": "compressed-tensors",
++        "quantization_status": "compressed",
++    }
+diff --git a/vllm/models/deepseek_v4/cpu/mhc.py b/vllm/models/deepseek_v4/cpu/mhc.py
+new file mode 100644
+index 000000000..180450f41
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/mhc.py
+@@ -0,0 +1,270 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Torch reference implementation of DeepSeek V4 multi-head compression.
++
++Keep this module self-contained: importing the generic MHC package registers
++CUDA, Triton and TileLang kernels at module import time, which is undesirable
++for the CPU-isolated DeepSeek V4 path.
++"""
++
++import typing
++from functools import lru_cache
++
++import torch
++
++
++@lru_cache(maxsize=1)
++def _load_fused_cpp_mhc() -> typing.Any | None:
++    try:
++        import fused_cpp.deepseek_v4_mhc as fused_mhc
++    except (ImportError, AttributeError):
++        return None
++    required = (
++        "prepare_mhc_weight",
++        "mhc_pre_rmsnorm_sve_candidate",
++        "mhc_post_pre_rmsnorm_sve_candidate",
++        "mhc_post_hc_head_rmsnorm_sve_candidate",
++    )
++    if not fused_mhc._HAS_DEEPSEEK_V4_MHC_SVE_PROJECTION:
++        return None
++    if any(not hasattr(fused_mhc, name) for name in required):
++        return None
++    return fused_mhc
++
++
++def prepare_fused_cpp_mhc_weight(
++    fn: torch.Tensor,
++    *,
++    kind: str,
++    required: bool,
++) -> typing.Any | None:
++    fused_mhc = _load_fused_cpp_mhc()
++    if fused_mhc is None:
++        if required:
++            raise RuntimeError("required fused_cpp DeepSeek V4 mHC is unavailable")
++        return None
++    return fused_mhc.prepare_mhc_weight(fn, kind=kind)
++
++
++def fused_cpp_mhc_pre_rmsnorm(
++    residual: torch.Tensor,
++    prepared_fn: typing.Any,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++    post_alpha: float,
++    sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    fused_mhc = _load_fused_cpp_mhc()
++    if fused_mhc is None:
++        raise RuntimeError("fused_cpp DeepSeek V4 mHC disappeared after preparation")
++    return fused_mhc.mhc_pre_rmsnorm_sve_candidate(
++        residual,
++        prepared_fn,
++        scale,
++        base,
++        norm_weight,
++        rms_eps=rms_eps,
++        hc_pre_eps=hc_eps,
++        hc_sinkhorn_eps=hc_eps,
++        hc_post_mult_value=post_alpha,
++        sinkhorn_repeat=sinkhorn_iters,
++        norm_eps=rms_eps,
++        num_threads=torch.get_num_threads(),
++    )
++
++
++def fused_cpp_mhc_post_pre_rmsnorm(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post_mix: torch.Tensor,
++    res_mix: torch.Tensor,
++    prepared_fn: typing.Any,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++    post_alpha: float,
++    sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    fused_mhc = _load_fused_cpp_mhc()
++    if fused_mhc is None:
++        raise RuntimeError("fused_cpp DeepSeek V4 mHC disappeared after preparation")
++    return fused_mhc.mhc_post_pre_rmsnorm_sve_candidate(
++        x,
++        residual,
++        post_mix,
++        res_mix,
++        prepared_fn,
++        scale,
++        base,
++        norm_weight,
++        rms_eps=rms_eps,
++        hc_pre_eps=hc_eps,
++        hc_sinkhorn_eps=hc_eps,
++        hc_post_mult_value=post_alpha,
++        sinkhorn_repeat=sinkhorn_iters,
++        norm_eps=rms_eps,
++        num_threads=torch.get_num_threads(),
++    )
++
++
++def fused_cpp_mhc_post_head_rmsnorm(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post_mix: torch.Tensor,
++    res_mix: torch.Tensor,
++    prepared_fn: typing.Any,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    fused_mhc = _load_fused_cpp_mhc()
++    if fused_mhc is None:
++        raise RuntimeError("fused_cpp DeepSeek V4 mHC disappeared after preparation")
++    return fused_mhc.mhc_post_hc_head_rmsnorm_sve_candidate(
++        x,
++        residual,
++        post_mix,
++        res_mix,
++        prepared_fn,
++        scale,
++        base,
++        norm_weight,
++        rms_eps=rms_eps,
++        hc_eps=hc_eps,
++        norm_eps=rms_eps,
++        num_threads=torch.get_num_threads(),
++    )
++
++
++def mhc_pre(
++    residual: torch.Tensor,
++    fn: torch.Tensor,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++    post_alpha: float,
++    sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    hc_mult, hidden_size = residual.shape[-2:]
++    outer_shape = residual.shape[:-2]
++    flat = residual.reshape(-1, hc_mult, hidden_size)
++    x = flat.reshape(flat.shape[0], -1).float()
++
++    mixes = x @ fn.t()
++    sqrsum = x.square().sum(dim=-1, keepdim=True)
++    mixes *= torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
++
++    pre_logits = mixes[:, :hc_mult] * scale[0] + base[:hc_mult]
++    pre_mix = torch.sigmoid(pre_logits) + hc_eps
++    post_logits = (
++        mixes[:, hc_mult : 2 * hc_mult] * scale[1] + base[hc_mult : 2 * hc_mult]
++    )
++    post_mix = torch.sigmoid(post_logits) * post_alpha
++
++    comb_logits = mixes[:, 2 * hc_mult :].reshape(-1, hc_mult, hc_mult) * scale[
++        2
++    ] + base[2 * hc_mult :].reshape(1, hc_mult, hc_mult)
++    comb_mix = torch.softmax(comb_logits, dim=-1) + hc_eps
++    comb_mix /= comb_mix.sum(dim=-2, keepdim=True) + hc_eps
++    for _ in range(max(0, sinkhorn_iters - 1)):
++        comb_mix /= comb_mix.sum(dim=-1, keepdim=True) + hc_eps
++        comb_mix /= comb_mix.sum(dim=-2, keepdim=True) + hc_eps
++
++    layer_input = (pre_mix.unsqueeze(-1) * flat.float()).sum(dim=1)
++    return (
++        post_mix.reshape(*outer_shape, hc_mult, 1),
++        comb_mix.reshape(*outer_shape, hc_mult, hc_mult),
++        layer_input.to(residual.dtype).reshape(*outer_shape, hidden_size),
++    )
++
++
++def mhc_post(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post_mix: torch.Tensor,
++    res_mix: torch.Tensor,
++) -> torch.Tensor:
++    mixed_residual = torch.einsum(
++        "...ij,...ih->...jh", res_mix.float(), residual.float()
++    )
++    post_term = post_mix.float() * x.unsqueeze(-2).float()
++    return (mixed_residual + post_term).to(residual.dtype)
++
++
++def mhc_fused_post_pre(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post_mix: torch.Tensor,
++    res_mix: torch.Tensor,
++    fn: torch.Tensor,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++    post_alpha: float,
++    sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    residual = mhc_post(x, residual, post_mix, res_mix)
++    post_mix, res_mix, x = mhc_pre(
++        residual,
++        fn,
++        scale,
++        base,
++        rms_eps,
++        hc_eps,
++        post_alpha,
++        sinkhorn_iters,
++    )
++    return residual, post_mix, res_mix, x
++
++
++def hc_head(
++    residual: torch.Tensor,
++    fn: torch.Tensor,
++    scale: torch.Tensor,
++    base: torch.Tensor,
++    rms_eps: float,
++    hc_eps: float,
++) -> torch.Tensor:
++    """Collapse ``[..., hc_mult, hidden]`` residual streams to one stream."""
++
++    hc_mult, hidden_size = residual.shape[-2:]
++    outer_shape = residual.shape[:-2]
++    flat = residual.reshape(-1, hc_mult, hidden_size)
++    x = flat.reshape(flat.shape[0], -1).float()
++    mixes = x @ fn.t()
++    sqrsum = x.square().sum(dim=-1, keepdim=True)
++    mixes *= torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
++    gates = torch.sigmoid(mixes * scale.reshape(1, 1) + base) + hc_eps
++    output = (gates.unsqueeze(-1) * flat.float()).sum(dim=1)
++    return output.to(residual.dtype).reshape(*outer_shape, hidden_size)
++
++
++def broadcast_residual(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
++    """Create the training-time replicated HC streams for the first layer."""
++
++    if x.ndim != 2:
++        return x
++    return x.unsqueeze(-2).expand(*x.shape[:-1], hc_mult, x.shape[-1]).contiguous()
++
++
++__all__ = [
++    "broadcast_residual",
++    "fused_cpp_mhc_post_head_rmsnorm",
++    "fused_cpp_mhc_post_pre_rmsnorm",
++    "fused_cpp_mhc_pre_rmsnorm",
++    "hc_head",
++    "mhc_fused_post_pre",
++    "mhc_post",
++    "mhc_pre",
++    "prepare_fused_cpp_mhc_weight",
++]
+diff --git a/vllm/models/deepseek_v4/cpu/model.py b/vllm/models/deepseek_v4/cpu/model.py
+new file mode 100644
+index 000000000..85d4670a6
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/model.py
+@@ -0,0 +1,1027 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek V4 model implementation for CPU."""
++
++import typing
++from collections.abc import Callable, Iterable
++from itertools import islice
++
++import regex as re
++import torch
++import torch.nn as nn
++
++from vllm import envs
++from vllm.config import VllmConfig
++from vllm.distributed import (
++    get_pp_group,
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_gather,
++)
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
++from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
++from vllm.model_executor.layers.fused_moe import (
++    FusedMoEFactory,
++    fused_moe_make_expert_params_mapping,
++)
++from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    MergedColumnParallelLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
++    MixtureOfExperts,
++    SupportsEagle3,
++    SupportsPP,
++)
++from vllm.model_executor.models.utils import (
++    AutoWeightsLoader,
++    PPMissingLayer,
++    WeightsMapper,
++    extract_layer_index,
++    is_pp_missing_parameter,
++    make_layers,
++    maybe_prefix,
++)
++from vllm.sequence import IntermediateTensors
++from vllm.utils.math_utils import cdiv
++from vllm.v1.utils import record_function_or_nullcontext
++
++from .attention import DeepseekV4CPUAttention
++from .mhc import (
++    broadcast_residual,
++    fused_cpp_mhc_post_head_rmsnorm,
++    fused_cpp_mhc_post_pre_rmsnorm,
++    fused_cpp_mhc_pre_rmsnorm,
++    hc_head,
++    mhc_fused_post_pre,
++    mhc_post,
++    mhc_pre,
++    prepare_fused_cpp_mhc_weight,
++)
++
++logger = init_logger(__name__)
++
++
++def _configure_cpu_router_gate(gate: GateLinear, *, strict: bool) -> None:
++    gate._cpu_fused_cpp_linear_enabled = True
++    gate._cpu_fused_cpp_linear_required = strict
++    gate._cpu_fused_cpp_out_dtype = torch.float32
++
++
++# Below this many tokens per rank the replicated router is cheaper than the
++# all-gather that a token split needs (decode and small prefills).
++_ROUTER_SPLIT_MIN_ROWS_PER_RANK = 64
++
++
++def _router_split_rows(num_tokens: int, tp_size: int) -> int | None:
++    """Tokens each TP rank routes, or None to route every token on every rank."""
++    if (
++        num_tokens % tp_size != 0
++        or num_tokens // tp_size < _ROUTER_SPLIT_MIN_ROWS_PER_RANK
++    ):
++        return None
++    # The router's padding mask is indexed from token 0; a rank's slice would
++    # read the wrong rows.
++    if (
++        envs.VLLM_MOE_SKIP_PADDING
++        and is_forward_context_available()
++        and get_forward_context().is_padding is not None
++    ):
++        return None
++    return num_tokens // tp_size
++
++
++def _all_gather_routing(
++    topk_weights: torch.Tensor, topk_ids: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """All-gather each rank's routed rows along the token dimension.
++
++    The CPU shared-memory all-gather moves floating tensors only, so the ids
++    travel bit-cast to float32 next to the weights: one collective, exact bits.
++    """
++    ids = topk_ids.to(torch.int32) if topk_ids.element_size() < 4 else topk_ids
++    ids_as_float = ids.contiguous().view(torch.float32)
++    packed = torch.cat((topk_weights.to(torch.float32), ids_as_float), dim=1)
++    gathered = tensor_model_parallel_all_gather(packed.contiguous(), dim=0)
++    top_k = topk_weights.shape[1]
++    weights = gathered[:, :top_k].to(topk_weights.dtype)
++    gathered_ids = gathered[:, top_k:].contiguous().view(ids.dtype)
++    return weights, gathered_ids.to(topk_ids.dtype)
++
++
++class DeepseekV4MLP(nn.Module):
++    def __init__(
++        self,
++        *,
++        hidden_size: int,
++        intermediate_size: int,
++        hidden_act: str,
++        swiglu_limit: float | None,
++        quant_config: QuantizationConfig | None,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        self.gate_up_proj = MergedColumnParallelLinear(
++            hidden_size,
++            [intermediate_size, intermediate_size],
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.gate_up_proj",
++        )
++        self.down_proj = RowParallelLinear(
++            intermediate_size,
++            hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.down_proj",
++        )
++        for projection in (self.gate_up_proj, self.down_proj):
++            projection._cpu_keep_raw_weight = True
++            projection._cpu_combined_moe_owned = True
++            projection._cpu_fused_cpp_joint_int8_owned = True
++        if hidden_act != "silu":
++            raise ValueError(f"Unsupported DeepSeek V4 activation: {hidden_act}")
++        self.act_fn = (
++            SiluAndMulWithClamp(swiglu_limit)
++            if swiglu_limit is not None
++            else SiluAndMul()
++        )
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        gate_up = self.gate_up_proj(x)[0]
++        return self.down_proj(self.act_fn(gate_up))[0]
++
++
++class DeepseekV4MoE(nn.Module):
++    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        quant_config = vllm_config.quant_config
++        parallel_config = vllm_config.parallel_config
++        self.prefix = prefix
++        self.use_mega_moe = False
++        self.tp_size = get_tensor_model_parallel_world_size()
++        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
++        self.n_routed_experts = config.n_routed_experts
++        self.n_activated_experts = config.num_experts_per_tok
++        self.n_shared_experts = config.n_shared_experts or 0
++        self.n_logical_experts = self.n_routed_experts
++        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
++        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
++        self.n_local_physical_experts = self.n_physical_experts
++        self.swiglu_limit = config.swiglu_limit
++        self.scoring_func = getattr(config, "scoring_func", "sqrtsoftplus")
++
++        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
++            raise NotImplementedError(
++                "deep_gemm_mega_moe is a GPU backend; use auto on CPU"
++            )
++        if parallel_config.enable_expert_parallel:
++            raise NotImplementedError(
++                "DeepSeek V4 fused_cpp Plan V2 supports TP on CPU, not expert parallel"
++            )
++
++        self.gate = GateLinear(
++            input_size=config.hidden_size,
++            output_size=config.n_routed_experts,
++            bias=False,
++            out_dtype=torch.float32,
++            prefix=f"{prefix}.gate",
++        )
++        # The current CPU baseline computes router logits with fused_cpp and
++        # returns fp32.  Keep that numerically stable path for V4: small BF16
++        # GEMM differences can otherwise change the discrete expert selection.
++        _configure_cpu_router_gate(self.gate, strict=envs.VLLM_CPU_FUSED_CPP_STRICT)
++        self.gate.e_score_correction_bias = None
++        self.gate.tid2eid = None
++        if extract_layer_index(prefix) < config.num_hash_layers:
++            self.gate.tid2eid = nn.Parameter(
++                torch.randint(
++                    0,
++                    config.n_routed_experts,
++                    (config.vocab_size, config.num_experts_per_tok),
++                    dtype=torch.int32,
++                ),
++                requires_grad=False,
++            )
++        elif getattr(config, "topk_method", None) == "noaux_tc":
++            self.gate.e_score_correction_bias = nn.Parameter(
++                torch.empty(config.n_routed_experts, dtype=torch.float32),
++                requires_grad=False,
++            )
++
++        self.shared_experts = None
++        if self.n_shared_experts:
++            self.shared_experts = DeepseekV4MLP(
++                hidden_size=config.hidden_size,
++                intermediate_size=(
++                    config.moe_intermediate_size * self.n_shared_experts
++                ),
++                hidden_act=config.hidden_act,
++                swiglu_limit=self.swiglu_limit,
++                quant_config=quant_config,
++                prefix=f"{prefix}.shared_experts",
++            )
++
++        self.experts = FusedMoEFactory(
++            # The Arm fused_cpp experts backend owns the combined routed+shared
++            # execution.  Keeping shared experts outside MoERunner also lets the
++            # upstream CPU backend compute them explicitly when fused_cpp is not
++            # selected in non-strict mode.
++            shared_experts=None,
++            gate=self.gate,
++            num_experts=config.n_routed_experts,
++            top_k=config.num_experts_per_tok,
++            hidden_size=config.hidden_size,
++            intermediate_size=config.moe_intermediate_size,
++            renormalize=config.norm_topk_prob,
++            quant_config=quant_config,
++            prefix=f"{prefix}.experts",
++            scoring_func=self.scoring_func,
++            routed_scaling_factor=self.routed_scaling_factor,
++            e_score_correction_bias=self.gate.e_score_correction_bias,
++            hash_indices_table=self.gate.tid2eid,
++            swiglu_limit=self.swiglu_limit,
++            router_logits_dtype=torch.float32,
++            enable_eplb=False,
++        )
++        # The modular experts adapter needs the owning shared MLP during the
++        # post-load routed+shared joint prepack.
++        self.experts.routed_experts._dsv4_shared_experts = self.shared_experts
++        # Decided on the first forward, once the quant method is known.
++        self._router_token_split: bool | None = None
++
++    def _maybe_split_router_tokens(self) -> None:
++        """Route each TP rank's share of the tokens and all-gather the top-k.
++
++        Every rank holds the full hidden states and used to run the same router
++        gate GEMM and sqrt-softplus top-k. Instead rank r routes rows
++        [r * M / tp, (r + 1) * M / tp) and one all-gather shares the
++        (weights, ids). Rows are routed independently, so the result is the
++        unsplit routing bit for bit. Monolithic kernels take router logits
++        rather than top-k, so they keep the replicated gate.
++        """
++        if self._router_token_split is not None:
++            return
++        self._router_token_split = False
++        runner = typing.cast(typing.Any, self.experts)
++        router = runner.router
++        if (
++            self.tp_size <= 1
++            or not envs.VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT
++            or runner.gate is not self.gate
++            or getattr(runner, "_fse_fuse_gate", False)
++            or runner.is_monolithic
++            or not hasattr(router, "_compute_routing")
++        ):
++            return
++        compute_routing = router._compute_routing
++        gate = self.gate
++        tp_size = self.tp_size
++        tp_rank = get_tensor_model_parallel_rank()
++
++        def split_compute_routing(
++            hidden_states: torch.Tensor,
++            router_logits: torch.Tensor,
++            indices_type: torch.dtype | None,
++            *,
++            input_ids: torch.Tensor | None = None,
++        ) -> tuple[torch.Tensor, torch.Tensor]:
++            # The runner no longer holds the gate and passes hidden states.
++            del router_logits
++            rows = _router_split_rows(hidden_states.shape[0], tp_size)
++            if rows is None:
++                logits, _ = gate(hidden_states)
++                return compute_routing(
++                    hidden_states, logits, indices_type, input_ids=input_ids
++                )
++            begin, end = tp_rank * rows, (tp_rank + 1) * rows
++            local = hidden_states[begin:end]
++            logits, _ = gate(local)
++            topk_weights, topk_ids = compute_routing(
++                local,
++                logits,
++                indices_type,
++                input_ids=None if input_ids is None else input_ids[begin:end],
++            )
++            return _all_gather_routing(topk_weights, topk_ids)
++
++        router._compute_routing = split_compute_routing
++        runner.gate = None
++        self._router_token_split = True
++
++    def disable_placeholder_hash_routing(self) -> bool:
++        """Use score routing when a checkpoint ships an empty hash table.
++
++        Some DeepSeek V4 checkpoints reserve ``tid2eid`` for the hash-routing
++        layers but fill the complete tensor with zero.  Treating that placeholder
++        as a real lookup table sends every token to expert zero.  Keep the loaded
++        parameter for checkpoint compatibility, while allowing the v0.28 router
++        to use its normal sqrt-softplus score path.
++        """
++        table = typing.cast(torch.Tensor | None, self.gate.tid2eid)
++        if table is None or torch.count_nonzero(table).item() != 0:
++            return False
++        router = typing.cast(typing.Any, self.experts.router)
++        router._hash_indices_table = None
++        logger.warning_once(
++            "DeepSeek V4 layer %s has an all-zero tid2eid placeholder; "
++            "using sqrt-softplus score routing",
++            self.prefix,
++        )
++        return True
++
++    def ensure_joint_int8_experts_prepared(self) -> None:
++        """Reject INT8 shared experts not consumed by the fused MoE backend."""
++        if self.shared_experts is None:
++            return
++        kernel = getattr(self.experts.routed_experts.quant_method, "moe_kernel", None)
++        experts = getattr(getattr(kernel, "impl", None), "fused_experts", None)
++        # ArmCPUExpertsInt8 keeps shared experts as separate W8A8 linears.
++        if experts is None or not experts.__class__.__name__.startswith("FusedCpp"):
++            return
++        projections = (
++            self.shared_experts.gate_up_proj,
++            self.shared_experts.down_proj,
++        )
++        if any(
++            isinstance((weight := getattr(module, "weight", None)), torch.Tensor)
++            and weight.dtype == torch.int8
++            and weight.numel() > 0
++            for module in projections
++        ):
++            raise RuntimeError(
++                "DeepSeek V4 CPU INT8 routed and shared experts require "
++                "fused_cpp Plan V2 preparation"
++            )
++
++    def forward(
++        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        with record_function_or_nullcontext("vllm::deepseek_v4_moe"):
++            router = typing.cast(typing.Any, self.experts.router)
++            if router._hash_indices_table is not None and input_ids is None:
++                raise ValueError("DeepSeek V4 hash MoE routing requires input_ids")
++            self._maybe_split_router_tokens()
++            output = self.experts(
++                hidden_states=hidden_states,
++                router_logits=hidden_states,
++                input_ids=input_ids,
++            )
++            kernel = getattr(
++                self.experts.routed_experts.quant_method, "moe_kernel", None
++            )
++            fuses_shared = bool(
++                kernel is not None
++                and getattr(kernel.fused_experts, "fuses_shared_experts", False)
++            )
++            if self.shared_experts is not None and not fuses_shared:
++                output = output + self.shared_experts(hidden_states)
++            return output.reshape_as(hidden_states)
++
++    def finalize_mega_moe_weights(self) -> None:
++        return
++
++
++class DeepseekV4DecoderLayer(nn.Module):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        prefix: str,
++        topk_indices_buffer: torch.Tensor | None = None,
++        **_: object,
++    ) -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.hidden_size = config.hidden_size
++        self.hc_mult = config.hc_mult
++        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
++        self.hc_eps = config.hc_eps
++        self.hc_post_alpha = 2.0
++        self.rms_norm_eps = config.rms_norm_eps
++
++        self.attn = DeepseekV4CPUAttention(
++            vllm_config,
++            prefix=f"{prefix}.attn",
++            topk_indices_buffer=topk_indices_buffer,
++        )
++        self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
++        self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
++        self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
++
++        mix_hc = (2 + self.hc_mult) * self.hc_mult
++        hc_dim = self.hc_mult * self.hidden_size
++        self.hc_attn_fn = nn.Parameter(
++            torch.empty(mix_hc, hc_dim, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_ffn_fn = nn.Parameter(
++            torch.empty(mix_hc, hc_dim, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_attn_base = nn.Parameter(
++            torch.empty(mix_hc, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_ffn_base = nn.Parameter(
++            torch.empty(mix_hc, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_attn_scale = nn.Parameter(
++            torch.empty(3, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_ffn_scale = nn.Parameter(
++            torch.empty(3, dtype=torch.float32), requires_grad=False
++        )
++        self._prepared_hc_attn_fn = None
++        self._prepared_hc_ffn_fn = None
++
++    def process_mhc_weights_after_loading(self) -> None:
++        required = envs.VLLM_CPU_FUSED_CPP_STRICT
++        if self._prepared_hc_attn_fn is None:
++            self._prepared_hc_attn_fn = prepare_fused_cpp_mhc_weight(
++                self.hc_attn_fn.detach(),
++                kind="pre",
++                required=required,
++            )
++        if self._prepared_hc_ffn_fn is None:
++            self._prepared_hc_ffn_fn = prepare_fused_cpp_mhc_weight(
++                self.hc_ffn_fn.detach(),
++                kind="pre",
++                required=required,
++            )
++
++    def _pre(
++        self,
++        x: torch.Tensor,
++        residual: torch.Tensor | None,
++        post_mix: torch.Tensor | None,
++        res_mix: torch.Tensor | None,
++        fn: torch.Tensor,
++        scale: torch.Tensor,
++        base: torch.Tensor,
++        norm: RMSNorm,
++        prepared_fn: typing.Any | None,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        if residual is None:
++            residual = broadcast_residual(x, self.hc_mult)
++            if prepared_fn is not None:
++                with record_function_or_nullcontext(
++                    "vllm::deepseek_v4_mhc/pre_rmsnorm_fused_cpp"
++                ):
++                    post_mix, res_mix, x = fused_cpp_mhc_pre_rmsnorm(
++                        residual,
++                        prepared_fn,
++                        scale,
++                        base,
++                        norm.weight,
++                        self.rms_norm_eps,
++                        self.hc_eps,
++                        self.hc_post_alpha,
++                        self.hc_sinkhorn_iters,
++                    )
++            else:
++                post_mix, res_mix, x = mhc_pre(
++                    residual,
++                    fn,
++                    scale,
++                    base,
++                    self.rms_norm_eps,
++                    self.hc_eps,
++                    self.hc_post_alpha,
++                    self.hc_sinkhorn_iters,
++                )
++                x = norm(x)
++            return residual, post_mix, res_mix, x
++        assert post_mix is not None and res_mix is not None
++        if prepared_fn is not None:
++            with record_function_or_nullcontext(
++                "vllm::deepseek_v4_mhc/post_pre_rmsnorm_fused_cpp"
++            ):
++                return fused_cpp_mhc_post_pre_rmsnorm(
++                    x,
++                    residual,
++                    post_mix,
++                    res_mix,
++                    prepared_fn,
++                    scale,
++                    base,
++                    norm.weight,
++                    self.rms_norm_eps,
++                    self.hc_eps,
++                    self.hc_post_alpha,
++                    self.hc_sinkhorn_iters,
++                )
++        residual, post_mix, res_mix, x = mhc_fused_post_pre(
++            x,
++            residual,
++            post_mix,
++            res_mix,
++            fn,
++            scale,
++            base,
++            self.rms_norm_eps,
++            self.hc_eps,
++            self.hc_post_alpha,
++            self.hc_sinkhorn_iters,
++        )
++        return residual, post_mix, res_mix, norm(x)
++
++    def forward(
++        self,
++        x: torch.Tensor,
++        positions: torch.Tensor,
++        input_ids: torch.Tensor | None,
++        post_mix: torch.Tensor | None = None,
++        res_mix: torch.Tensor | None = None,
++        residual: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        residual, post_mix, res_mix, x = self._pre(
++            x,
++            residual,
++            post_mix,
++            res_mix,
++            self.hc_attn_fn,
++            self.hc_attn_scale,
++            self.hc_attn_base,
++            self.attn_norm,
++            self._prepared_hc_attn_fn,
++        )
++        x = self.attn(positions, x)
++        residual, post_mix, res_mix, x = self._pre(
++            x,
++            residual,
++            post_mix,
++            res_mix,
++            self.hc_ffn_fn,
++            self.hc_ffn_scale,
++            self.hc_ffn_base,
++            self.ffn_norm,
++            self._prepared_hc_ffn_fn,
++        )
++        x = self.ffn(x, input_ids)
++        return x, residual, post_mix, res_mix
++
++
++class DeepseekV4Model(nn.Module, EagleModelMixin):
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        quant_config = vllm_config.quant_config
++        self.config = config
++        self.quant_config = quant_config
++        self.hc_eps = config.hc_eps
++        self.hc_mult = config.hc_mult
++        self.hc_dim = self.hc_mult * config.hidden_size
++        self.rms_norm_eps = config.rms_norm_eps
++        self.topk_indices_buffer = torch.empty(
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            config.index_topk,
++            dtype=torch.int32,
++        )
++
++        if get_pp_group().is_first_rank:
++            self.embed_tokens = VocabParallelEmbedding(
++                config.vocab_size,
++                config.hidden_size,
++                quant_config=quant_config,
++                prefix=f"{prefix}.embed_tokens",
++            )
++        else:
++            self.embed_tokens = PPMissingLayer()
++        self.start_layer, self.end_layer, self.layers = make_layers(
++            config.num_hidden_layers,
++            lambda prefix: DeepseekV4DecoderLayer(
++                vllm_config,
++                prefix=prefix,
++                topk_indices_buffer=self.topk_indices_buffer,
++            ),
++            prefix=f"{prefix}.layers",
++        )
++        self.norm = (
++            RMSNorm(config.hidden_size, self.rms_norm_eps)
++            if get_pp_group().is_last_rank
++            else PPMissingLayer()
++        )
++        self.hc_head_fn = nn.Parameter(
++            torch.empty(self.hc_mult, self.hc_dim, dtype=torch.float32),
++            requires_grad=False,
++        )
++        self.hc_head_base = nn.Parameter(
++            torch.empty(self.hc_mult, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_head_scale = nn.Parameter(
++            torch.empty(1, dtype=torch.float32), requires_grad=False
++        )
++        self._prepared_hc_head_fn = None
++        spec_config = vllm_config.speculative_config
++        needs_mtp = spec_config is not None and (
++            spec_config.use_eagle() or spec_config.uses_draft_model()
++        )
++        self._mtp_hidden_buffer = (
++            torch.empty(
++                vllm_config.scheduler_config.max_num_batched_tokens,
++                self.hc_dim,
++                dtype=vllm_config.model_config.dtype,
++            )
++            if get_pp_group().is_last_rank and needs_mtp
++            else None
++        )
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def make_empty_intermediate_tensors(
++        self, batch_size: int, dtype: torch.dtype, device: torch.device
++    ) -> IntermediateTensors:
++        return IntermediateTensors(
++            {
++                "hidden_states": torch.zeros(
++                    batch_size,
++                    self.hc_mult,
++                    self.config.hidden_size,
++                    dtype=dtype,
++                    device=device,
++                )
++            }
++        )
++
++    def process_mhc_weights_after_loading(self) -> None:
++        for layer in self.layers:
++            if isinstance(layer, DeepseekV4DecoderLayer):
++                layer.process_mhc_weights_after_loading()
++        if get_pp_group().is_last_rank and self._prepared_hc_head_fn is None:
++            self._prepared_hc_head_fn = prepare_fused_cpp_mhc_weight(
++                self.hc_head_fn.detach(),
++                kind="head",
++                required=envs.VLLM_CPU_FUSED_CPP_STRICT,
++            )
++            if self._prepared_hc_head_fn is not None:
++                logger.info_once(
++                    "Using fused_cpp SVE DeepSeek V4 mHC pre, post-pre, "
++                    "and post-head RMSNorm stages."
++                )
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | IntermediateTensors:
++        if get_pp_group().is_first_rank:
++            hidden_states = (
++                inputs_embeds
++                if inputs_embeds is not None
++                else self.embed_input_ids(input_ids)
++            )
++        else:
++            assert intermediate_tensors is not None
++            hidden_states = intermediate_tensors["hidden_states"]
++
++        residual = post_mix = res_mix = None
++        aux_hidden_states: list[torch.Tensor] = []
++        layer = None
++        for idx, layer in enumerate(
++            islice(self.layers, self.start_layer, self.end_layer),
++            start=self.start_layer,
++        ):
++            hidden_states, residual, post_mix, res_mix = layer(
++                hidden_states,
++                positions,
++                input_ids,
++                post_mix,
++                res_mix,
++                residual,
++            )
++            if idx + 1 in self.aux_hidden_state_layers:
++                aux = mhc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
++                aux_hidden_states.append(aux)
++        final_residual = None
++        if layer is not None:
++            assert residual is not None and post_mix is not None and res_mix is not None
++            if get_pp_group().is_last_rank and self._prepared_hc_head_fn is not None:
++                with record_function_or_nullcontext(
++                    "vllm::deepseek_v4_mhc/post_head_rmsnorm_fused_cpp"
++                ):
++                    hidden_states, final_residual = fused_cpp_mhc_post_head_rmsnorm(
++                        hidden_states,
++                        residual,
++                        post_mix,
++                        res_mix,
++                        self._prepared_hc_head_fn,
++                        self.hc_head_scale,
++                        self.hc_head_base,
++                        self.norm.weight,
++                        self.rms_norm_eps,
++                        self.hc_eps,
++                    )
++            else:
++                hidden_states = mhc_post(
++                    hidden_states,
++                    residual,
++                    post_mix,
++                    res_mix,
++                )
++
++        if not get_pp_group().is_last_rank:
++            return IntermediateTensors({"hidden_states": hidden_states})
++        if self._mtp_hidden_buffer is not None:
++            count = hidden_states.shape[0]
++            mtp_hidden = final_residual if final_residual is not None else hidden_states
++            self._mtp_hidden_buffer[:count].copy_(mtp_hidden.flatten(1))
++        if final_residual is None:
++            hidden_states = hc_head(
++                hidden_states,
++                self.hc_head_fn,
++                self.hc_head_scale,
++                self.hc_head_base,
++                self.rms_norm_eps,
++                self.hc_eps,
++            )
++            hidden_states = self.norm(hidden_states)
++        return (
++            (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
++        )
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        stacked_params_mapping = [
++            ("gate_up_proj", "w1", 0),
++            ("gate_up_proj", "w3", 1),
++            ("attn.fused_wqa_wkv", "attn.wq_a", 0),
++            ("attn.fused_wqa_wkv", "attn.wkv", 1),
++            ("compressor.fused_wkv_wgate", "compressor.wkv", 0),
++            ("compressor.fused_wkv_wgate", "compressor.wgate", 1),
++        ]
++        params = dict(self.named_parameters())
++        loaded: set[str] = set()
++        tp_size = get_tensor_model_parallel_world_size()
++        tp_rank = get_tensor_model_parallel_rank()
++        local_heads = self.config.num_attention_heads // tp_size
++        head_start = local_heads * tp_rank
++        head_end = head_start + local_heads
++        expert_mapping = self.get_expert_mapping()
++        pad_shared = getattr(self.quant_config, "weight_block_size", None) is not None
++
++        for name, loaded_weight in weights:
++            if pad_shared and ".shared_experts." in name:
++                loaded_weight = self._pad_shared_expert_weight(
++                    self.quant_config, name, loaded_weight
++                )
++            for parameter_name, checkpoint_name, shard in stacked_params_mapping:
++                if ".experts." in name or checkpoint_name not in name:
++                    continue
++                mapped = name.replace(checkpoint_name, parameter_name)
++                if is_pp_missing_parameter(mapped, self):
++                    break
++                parameter = params[mapped]
++                parameter.weight_loader(parameter, loaded_weight, shard)
++                loaded.add(mapped)
++                break
++            else:
++                if ".experts." in name:
++                    if (
++                        "weight_scale" in name
++                        and loaded_weight.dtype == torch.float8_e8m0fnu
++                    ):
++                        loaded_weight = loaded_weight.view(torch.uint8)
++                    mapped = name
++                    for (
++                        parameter_name,
++                        checkpoint_name,
++                        expert_id,
++                        expert_shard,
++                    ) in expert_mapping:
++                        if checkpoint_name not in name:
++                            continue
++                        candidate = name.replace(checkpoint_name, parameter_name)
++                        if is_pp_missing_parameter(candidate, self):
++                            continue
++                        parameter = params[candidate]
++                        weight_loader = typing.cast(
++                            Callable[..., bool], parameter.weight_loader
++                        )
++                        if weight_loader(
++                            parameter,
++                            loaded_weight,
++                            candidate,
++                            shard_id=expert_shard,
++                            expert_id=expert_id,
++                            return_success=True,
++                        ):
++                            mapped = candidate
++                            break
++                    loaded.add(mapped)
++                    continue
++                if "attn_sink" in name:
++                    if is_pp_missing_parameter(name, self):
++                        continue
++                    local = loaded_weight[head_start:head_end]
++                    params[name][: local.shape[0]].copy_(local)
++                    loaded.add(name)
++                    continue
++                if is_pp_missing_parameter(name, self):
++                    continue
++                parameter = params[name]
++                weight_loader = typing.cast(
++                    Callable[..., typing.Any],
++                    getattr(parameter, "weight_loader", default_weight_loader),
++                )
++                weight_loader(parameter, loaded_weight)
++                loaded.add(name)
++        return loaded
++
++    @staticmethod
++    def _pad_shared_expert_weight(
++        quant_config: QuantizationConfig | None,
++        name: str,
++        loaded_weight: torch.Tensor,
++    ) -> torch.Tensor:
++        block_size = getattr(quant_config, "weight_block_size", None)
++        assert block_size is not None
++        step = 1 if name.endswith("weight_scale_inv") else block_size[0]
++        dim = 1 if ".down_proj." in name else 0
++        multiple = get_tensor_model_parallel_world_size() * step
++        pad = (
++            cdiv(loaded_weight.shape[dim], multiple) * multiple
++            - loaded_weight.shape[dim]
++        )
++        if pad == 0:
++            return loaded_weight
++        shape = list(loaded_weight.shape)
++        shape[dim] = pad
++        return torch.cat((loaded_weight, loaded_weight.new_zeros(shape)), dim=dim)
++
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        return fused_moe_make_expert_params_mapping(
++            self,
++            ckpt_gate_proj_name="w1",
++            ckpt_down_proj_name="w2",
++            ckpt_up_proj_name="w3",
++            num_experts=self.config.n_routed_experts,
++        )
++
++
++def _make_deepseek_v4_weights_mapper(expert_dtype: str) -> WeightsMapper:
++    scale_regex = (
++        {
++            re.compile(r"(\.experts\.\d+\.w[123])\.scale$"): r"\1.weight_scale",
++            re.compile(r"\.scale$"): ".weight_scale_inv",
++        }
++        if expert_dtype == "fp4"
++        else {re.compile(r"\.scale$"): ".weight_scale_inv"}
++    )
++    return WeightsMapper(
++        orig_to_new_prefix={
++            "layers.": "model.layers.",
++            "embed.": "model.embed.",
++            "norm.": "model.norm.",
++            "hc_head": "model.hc_head",
++            "mtp.": "model.mtp.",
++        },
++        orig_to_new_regex=scale_regex,
++        orig_to_new_suffix={
++            "head.weight": "lm_head.weight",
++            "embed.weight": "embed_tokens.weight",
++            ".ffn.gate.bias": ".ffn.gate.e_score_correction_bias",
++        },
++        orig_to_new_substr={
++            ".shared_experts.w2": ".shared_experts.down_proj",
++        },
++    )
++
++
++class DeepseekV4MixtureOfExperts(MixtureOfExperts):
++    moe_mlp_layers: list[DeepseekV4MoE]
++
++    def extract_moe_parameters(self, example: DeepseekV4MoE | None) -> None:
++        if example is None:
++            self.num_moe_layers = self.num_expert_groups = 0
++            self.num_logical_experts = self.num_physical_experts = 0
++            self.num_local_physical_experts = self.num_routed_experts = 0
++            self.num_shared_experts = self.num_redundant_experts = 0
++            return
++        self.num_logical_experts = example.n_logical_experts
++        self.num_physical_experts = example.n_physical_experts
++        self.num_local_physical_experts = example.n_local_physical_experts
++        self.num_routed_experts = example.n_routed_experts
++        self.num_shared_experts = example.n_shared_experts
++        self.num_redundant_experts = example.n_redundant_experts
++
++    def update_physical_experts_metadata(
++        self, num_physical_experts: int, num_local_physical_experts: int
++    ) -> None:
++        if num_physical_experts != self.num_physical_experts:
++            raise NotImplementedError("CPU fused_cpp MoE does not support EPLB")
++        assert num_local_physical_experts == self.num_local_physical_experts
++
++
++class DeepseekV4ForCausalLM(
++    nn.Module, SupportsPP, SupportsEagle3, DeepseekV4MixtureOfExperts
++):
++    model_cls = DeepseekV4Model
++    hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper("fp4")
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        self.config = vllm_config.model_config.hf_config
++        expert_dtype = getattr(self.config, "expert_dtype", "fp4")
++        if expert_dtype != "fp4":
++            self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(expert_dtype)
++        self.model = self.model_cls(
++            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
++        )
++        self.lm_head = (
++            ParallelLMHead(
++                self.config.vocab_size,
++                self.config.hidden_size,
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
++            if get_pp_group().is_last_rank
++            else PPMissingLayer()
++        )
++        self.logits_processor = LogitsProcessor(self.config.vocab_size)
++        self.make_empty_intermediate_tensors = (
++            self.model.make_empty_intermediate_tensors
++        )
++        self.set_moe_parameters()
++
++    def set_moe_parameters(self) -> None:
++        self.num_expert_groups = getattr(self.config, "n_group", 1)
++        self.moe_layers: list[nn.Module] = []
++        self.moe_mlp_layers = []
++        example = None
++        for layer in self.model.layers:
++            if isinstance(layer, DeepseekV4DecoderLayer):
++                example = layer.ffn
++                self.moe_mlp_layers.append(layer.ffn)
++                self.moe_layers.append(layer.ffn.experts)
++        self.num_moe_layers = len(self.moe_layers)
++        self.extract_moe_parameters(example)
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | IntermediateTensors:
++        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
++
++    def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
++        return self.model._mtp_hidden_buffer
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        if getattr(self.config, "cpu_fp8_to_int8", False):
++            from .fp8_requant import convert_fp8_checkpoint_for_cpu_w8a8
++
++            block_size = tuple(
++                getattr(self.config, "cpu_fp8_source_block_size", (128, 128))
++            )
++            rows_per_chunk = int(
++                getattr(self.config, "cpu_fp8_conversion_rows_per_chunk", 2048)
++            )
++            weights = convert_fp8_checkpoint_for_cpu_w8a8(
++                weights,
++                block_size=typing.cast(tuple[int, int], block_size),
++                rows_per_chunk=rows_per_chunk,
++                tp_rank=get_tensor_model_parallel_rank(),
++                tp_size=get_tensor_model_parallel_world_size(),
++            )
++        loader = AutoWeightsLoader(self, skip_substrs=["mtp."])
++        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++
++    def process_weights_after_loading(self) -> None:
++        self.model.process_mhc_weights_after_loading()
++        for module in self.modules():
++            if isinstance(module, DeepseekV4CPUAttention):
++                module.process_weights_after_loading()
++            elif isinstance(module, DeepseekV4MoE):
++                module.disable_placeholder_hash_routing()
++                module.ensure_joint_int8_experts_prepared()
++
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        return self.model.get_expert_mapping()
++
++
++__all__ = [
++    "DeepseekV4DecoderLayer",
++    "DeepseekV4ForCausalLM",
++    "DeepseekV4MLP",
++    "DeepseekV4MoE",
++    "DeepseekV4Model",
++]
+diff --git a/vllm/models/deepseek_v4/cpu/mtp.py b/vllm/models/deepseek_v4/cpu/mtp.py
+new file mode 100644
+index 000000000..f218e24ee
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/mtp.py
+@@ -0,0 +1,446 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU MTP draft model for DeepSeek V4."""
++
++import typing
++from collections.abc import Callable, Iterable
++
++import regex as re
++import torch
++import torch.nn as nn
++
++from vllm.config import VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
++from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe import (
++    fused_moe_make_expert_params_mapping,
++)
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from vllm.model_executor.model_loader.mtp_validation import (
++    is_mtp_completeness_check_enabled,
++)
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.model_executor.models.deepseek_mtp import SharedHead
++from vllm.model_executor.models.deepseek_v2 import get_spec_layer_idx_from_weight_name
++from vllm.model_executor.models.utils import maybe_prefix
++from vllm.sequence import IntermediateTensors
++
++from .attention import DeepseekV4CPUAttention
++from .mhc import hc_head, mhc_post
++from .model import DeepseekV4DecoderLayer, DeepseekV4Model
++from .ops import rms_norm
++
++logger = init_logger(__name__)
++
++_EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
++_MTP_WEIGHT_RE = re.compile(r"(?:^|\.)mtp\.\d+\.")
++
++
++class DeepSeekV4MultiTokenPredictorLayer(nn.Module):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        topk_indices_buffer: torch.Tensor,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        assert vllm_config.speculative_config is not None
++        config = vllm_config.speculative_config.draft_model_config.hf_config
++        quant_config = vllm_config.quant_config
++        self.config = config
++        self.rms_norm_eps = config.rms_norm_eps
++        self.hc_eps = config.hc_eps
++        self.hc_mult = config.hc_mult
++        self.hc_dim = self.hc_mult * config.hidden_size
++
++        self.enorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
++        self.hnorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
++        self.e_proj = ReplicatedLinear(
++            config.hidden_size,
++            config.hidden_size,
++            bias=False,
++            return_bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.e_proj",
++        )
++        self.h_proj = ReplicatedLinear(
++            config.hidden_size,
++            config.hidden_size,
++            bias=False,
++            return_bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.h_proj",
++        )
++        self.hc_head_fn = nn.Parameter(
++            torch.empty(self.hc_mult, self.hc_dim, dtype=torch.float32),
++            requires_grad=False,
++        )
++        self.hc_head_base = nn.Parameter(
++            torch.empty(self.hc_mult, dtype=torch.float32), requires_grad=False
++        )
++        self.hc_head_scale = nn.Parameter(
++            torch.empty(1, dtype=torch.float32), requires_grad=False
++        )
++        self.shared_head = SharedHead(
++            config=config, prefix=prefix, quant_config=quant_config
++        )
++        self.mtp_block = DeepseekV4DecoderLayer(
++            vllm_config,
++            prefix,
++            topk_indices_buffer=topk_indices_buffer,
++        )
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        previous_hidden_states: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++        spec_step_index: int = 0,
++    ) -> torch.Tensor:
++        del input_ids, spec_step_index
++        assert inputs_embeds is not None
++        previous_hidden_states = previous_hidden_states.reshape(
++            -1, self.hc_mult, self.config.hidden_size
++        )
++        inputs_embeds = torch.where(
++            positions.unsqueeze(-1) == 0,
++            torch.zeros_like(inputs_embeds),
++            inputs_embeds,
++        )
++        inputs_embeds = rms_norm(
++            inputs_embeds, self.enorm.weight, self.enorm.variance_epsilon
++        )
++        previous_hidden_states = rms_norm(
++            previous_hidden_states,
++            self.hnorm.weight,
++            self.hnorm.variance_epsilon,
++        )
++        hidden_states = self.h_proj(previous_hidden_states) + self.e_proj(
++            inputs_embeds
++        ).unsqueeze(-2)
++        hidden_states, residual, post_mix, res_mix = self.mtp_block(
++            positions=positions,
++            x=hidden_states,
++            input_ids=None,
++        )
++        return mhc_post(hidden_states, residual, post_mix, res_mix).flatten(1)
++
++
++class DeepSeekV4MultiTokenPredictor(nn.Module):
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config = vllm_config.model_config.hf_config
++        self.mtp_start_layer_idx = config.num_hidden_layers
++        self.num_mtp_layers = config.num_nextn_predict_layers
++        self.topk_indices_buffer = torch.empty(
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            config.index_topk,
++            dtype=torch.int32,
++        )
++        self.layers = nn.ModuleDict(
++            {
++                str(index): DeepSeekV4MultiTokenPredictorLayer(
++                    vllm_config,
++                    self.topk_indices_buffer,
++                    f"{prefix}.layers.{index}",
++                )
++                for index in range(
++                    self.mtp_start_layer_idx,
++                    self.mtp_start_layer_idx + self.num_mtp_layers,
++                )
++            }
++        )
++        self.embed_tokens = VocabParallelEmbedding(
++            config.vocab_size,
++            config.hidden_size,
++            prefix=maybe_prefix(prefix, "embed_tokens"),
++        )
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        previous_hidden_states: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++        spec_step_idx: int = 0,
++    ) -> torch.Tensor:
++        if inputs_embeds is None:
++            inputs_embeds = self.embed_tokens(input_ids)
++        step = spec_step_idx % self.num_mtp_layers
++        return self.layers[str(self.mtp_start_layer_idx + step)](
++            input_ids,
++            positions,
++            previous_hidden_states,
++            inputs_embeds,
++            step,
++        )
++
++    def compute_logits(
++        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
++    ) -> torch.Tensor:
++        step = spec_step_idx % self.num_mtp_layers
++        layer = self.layers[str(self.mtp_start_layer_idx + step)]
++        hidden_states = hidden_states.reshape(
++            -1, layer.hc_mult, layer.config.hidden_size
++        )
++        hidden_states = hc_head(
++            hidden_states,
++            layer.hc_head_fn,
++            layer.hc_head_scale,
++            layer.hc_head_base,
++            layer.rms_norm_eps,
++            layer.hc_eps,
++        )
++        hidden_states = rms_norm(
++            hidden_states,
++            layer.shared_head.norm.weight,
++            layer.shared_head.norm.variance_epsilon,
++        )
++        return self.logits_processor(layer.shared_head.head, hidden_states)
++
++
++class DeepSeekV4MTP(nn.Module):
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        self.config = vllm_config.model_config.hf_config
++        self.quant_config = vllm_config.quant_config
++        self.pad_shared_expert = (
++            getattr(self.quant_config, "weight_block_size", None) is not None
++        )
++        self.model = DeepSeekV4MultiTokenPredictor(
++            vllm_config=vllm_config,
++            prefix=maybe_prefix(prefix, "model"),
++        )
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++        spec_step_idx: int = 0,
++    ) -> torch.Tensor:
++        del intermediate_tensors
++        assert input_ids is not None
++        return self.model(
++            input_ids,
++            positions,
++            hidden_states,
++            inputs_embeds,
++            spec_step_idx,
++        )
++
++    def compute_logits(
++        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
++    ) -> torch.Tensor | None:
++        return self.model.compute_logits(hidden_states, spec_step_idx)
++
++    def _rewrite_spec_layer_name(self, spec_layer: int, name: str) -> str:
++        top_level = (
++            "embed_tokens",
++            "enorm",
++            "hnorm",
++            "h_proj",
++            "e_proj",
++            "shared_head",
++            "hc_head_fn",
++            "hc_head_base",
++            "hc_head_scale",
++        )
++        if not any(component in name for component in top_level):
++            return name.replace(
++                f"model.layers.{spec_layer}.",
++                f"model.layers.{spec_layer}.mtp_block.",
++            )
++        if "embed_tokens" in name:
++            return name.replace(f"model.layers.{spec_layer}.", "model.")
++        return name
++
++    def _prepare_weight_stream(
++        self,
++        weights: Iterable[tuple[str, torch.Tensor]],
++        *,
++        tp_rank: int,
++        tp_size: int,
++    ) -> Iterable[tuple[str, torch.Tensor]]:
++        if not getattr(self.config, "cpu_fp8_to_int8", False):
++            return weights
++
++        from .fp8_requant import convert_fp8_checkpoint_for_cpu_w8a8
++
++        block_size = tuple(
++            getattr(self.config, "cpu_fp8_source_block_size", (128, 128))
++        )
++        rows_per_chunk = int(
++            getattr(self.config, "cpu_fp8_conversion_rows_per_chunk", 2048)
++        )
++        mtp_weights = (
++            (name, weight)
++            for name, weight in weights
++            if _MTP_WEIGHT_RE.search(name) is not None
++        )
++        return convert_fp8_checkpoint_for_cpu_w8a8(
++            mtp_weights,
++            block_size=typing.cast(tuple[int, int], block_size),
++            rows_per_chunk=rows_per_chunk,
++            tp_rank=tp_rank,
++            tp_size=tp_size,
++        )
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        params = dict(self.named_parameters())
++        loaded: set[str] = set()
++        tp_size = get_tensor_model_parallel_world_size()
++        tp_rank = get_tensor_model_parallel_rank()
++        weights = self._prepare_weight_stream(
++            weights,
++            tp_rank=tp_rank,
++            tp_size=tp_size,
++        )
++        local_heads = self.config.num_attention_heads // tp_size
++        head_start = local_heads * tp_rank
++        head_end = head_start + local_heads
++        expert_mapping = fused_moe_make_expert_params_mapping(
++            self,
++            ckpt_gate_proj_name="w1",
++            ckpt_down_proj_name="w2",
++            ckpt_up_proj_name="w3",
++            num_experts=self.config.n_routed_experts,
++        )
++        expert_scale_suffix = (
++            ".weight_scale"
++            if getattr(self.config, "expert_dtype", "fp4") == "fp4"
++            else ".weight_scale_inv"
++        )
++        stacked = [
++            ("gate_up_proj", "w1", 0),
++            ("gate_up_proj", "w3", 1),
++            ("attn.fused_wqa_wkv", "attn.wq_a", 0),
++            ("attn.fused_wqa_wkv", "attn.wkv", 1),
++            ("compressor.fused_wkv_wgate", "compressor.wkv", 0),
++            ("compressor.fused_wkv_wgate", "compressor.wgate", 1),
++        ]
++
++        for original_name, loaded_weight in weights:
++            parts = original_name.split(".")
++            mtp_index = next((int(part) for part in parts if part.isdigit()), 0)
++            name = original_name.replace(
++                f"mtp.{mtp_index}.",
++                f"model.layers.{self.config.num_hidden_layers + mtp_index}.",
++            )
++            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
++            if spec_layer is None:
++                continue
++            for old, new in {
++                ".emb.tok_emb.weight": ".embed_tokens.weight",
++                ".head.weight": ".shared_head.head.weight",
++                ".norm.weight": ".shared_head.norm.weight",
++            }.items():
++                name = name.replace(old, new)
++            name = self._rewrite_spec_layer_name(spec_layer, name)
++            if name.endswith(".scale"):
++                suffix = (
++                    expert_scale_suffix
++                    if _EXPERT_SCALE_RE.search(name)
++                    else ".weight_scale_inv"
++                )
++                name = name.removesuffix(".scale") + suffix
++            name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
++            if self.pad_shared_expert and ".shared_experts." in name:
++                loaded_weight = DeepseekV4Model._pad_shared_expert_weight(
++                    self.quant_config, name, loaded_weight
++                )
++
++            handled = False
++            for parameter_name, checkpoint_name, stacked_shard in stacked:
++                if ".experts." in name or checkpoint_name not in name:
++                    continue
++                mapped = name.replace(checkpoint_name, parameter_name)
++                parameter = params[mapped]
++                parameter.weight_loader(parameter, loaded_weight, stacked_shard)
++                loaded.add(mapped)
++                handled = True
++                break
++            if handled:
++                continue
++            if ".experts." in name:
++                if (
++                    "weight_scale" in name
++                    and loaded_weight.dtype == torch.float8_e8m0fnu
++                ):
++                    loaded_weight = loaded_weight.view(torch.uint8)
++                for (
++                    parameter_name,
++                    checkpoint_name,
++                    expert_id,
++                    expert_shard,
++                ) in expert_mapping:
++                    if checkpoint_name not in name:
++                        continue
++                    mapped = name.replace(checkpoint_name, parameter_name)
++                    loader = typing.cast(
++                        Callable[..., bool], params[mapped].weight_loader
++                    )
++                    if loader(
++                        params[mapped],
++                        loaded_weight,
++                        mapped,
++                        shard_id=expert_shard,
++                        expert_id=expert_id,
++                        return_success=True,
++                    ):
++                        loaded.add(mapped)
++                        break
++                continue
++            if "attn_sink" in name:
++                narrow = loaded_weight[head_start:head_end]
++                params[name][: narrow.shape[0]].copy_(narrow)
++                loaded.add(name)
++                continue
++            name = name.replace(".ffn.gate.bias", ".ffn.gate.e_score_correction_bias")
++            parameter = params[name]
++            loader = typing.cast(
++                Callable[..., typing.Any],
++                getattr(parameter, "weight_loader", default_weight_loader),
++            )
++            loader(parameter, loaded_weight)
++            loaded.add(name)
++
++        found_layers = {
++            layer
++            for name in loaded
++            if (layer := get_spec_layer_idx_from_weight_name(self.config, name))
++            is not None
++        }
++        for layer in range(
++            self.model.mtp_start_layer_idx,
++            self.model.mtp_start_layer_idx + self.model.num_mtp_layers,
++        ):
++            if layer not in found_layers and is_mtp_completeness_check_enabled():
++                raise ValueError(f"MTP layer {layer} weights are missing")
++        logger.info_once("MTP draft model loaded: %d params", len(loaded))
++        return loaded
++
++    def process_weights_after_loading(self) -> None:
++        for module in self.modules():
++            if isinstance(module, DeepseekV4CPUAttention):
++                module.process_weights_after_loading()
++
++
++__all__ = ["DeepSeekV4MTP"]
+diff --git a/vllm/models/deepseek_v4/cpu/ops.py b/vllm/models/deepseek_v4/cpu/ops.py
+new file mode 100644
+index 000000000..70f931ca5
+--- /dev/null
++++ b/vllm/models/deepseek_v4/cpu/ops.py
+@@ -0,0 +1,207 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Portable Torch operators for the DeepSeek V4 CPU implementation."""
++
++import torch
++
++
++def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
++    x_float = x.float()
++    output = x_float * torch.rsqrt(x_float.square().mean(-1, keepdim=True) + eps)
++    if weight is not None:
++        output *= weight.float()
++    return output.to(x.dtype)
++
++
++def apply_rope_tail(
++    x: torch.Tensor,
++    positions: torch.Tensor,
++    cos_sin_cache: torch.Tensor,
++    rope_dim: int,
++    *,
++    inverse: bool = False,
++) -> torch.Tensor:
++    """Apply GPT-J interleaved RoPE to the trailing ``rope_dim`` values."""
++
++    x_float = x.float()
++    rope = x_float[..., -rope_dim:]
++    even, odd = rope[..., 0::2], rope[..., 1::2]
++    rows = cos_sin_cache.index_select(0, positions.reshape(-1).to(torch.long)).float()
++    while rows.ndim < x.ndim:
++        rows = rows.unsqueeze(-2)
++    half = rope_dim // 2
++    cos = rows[..., :half]
++    sin = rows[..., half : 2 * half]
++    if inverse:
++        sin = -sin
++    rotated = torch.empty_like(rope)
++    rotated[..., 0::2] = even * cos - odd * sin
++    rotated[..., 1::2] = odd * cos + even * sin
++    output = x_float.clone()
++    output[..., -rope_dim:] = rotated
++    return output.to(x.dtype)
++
++
++def write_paged_cache(
++    cache: torch.Tensor,
++    values: torch.Tensor,
++    slots: torch.Tensor,
++) -> None:
++    if cache.numel() == 0 or values.numel() == 0:
++        return
++    slots = slots[: values.shape[0]].to(torch.long)
++    valid = slots >= 0
++    if not bool(valid.any()):
++        return
++    block_size = cache.shape[1]
++    selected = slots[valid]
++    cache[selected // block_size, selected % block_size] = values[valid].to(cache.dtype)
++
++
++def gather_paged_cache(
++    cache: torch.Tensor,
++    slots: torch.Tensor,
++) -> torch.Tensor:
++    slots = slots.to(torch.long)
++    if slots.numel() == 0:
++        return cache.new_empty((0, cache.shape[-1]))
++    block_size = cache.shape[1]
++    return cache[slots // block_size, slots % block_size]
++
++
++def save_compressor_states(
++    kv: torch.Tensor,
++    score: torch.Tensor,
++    ape: torch.Tensor,
++    positions: torch.Tensor,
++    state_cache: torch.Tensor,
++    slots: torch.Tensor,
++    compress_ratio: int,
++) -> None:
++    if state_cache.numel() == 0:
++        return
++    slots = slots[: kv.shape[0]].to(torch.long)
++    valid = slots >= 0
++    if not bool(valid.any()):
++        return
++    selected = slots[valid]
++    block_size = state_cache.shape[1]
++    rows = state_cache[selected // block_size, selected % block_size]
++    width = rows.shape[-1] // 2
++    rows[:, :width] = kv[valid].float()
++    ape_rows = positions[valid].to(torch.long).remainder(compress_ratio)
++    rows[:, width:] = score[valid].float() + ape.index_select(0, ape_rows).float()
++    state_cache[selected // block_size, selected % block_size] = rows
++
++
++def compress_and_store(
++    *,
++    state_cache: torch.Tensor,
++    state_metadata,
++    output_cache: torch.Tensor,
++    output_metadata,
++    positions: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_eps: float,
++    cos_sin_cache: torch.Tensor,
++    head_dim: int,
++    rope_dim: int,
++    compress_ratio: int,
++    overlap: bool,
++) -> None:
++    """Compress boundary windows and write their BF16 rows to paged cache."""
++
++    if state_cache.numel() == 0 or output_cache.numel() == 0:
++        return
++    state_slots = state_metadata.slot_mapping.to(torch.long)
++    output_slots = output_metadata.slot_mapping.to(torch.long)
++    req_ids = state_metadata.token_to_req_indices.to(torch.long)
++    block_table = state_metadata.block_table
++    state_block_size = state_cache.shape[1]
++    state_width = state_cache.shape[-1] // 2
++    coff = state_width // head_dim
++    assert coff == (2 if overlap else 1)
++    window = compress_ratio * coff
++
++    for token in range(positions.shape[0]):
++        position = int(positions[token].item())
++        if (
++            state_slots[token] < 0
++            or output_slots[token] < 0
++            or (position + 1) % compress_ratio
++        ):
++            continue
++        req = int(req_ids[token].item())
++        kv_rows: list[torch.Tensor] = []
++        score_rows: list[torch.Tensor] = []
++        for offset, logical_position in enumerate(
++            range(position - window + 1, position + 1)
++        ):
++            if logical_position < 0:
++                kv_rows.append(state_cache.new_zeros(head_dim))
++                score_rows.append(state_cache.new_full((head_dim,), float("-inf")))
++                continue
++            logical_block = logical_position // state_block_size
++            block = int(block_table[req, logical_block].item())
++            row = state_cache[block, logical_position % state_block_size]
++            part = 1 if overlap and offset >= compress_ratio else 0
++            kv_rows.append(row[part * head_dim : (part + 1) * head_dim].float())
++            score_start = state_width + part * head_dim
++            score_rows.append(row[score_start : score_start + head_dim].float())
++
++        kv_stack = torch.stack(kv_rows)
++        score_stack = torch.stack(score_rows)
++        all_masked = torch.isneginf(score_stack).all(dim=0, keepdim=True)
++        score_stack = torch.where(
++            all_masked, torch.zeros_like(score_stack), score_stack
++        )
++        compressed = (kv_stack * torch.softmax(score_stack, dim=0)).sum(dim=0)
++        normalized = rms_norm(compressed, norm_weight, norm_eps)
++        compressed_position = (position // compress_ratio) * compress_ratio
++        rotated = apply_rope_tail(
++            normalized.unsqueeze(0),
++            positions.new_tensor([compressed_position]),
++            cos_sin_cache,
++            rope_dim,
++        ).squeeze(0)
++        write_paged_cache(
++            output_cache,
++            rotated.unsqueeze(0),
++            output_slots[token : token + 1],
++        )
++
++
++def sparse_mla_reference(
++    q: torch.Tensor,
++    key_rows: list[torch.Tensor],
++    scale: float,
++    attn_sink: torch.Tensor | None,
++    out: torch.Tensor,
++) -> None:
++    """Reference sparse MLA for per-token candidate key/value rows."""
++
++    num_heads = q.shape[1]
++    sink = attn_sink[:num_heads].float() if attn_sink is not None else None
++    out.zero_()
++    for token, rows in enumerate(key_rows):
++        if rows.numel() == 0:
++            continue
++        q_token = q[token].float()
++        rows_float = rows.float()
++        logits = q_token @ rows_float.t() * scale
++        if sink is not None:
++            logits = torch.cat((logits, sink[:, None]), dim=-1)
++        probs = torch.softmax(logits, dim=-1)[..., : rows_float.shape[0]]
++        out[token].copy_((probs @ rows_float).to(out.dtype))
++
++
++__all__ = [
++    "apply_rope_tail",
++    "compress_and_store",
++    "gather_paged_cache",
++    "rms_norm",
++    "save_compressor_states",
++    "sparse_mla_reference",
++    "write_paged_cache",
++]
+diff --git a/vllm/platforms/cpu.py b/vllm/platforms/cpu.py
+index 5633e160c..e4467c997 100644
+--- a/vllm/platforms/cpu.py
++++ b/vllm/platforms/cpu.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -85,6 +86,12 @@ class CpuPlatform(Platform):
+         attn_selector_config: "AttentionSelectorConfig",
+         num_heads: int | None = None,
+     ) -> str:
++        if attn_selector_config.use_sparse and attn_selector_config.use_mla:
++            if selected_backend and (
++                selected_backend != AttentionBackendEnum.CPU_MLA_SPARSE_DSV4
++            ):
++                logger.info("Cannot use %s backend on CPU.", selected_backend)
++            return AttentionBackendEnum.CPU_MLA_SPARSE_DSV4.get_path()
+         if attn_selector_config.use_sparse:
+             raise NotImplementedError("Sparse Attention is not supported on CPU.")
+         if attn_selector_config.use_mla:
+@@ -134,10 +141,28 @@ class CpuPlatform(Platform):
+         # (see csrc/cpu/mla_decode.cpp). If the model uses MLA we override
+         # the default block size regardless of user preference to avoid a
+         # runtime kernel dispatch failure.
+-        cpu_mla_enabled = model_config is not None and getattr(
+-            model_config, "use_mla", False
++        is_deepseek_v4 = bool(
++            model_config is not None
++            and getattr(getattr(model_config, "hf_config", None), "model_type", "")
++            == "deepseek_v4"
++        )
++        cpu_mla_enabled = (
++            model_config is not None
++            and getattr(model_config, "use_mla", False)
++            and not is_deepseek_v4
+         )
+-        if cpu_mla_enabled:
++        if is_deepseek_v4:
++            if (
++                cache_config.user_specified_block_size
++                and cache_config.block_size != 256
++            ):
++                logger.warning(
++                    "DeepSeek V4 CPU sparse MLA requires block_size=256, "
++                    "overriding user-specified block_size=%s.",
++                    cache_config.block_size,
++                )
++            cache_config.block_size = 256
++        elif cpu_mla_enabled:
+             if cache_config.user_specified_block_size and cache_config.block_size != 16:
+                 logger.warning(
+                     "CPU MLA backend requires block_size=16, overriding "
+@@ -345,12 +370,22 @@ class CpuPlatform(Platform):
+         )
+ 
+         if model_config is not None and model_config.use_mla:
+-            logger.info_once(
+-                "MLA is enabled on a non-GPU platform; forcing chunked "
+-                "prefill and prefix caching to be disabled."
+-            )
++            # CPU MLA has no chunked-prefill kernel. Generic CPU MLA also has
++            # no prefix-cache path. DeepSeek V4 attention reads paged history
++            # by absolute position, so a requested prefix cache stays enabled.
+             vllm_config.scheduler_config.enable_chunked_prefill = False
+-            vllm_config.cache_config.enable_prefix_caching = False
++            if is_deepseek_v4:
++                logger.info_once(
++                    "DeepSeek V4 on CPU disables chunked prefill; "
++                    "prefix caching remains %s.",
++                    vllm_config.cache_config.enable_prefix_caching,
++                )
++            else:
++                logger.info_once(
++                    "MLA is enabled on a non-GPU platform; forcing chunked "
++                    "prefill and prefix caching to be disabled."
++                )
++                vllm_config.cache_config.enable_prefix_caching = False
+             vllm_config.scheduler_config.max_num_batched_tokens = max(
+                 vllm_config.model_config.max_model_len,
+                 vllm_config.scheduler_config.DEFAULT_MAX_NUM_BATCHED_TOKENS,
+diff --git a/vllm/transformers_utils/configs/deepseek_v4.py b/vllm/transformers_utils/configs/deepseek_v4.py
+index 7708272c3..b35157986 100755
+--- a/vllm/transformers_utils/configs/deepseek_v4.py
++++ b/vllm/transformers_utils/configs/deepseek_v4.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from typing import Any
+@@ -16,6 +17,8 @@ class DeepseekV4Config(PretrainedConfig):
+         rope_theta: float = 10000.0,
+         **kwargs,
+     ):
++        if "sliding_window" not in kwargs and "sliding_window_size" in kwargs:
++            kwargs["sliding_window"] = kwargs["sliding_window_size"]
+         self.max_position_embeddings = max_position_embeddings
+         self.rope_scaling = rope_scaling
+         self.rope_theta = rope_theta
+diff --git a/vllm/utils/cpu_resource_utils.py b/vllm/utils/cpu_resource_utils.py
+index 53e746106..dc96eab1a 100644
+--- a/vllm/utils/cpu_resource_utils.py
++++ b/vllm/utils/cpu_resource_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -173,6 +174,22 @@ def get_memory_node_info(node_id: int = 0) -> MemoryNodeInfo:
+     )
+ 
+ 
++def get_memory_nodes_info(node_ids: list[int]) -> MemoryNodeInfo:
++    """Return the memory available across a worker's bound NUMA nodes."""
++    if not node_ids:
++        raise ValueError("node_ids must not be empty")
++    statuses = [get_memory_node_info(node) for node in node_ids]
++    total_memory = sum(status.total_memory for status in statuses)
++    available_memory = sum(status.available_memory for status in statuses)
++    cgroup_limit, cgroup_usage = get_cgroup_memory_limit()
++    if cgroup_limit is not None:
++        total_memory = min(total_memory, cgroup_limit)
++        available_memory = min(
++            available_memory, max(0, cgroup_limit - (cgroup_usage or 0))
++        )
++    return MemoryNodeInfo(total_memory, available_memory)
++
++
+ def get_allowed_cpu_list() -> list[LogicalCPUInfo]:
+     cpu_list = _get_cpu_list()
+     if sys.platform == "linux":
+diff --git a/vllm/utils/numa_utils.py b/vllm/utils/numa_utils.py
+index 2e52935ea..ef1b9cca0 100644
+--- a/vllm/utils/numa_utils.py
++++ b/vllm/utils/numa_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NUMA binding utilities for vLLM worker processes.
+@@ -267,6 +268,18 @@ def _get_numa_node(parallel_config, gpu_index: int) -> int:
+     return numa_nodes[gpu_index]
+ 
+ 
++def _get_numa_nodes(parallel_config, gpu_index: int) -> list[int]:
++    groups = parallel_config.numa_bind_node_groups
++    if groups is None:
++        return [_get_numa_node(parallel_config, gpu_index)]
++    if gpu_index >= len(groups):
++        raise ValueError(
++            f"GPU index {gpu_index} exceeds numa_bind_node_groups size {len(groups)}. "
++            "Ensure the binding lists cover every visible GPU."
++        )
++    return [int(node) for node in groups[gpu_index].split(",")]
++
++
+ def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
+     """Return the union of PCT priority cores across ``numa_nodes`` (or None).
+ 
+@@ -347,38 +360,42 @@ def _get_numactl_worker_args(
+ ) -> str:
+     """Compute the numactl args for a single TP/PP worker subprocess."""
+     gpu_index = _get_gpu_index(parallel_config, local_rank, dp_local_rank)
+-    numa_node = _get_numa_node(parallel_config, gpu_index)
+-    cpu_binding = _get_cpu_binding(parallel_config, gpu_index, [numa_node])
++    numa_nodes = _get_numa_nodes(parallel_config, gpu_index)
++    node_binding = ",".join(str(node) for node in numa_nodes)
++    cpu_binding = _get_cpu_binding(parallel_config, gpu_index, numa_nodes)
+ 
+     if cpu_binding is not None:
+         logger.info(
+-            "Binding worker subprocess (local_rank=%s, gpu_index=%s) to CPUs %s and NUMA node %s",  # noqa: E501
++            "Binding worker subprocess (local_rank=%s, gpu_index=%s) to CPUs %s and NUMA nodes %s",  # noqa: E501
+             local_rank,
+             gpu_index,
+             cpu_binding,
+-            numa_node,
++            node_binding,
+         )
+-        return f"--physcpubind={cpu_binding} --membind={numa_node}"
++        return f"--all --physcpubind={cpu_binding} --membind={node_binding}"
+ 
+     logger.info(
+-        "Binding worker subprocess (local_rank=%s, gpu_index=%s) to NUMA node %s",
++        "Binding worker subprocess (local_rank=%s, gpu_index=%s) to NUMA nodes %s",
+         local_rank,
+         gpu_index,
+-        numa_node,
++        node_binding,
+     )
+-    return f"--cpunodebind={numa_node} --membind={numa_node}"
++    return f"--all --cpunodebind={node_binding} --membind={node_binding}"
+ 
+ 
+ def _get_enginecore_numa_nodes(
+     parallel_config, dp_local_rank: int | None = None
+ ) -> list[int]:
+     """Return the sorted, unique NUMA nodes of the EngineCore's DP shard."""
++    groups = parallel_config.numa_bind_node_groups
+     numa_nodes = parallel_config.numa_bind_nodes
+-    if numa_nodes is None:
++    if groups is None and numa_nodes is None:
+         # Trigger auto-detection (it caches into parallel_config).
+         _get_numa_node(parallel_config, 0)
+         numa_nodes = parallel_config.numa_bind_nodes
+ 
++    group_count = len(groups) if groups is not None else len(numa_nodes)
++
+     if (
+         parallel_config.distributed_executor_backend not in ("ray", "external_launcher")
+         and parallel_config.data_parallel_backend != "ray"
+@@ -394,14 +411,16 @@ def _get_enginecore_numa_nodes(
+             * parallel_config.tensor_parallel_size
+         )
+         shard_start = dp_local_rank * tp_pp_world_size
+-        shard_end = min(shard_start + tp_pp_world_size, len(numa_nodes))
++        shard_end = min(shard_start + tp_pp_world_size, group_count)
+         shard_indices: range | tuple[int, ...] = range(shard_start, shard_end)
+     else:
+-        shard_indices = range(len(numa_nodes))
++        shard_indices = range(group_count)
+ 
+     if not shard_indices:
+-        return [numa_nodes[0]]
+-    return sorted({numa_nodes[i] for i in shard_indices})
++        shard_indices = (0,)
++    return sorted(
++        {node for i in shard_indices for node in _get_numa_nodes(parallel_config, i)}
++    )
+ 
+ 
+ def _get_numactl_enginecore_args(
+@@ -532,6 +551,14 @@ def configure_subprocess(
+ 
+     executable, debug_str = _get_numactl_executable()
+     numactl_args = _resolve_numactl_args(numactl_args)
++    if (
++        parallel_config.numa_bind_node_groups is not None
++        and "--membind=" not in numactl_args
++    ):
++        raise RuntimeError(
++            "numa_bind_node_groups requires numactl memory binding, "
++            "but --membind was rejected"
++        )
+     if not numactl_args:
+         # No NUMA binding possible here; launch without the wrapper.
+         yield
+diff --git a/vllm/v1/attention/backends/registry.py b/vllm/v1/attention/backends/registry.py
+index 646227cc4..63ec50254 100644
+--- a/vllm/v1/attention/backends/registry.py
++++ b/vllm/v1/attention/backends/registry.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Attention backend registry"""
+@@ -123,6 +124,9 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
+     )
+     CPU_ATTN = "vllm.v1.attention.backends.cpu_attn.CPUAttentionBackend"
+     CPU_MLA = "vllm.v1.attention.backends.mla.cpu_mla.CPUMLABackend"
++    CPU_MLA_SPARSE_DSV4 = (
++        "vllm.models.deepseek_v4.cpu.sparse_mla.DeepseekV4CPUSparseMLABackend"
++    )
+     TURBOQUANT = "vllm.v1.attention.backends.turboquant_attn.TurboQuantAttentionBackend"
+     # Placeholder for third-party/custom backends - must be registered before use
+     # set to None to avoid alias with other backend, whose value is an empty string
+diff --git a/vllm/v1/worker/cpu_model_runner.py b/vllm/v1/worker/cpu_model_runner.py
+index 67cffa584..5400c700b 100644
+--- a/vllm/v1/worker/cpu_model_runner.py
++++ b/vllm/v1/worker/cpu_model_runner.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import sys
+@@ -18,6 +19,7 @@ from vllm.tracing import instrument
+ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
+ from vllm.v1.utils import CpuGpuBuffer
+ from vllm.v1.worker.gpu_model_runner import GPUModelRunner
++from vllm.v1.worker.workspace import init_workspace_manager
+ 
+ logger = init_logger(__name__)
+ 
+@@ -31,6 +33,10 @@ class CPUModelRunner(GPUModelRunner):
+             super().__init__(vllm_config, device)
+ 
+         assert device == torch.device("cpu")
++        # GPUWorker owns this initialization on accelerator platforms, while
++        # the CPU worker constructs CPUModelRunner directly. Modular MoE and
++        # sparse attention share the same workspace API on both platforms.
++        init_workspace_manager(device)
+         # Note: speculative decoding is now supported on CPU with C++ native impls
+ 
+         self.use_cuda_graph = False
+@@ -139,6 +145,11 @@ class CPUModelRunner(GPUModelRunner):
+             self.drafter.load_model(self.model)
+ 
+         self._setup_eagle3_aux_hidden_state_outputs()
++        from vllm.model_executor.layers.fused_moe.file_route_recorder import (
++            maybe_bind_file_route_recorder,
++        )
++
++        maybe_bind_file_route_recorder(self.model, self.vllm_config)
+ 
+     def get_model(self) -> nn.Module:
+         return self.model
+diff --git a/vllm/v1/worker/cpu_worker.py b/vllm/v1/worker/cpu_worker.py
+index f539d495d..d37746d44 100644
+--- a/vllm/v1/worker/cpu_worker.py
++++ b/vllm/v1/worker/cpu_worker.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -18,10 +19,11 @@ from vllm.platforms import CpuArchEnum, current_platform
+ from vllm.profiler.wrapper import TorchProfilerWrapper
+ from vllm.utils.cpu_resource_utils import (
+     get_allowed_cpu_list,
+-    get_memory_node_info,
++    get_memory_nodes_info,
+     get_visible_memory_node,
+ )
+ from vllm.utils.mem_utils import format_gib
++from vllm.utils.numa_utils import _get_gpu_index, _get_numa_nodes
+ from vllm.utils.torch_utils import set_random_seed
+ from vllm.v1.worker.cpu_model_runner import CPUModelRunner
+ from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
+@@ -68,9 +70,22 @@ class CPUWorker(Worker):
+             )
+             memory_node = allowed_memory_nodes[0]
+ 
+-        torch.ops._C.init_cpu_memory_env([memory_node])
++        node_groups = vllm_config.parallel_config.numa_bind_node_groups
++        if node_groups is not None:
++            gpu_index = _get_gpu_index(vllm_config.parallel_config, local_rank)
++            self.memory_nodes = _get_numa_nodes(vllm_config.parallel_config, gpu_index)
++            if any(node not in allowed_memory_nodes for node in self.memory_nodes):
++                raise ValueError(
++                    f"NUMA nodes {self.memory_nodes} are not available to worker "
++                    f"rank {local_rank}: {allowed_memory_nodes}"
++                )
++            # The numactl worker wrapper already installed the requested bind
++            # policy. Reapplying the CPU default here would reduce it to one node.
++        else:
++            self.memory_nodes = [memory_node]
++            torch.ops._C.init_cpu_memory_env(self.memory_nodes)
+ 
+-        memory_status = get_memory_node_info(memory_node)
++        memory_status = get_memory_nodes_info(self.memory_nodes)
+         memory_fraction = vllm_config.cache_config.gpu_memory_utilization
+         self.requested_cpu_memory = math.ceil(
+             memory_status.total_memory * memory_fraction
+@@ -82,7 +97,7 @@ class CPUWorker(Worker):
+             and self.requested_cpu_memory > available_memory
+         ):
+             raise ValueError(
+-                f"Available memory on node {cpu_core.numa_node} "
++                f"Available memory on nodes {self.memory_nodes} "
+                 f"({format_gib(available_memory)}/"
+                 f"{format_gib(memory_status.total_memory)} GiB) on startup "
+                 f"is less than desired CPU memory utilization "
+@@ -200,10 +215,7 @@ class CPUWorker(Worker):
+     def determine_available_memory(self) -> int:
+         self.model_runner.warming_up_model()
+ 
+-        allowed_cpu_list = get_allowed_cpu_list()
+-        cpu_core = allowed_cpu_list[0]
+-
+-        memory_status = get_memory_node_info(cpu_core.numa_node)
++        memory_status = get_memory_nodes_info(self.memory_nodes)
+         available_memory = memory_status.available_memory
+         explicit_kv_cache_size = self.cache_config.kv_cache_memory_bytes
+ 
+@@ -212,7 +224,7 @@ class CPUWorker(Worker):
+         if explicit_kv_cache_size is not None:
+             if explicit_kv_cache_size > available_memory:
+                 raise ValueError(
+-                    f"Available memory on node {cpu_core.numa_node} "
++                    f"Available memory on nodes {self.memory_nodes} "
+                     f"({format_gib(available_memory)}/"
+                     f"{format_gib(memory_status.total_memory)} GiB) on kv cache"
+                     f" allocation is less than requested memory for kv "
+@@ -224,7 +236,7 @@ class CPUWorker(Worker):
+             msg = (
+                 f"Explicitly set ({format_gib(kv_cache_size)}/"
+                 f"{format_gib(memory_status.total_memory)}) GiB for KV cache "
+-                f"on node {cpu_core.numa_node}."
++                f"on nodes {self.memory_nodes}."
+             )
+         else:
+             consumed_memory = psutil.Process(os.getpid()).memory_info().rss
+@@ -234,7 +246,7 @@ class CPUWorker(Worker):
+                 or requested_memory_for_kv > available_memory
+             ):
+                 raise ValueError(
+-                    f"Available memory on node {cpu_core.numa_node} "
++                    f"Available memory on nodes {self.memory_nodes} "
+                     f"({format_gib(available_memory)}/"
+                     f"{format_gib(memory_status.total_memory)} GiB) on kv cache"
+                     f" allocation is less than requested memory for kv "
+@@ -246,7 +258,7 @@ class CPUWorker(Worker):
+             msg = (
+                 f"Auto set ({format_gib(kv_cache_size)}/"
+                 f"{format_gib(memory_status.total_memory)}) GiB for KV cache "
+-                f"on node {cpu_core.numa_node}, with "
++                f"on nodes {self.memory_nodes}, with "
+                 f"{format_gib(self.requested_cpu_memory)} GiB requested memory"
+                 f" for the worker. {format_gib(consumed_memory)} GiB"
+                 f" memory was consumed by non-kv usages."

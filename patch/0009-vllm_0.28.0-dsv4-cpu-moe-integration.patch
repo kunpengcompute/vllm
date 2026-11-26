@@ -1,0 +1,1039 @@
+diff --git a/vllm/model_executor/kernels/linear/scaled_mm/cpu.py b/vllm/model_executor/kernels/linear/scaled_mm/cpu.py
+index cb0fe0325..23b15b64c 100644
+--- a/vllm/model_executor/kernels/linear/scaled_mm/cpu.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/cpu.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -37,6 +38,38 @@ class CPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
+         return True, None
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if getattr(layer, "_cpu_int8_dequantize_to_bf16", False):
++            w_q_name, w_s_name, _, _, _ = self.layer_param_names
++            weight = getattr(layer, w_q_name)
++            scale = getattr(layer, w_s_name)
++            if weight.dtype != torch.int8 or scale.dtype != torch.float32:
++                raise RuntimeError(
++                    "CPU INT8-to-BF16 linear requires INT8 weight and FP32 scale"
++                )
++            if scale.numel() != weight.shape[0]:
++                raise RuntimeError(
++                    "CPU INT8-to-BF16 linear requires one scale per output channel"
++                )
++            dequantized = (weight.float() * scale.reshape(-1, 1).float()).to(
++                torch.bfloat16
++            )
++            replace_parameter(
++                layer,
++                w_q_name,
++                torch.nn.Parameter(dequantized, requires_grad=False),
++            )
++            self.linear_method = self._apply_weights_dequantized_bf16
++            return
++        # DeepSeek V4 combines selected checkpoint-native INT8 projections in
++        # model-owned fused_cpp prepare calls.  Repacking them independently
++        # here would destroy the canonical [N, K] weight/scale layout before
++        # the joint prepare hook runs.
++        if getattr(layer, "_cpu_fused_cpp_joint_int8_owned", False):
++            # Prefill uses a packed fused_cpp copy. Decode and the Torch
++            # post path multiply this same [N, K] INT8 tensor, so it must
++            # stay unpacked.
++            self.linear_method = self._apply_weights_unpacked_w8a8
++            return
+         w_q_name, _, _, _, _ = self.layer_param_names
+         weight = getattr(layer, w_q_name)
+         dtype = weight.dtype
+@@ -52,6 +85,36 @@ class CPUInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
+             self.linear_method = self._apply_weights_onednn
+             self.process_weights_for_onednn(layer)
+ 
++    def _apply_weights_dequantized_bf16(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        w_q_name, _, _, _, _ = self.layer_param_names
++        return torch.nn.functional.linear(x, getattr(layer, w_q_name), bias)
++
++    def _apply_weights_unpacked_w8a8(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        w_q_name, w_s_name, _, _, _ = self.layer_param_names
++        weight = getattr(layer, w_q_name)
++        scale = getattr(layer, w_s_name).reshape(-1).float()
++        x_shape = x.shape
++        flat = x.reshape(-1, x_shape[-1])
++        amax = flat.abs().amax(dim=1, keepdim=True)
++        act_scale = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
++        quantized = (flat / act_scale).round().clamp(-127, 127)
++        output = torch.nn.functional.linear(quantized.float(), weight.float())
++        output = output * act_scale * scale.reshape(1, -1)
++        if bias is not None:
++            output = output + bias.float()
++        output = output.to(dtype=x.dtype)
++        return output.reshape(x_shape[:-1] + (output.shape[-1],))
++
+     def process_weights_for_onednn(self, layer: torch.nn.Module) -> None:
+         # WEIGHT
+         # Transpose to [K, N] for convenience
+diff --git a/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py b/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
+index 3cdf280c2..b8889de6a 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """CPU fused MoE experts."""
+@@ -1312,6 +1313,7 @@ class ArmCPUExpertsInt8(mk.FusedMoEExpertsMonolithic):
+             RoutingMethodType.Default,
+             RoutingMethodType.Renormalize,
+             RoutingMethodType.RenormalizeNaive,
++            RoutingMethodType.DeepseekV4,
+         ]
+ 
+     @staticmethod
+@@ -1343,24 +1345,40 @@ class ArmCPUExpertsInt8(mk.FusedMoEExpertsMonolithic):
+         routed_scaling_factor: float | None = None,
+         topk_group: int | None = None,
+     ) -> torch.Tensor:
+-        topk_weights, topk_ids = select_experts(
+-            hidden_states=hidden_states,
+-            router_logits=router_logits,
+-            use_grouped_topk=num_expert_group is not None,
+-            top_k=self.moe_config.experts_per_token,
+-            renormalize=self.moe_config.routing_method
+-            in (
+-                RoutingMethodType.Renormalize,
+-                RoutingMethodType.RenormalizeNaive,
+-            ),
+-            topk_group=topk_group,
+-            num_expert_group=num_expert_group,
+-            scoring_func="softmax",
+-            routed_scaling_factor=(
+-                routed_scaling_factor if routed_scaling_factor is not None else 1.0
+-            ),
+-            e_score_correction_bias=e_score_correction_bias,
+-        )
++        scale = 1.0 if routed_scaling_factor is None else routed_scaling_factor
++        if self.moe_config.routing_method == RoutingMethodType.DeepseekV4:
++            from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (  # noqa: E501
++                fused_topk_bias,
++            )
++
++            topk_weights, topk_ids = fused_topk_bias(
++                hidden_states=hidden_states,
++                gating_output=router_logits,
++                scoring_func="sqrtsoftplus",
++                e_score_correction_bias=e_score_correction_bias,
++                topk=self.moe_config.experts_per_token,
++                renormalize=True,
++                input_tokens=getattr(self, "_routing_input_ids", None),
++                hash_indices_table=getattr(self, "_hash_indices_table", None),
++                routed_scaling_factor=scale,
++            )
++        else:
++            topk_weights, topk_ids = select_experts(
++                hidden_states=hidden_states,
++                router_logits=router_logits,
++                use_grouped_topk=num_expert_group is not None,
++                top_k=self.moe_config.experts_per_token,
++                renormalize=self.moe_config.routing_method
++                in (
++                    RoutingMethodType.Renormalize,
++                    RoutingMethodType.RenormalizeNaive,
++                ),
++                topk_group=topk_group,
++                num_expert_group=num_expert_group,
++                scoring_func="softmax",
++                routed_scaling_factor=scale,
++                e_score_correction_bias=e_score_correction_bias,
++            )
+ 
+         if apply_router_weight_on_input:
+             assert topk_ids.size(1) == 1
+diff --git a/vllm/model_executor/layers/fused_moe/file_route_recorder.py b/vllm/model_executor/layers/fused_moe/file_route_recorder.py
+new file mode 100644
+index 000000000..c1f093111
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/file_route_recorder.py
+@@ -0,0 +1,264 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Environment-controlled per-token MoE route capture for CPU debugging."""
++
++from __future__ import annotations
++
++import json
++import os
++from collections.abc import Mapping
++from functools import partial
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++import torch
++
++from vllm.config import VllmConfig
++from vllm.distributed import get_tensor_model_parallel_rank
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ROUTE_CAPTURE_DIR_ENV = "DSV4_CPU_MOE_ROUTE_CAPTURE_DIR"
++ROUTE_CAPTURE_CONTROL_ENV = "DSV4_CPU_MOE_ROUTE_CAPTURE_CONTROL"
++
++
++class FileRouteRecorder:
++    """Accumulate one request's logical expert IDs and save a compressed NPZ."""
++
++    def __init__(
++        self,
++        output_dir: Path,
++        control_path: Path,
++        *,
++        num_layers: int,
++        num_experts: int,
++        experts_per_token: int,
++        num_shared_experts: int,
++    ) -> None:
++        self.output_dir = output_dir
++        self.control_path = control_path
++        self.num_layers = num_layers
++        self.num_experts = num_experts
++        self.experts_per_token = experts_per_token
++        self.shared_expert_ids = np.arange(
++            num_experts,
++            num_experts + num_shared_experts,
++            dtype=np.int16,
++        )
++        self.capture_id: str | None = None
++        self.completed_capture_id: str | None = None
++        self.control: dict[str, Any] | None = None
++        self.routes: np.ndarray | None = None
++        self.seen_layers = np.zeros(num_layers, dtype=np.bool_)
++
++    def _read_control(self) -> dict[str, Any] | None:
++        try:
++            with self.control_path.open(encoding="utf-8") as file:
++                control = json.load(file)
++        except FileNotFoundError:
++            return None
++        if not isinstance(control, dict):
++            raise ValueError("MoE route capture control must be a JSON object")
++        for field in ("capture_id", "output_file", "prompt_token_ids"):
++            if field not in control:
++                raise ValueError(f"MoE route capture control is missing {field!r}")
++        return control
++
++    def _start_capture(
++        self,
++        control: dict[str, Any],
++        topk_ids: torch.Tensor,
++    ) -> None:
++        capture_id = str(control["capture_id"])
++        output_file = str(control["output_file"])
++        if Path(output_file).name != output_file or not output_file.endswith(".npz"):
++            raise ValueError("route output_file must be a basename ending in .npz")
++        prompt_token_ids = control["prompt_token_ids"]
++        if not isinstance(prompt_token_ids, list):
++            raise ValueError("prompt_token_ids must be a list")
++        if len(prompt_token_ids) != topk_ids.shape[0]:
++            raise ValueError(
++                "route token count does not match prompt: "
++                f"routes={topk_ids.shape[0]}, prompt={len(prompt_token_ids)}"
++            )
++        self.capture_id = capture_id
++        self.control = control
++        self.routes = np.full(
++            (len(prompt_token_ids), self.num_layers, self.experts_per_token),
++            -1,
++            dtype=np.int16,
++        )
++        self.seen_layers.fill(False)
++
++    def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
++        control = self._read_control()
++        if control is None:
++            return
++        capture_id = str(control["capture_id"])
++        if capture_id == self.completed_capture_id:
++            return
++        if capture_id != self.capture_id:
++            if self.routes is not None and not self.seen_layers.all():
++                missing = np.flatnonzero(~self.seen_layers).tolist()
++                raise RuntimeError(
++                    f"capture {self.capture_id!r} ended with missing layers {missing}"
++                )
++            self._start_capture(control, topk_ids)
++        assert self.routes is not None
++
++        if not 0 <= layer_id < self.num_layers:
++            raise IndexError(
++                f"route layer {layer_id} is outside {self.num_layers} layers"
++            )
++        if self.seen_layers[layer_id]:
++            raise RuntimeError(
++                f"capture {capture_id!r} received layer {layer_id} more than once"
++            )
++        if topk_ids.shape != (
++            self.routes.shape[0],
++            self.experts_per_token,
++        ):
++            raise ValueError(
++                f"unexpected route tensor shape {tuple(topk_ids.shape)}, expected "
++                f"{(self.routes.shape[0], self.experts_per_token)}"
++            )
++
++        routes = topk_ids.detach().to(device="cpu", dtype=torch.int16).numpy()
++        if routes.size and (routes.min() < 0 or routes.max() >= self.num_experts):
++            raise ValueError(
++                f"expert IDs must be in [0, {self.num_experts}), got "
++                f"[{routes.min()}, {routes.max()}]"
++            )
++        self.routes[:, layer_id, :] = routes
++        self.seen_layers[layer_id] = True
++        if self.seen_layers.all():
++            self._flush()
++
++    def _flush(self) -> None:
++        assert self.control is not None
++        assert self.capture_id is not None
++        assert self.routes is not None
++        self.output_dir.mkdir(parents=True, exist_ok=True)
++        output_path = self.output_dir / str(self.control["output_file"])
++        temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
++        metadata = {
++            key: value
++            for key, value in self.control.items()
++            if key not in {"prompt_token_ids"}
++        }
++        with temporary_path.open("wb") as file:
++            np.savez_compressed(
++                file,
++                expert_ids=self.routes,
++                prompt_token_ids=np.asarray(
++                    self.control["prompt_token_ids"], dtype=np.int32
++                ),
++                layer_ids=np.arange(self.num_layers, dtype=np.int16),
++                shared_expert_ids=self.shared_expert_ids,
++                metadata_json=np.asarray(
++                    json.dumps(metadata, ensure_ascii=False, sort_keys=True)
++                ),
++            )
++        os.replace(temporary_path, output_path)
++        logger.info(
++            "Saved MoE routes for capture %s to %s with shape %s",
++            self.capture_id,
++            output_path,
++            self.routes.shape,
++        )
++        self.completed_capture_id = self.capture_id
++        self.capture_id = None
++        self.control = None
++        self.routes = None
++        self.seen_layers.fill(False)
++
++
++def _hf_int(config: object, name: str, default: int = 0) -> int:
++    value = getattr(config, name, default)
++    return int(value or 0)
++
++
++def maybe_bind_file_route_recorder(
++    model: torch.nn.Module,
++    vllm_config: VllmConfig,
++) -> FileRouteRecorder | None:
++    """Bind a rank-zero file recorder when the capture environment is set."""
++
++    output_dir = os.environ.get(ROUTE_CAPTURE_DIR_ENV)
++    if not output_dir:
++        return None
++    control_path = os.environ.get(ROUTE_CAPTURE_CONTROL_ENV)
++    if not control_path:
++        raise ValueError(
++            f"{ROUTE_CAPTURE_CONTROL_ENV} is required when {ROUTE_CAPTURE_DIR_ENV} "
++            "is set"
++        )
++    if get_tensor_model_parallel_rank() != 0:
++        return None
++
++    from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
++    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
++
++    model_config = vllm_config.model_config
++    hf_config = model_config.hf_text_config
++    recorder = FileRouteRecorder(
++        Path(output_dir),
++        Path(control_path),
++        num_layers=model_config.get_total_num_hidden_layers(),
++        num_experts=model_config.get_num_experts(),
++        experts_per_token=model_config.get_num_experts_per_tok(),
++        num_shared_experts=_hf_int(hf_config, "n_shared_experts"),
++    )
++    bound_layers: set[int] = set()
++    for module in model.modules():
++        if not isinstance(module, MoERunner):
++            continue
++        if not isinstance(module.router, BaseRouter):
++            raise ValueError(
++                "file route capture requires BaseRouter, got "
++                f"{type(module.router).__name__}"
++            )
++        if module.router.capture_fn is not None:
++            raise ValueError(
++                f"MoE layer {module.layer_id} already has a route capture callback"
++            )
++        module.router.set_capture_fn(partial(recorder.capture, module.layer_id))
++        bound_layers.add(module.layer_id)
++
++    expected_layers = set(range(recorder.num_layers))
++    if bound_layers != expected_layers:
++        raise ValueError(
++            "file route capture did not bind every layer: "
++            f"missing={sorted(expected_layers - bound_layers)}, "
++            f"unexpected={sorted(bound_layers - expected_layers)}"
++        )
++    model._file_route_recorder = recorder
++    logger.info(
++        "Enabled file MoE route capture for %d layers at %s",
++        recorder.num_layers,
++        output_dir,
++    )
++    return recorder
++
++
++def write_route_control(path: Path, payload: Mapping[str, Any]) -> None:
++    """Atomically publish one request's capture metadata to worker processes."""
++
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temporary_path = path.with_suffix(path.suffix + ".tmp")
++    with temporary_path.open("w", encoding="utf-8") as file:
++        json.dump(payload, file, ensure_ascii=False, sort_keys=True)
++        file.write("\n")
++    os.replace(temporary_path, path)
++
++
++__all__ = [
++    "FileRouteRecorder",
++    "ROUTE_CAPTURE_CONTROL_ENV",
++    "ROUTE_CAPTURE_DIR_ENV",
++    "maybe_bind_file_route_recorder",
++    "write_route_control",
++]
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/int8.py b/vllm/model_executor/layers/fused_moe/oracle/int8.py
+index 2d6e5b136..9fef7f35c 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/int8.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/int8.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -6,6 +7,7 @@ from typing import Any
+ 
+ import torch
+ 
++import vllm.envs as envs
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+ from vllm.config.kernel import MoEBackend
+ from vllm.logger import init_logger
+@@ -24,6 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     kInt8StaticChannelSym,
+ )
+ from vllm.model_executor.utils import replace_parameter
++from vllm.platforms import CpuArchEnum, current_platform
+ 
+ logger = init_logger(__name__)
+ 
+@@ -32,6 +35,7 @@ class Int8MoeBackend(Enum):
+     TRITON = "TRITON"
+     HUMMING = "HUMMING"
+     CPU = "CPU"
++    FUSED_CPP_ARM = "fused_cpp Arm Plan V2"
+ 
+ 
+ def _get_priority_backends(
+@@ -40,11 +44,19 @@ def _get_priority_backends(
+     """
+     Get available backends in priority order based on platform and config.
+     """
+-    return [
++    backends = [
+         Int8MoeBackend.TRITON,
+         Int8MoeBackend.HUMMING,
+         Int8MoeBackend.CPU,
+     ]
++    if (
++        current_platform.is_cpu()
++        and current_platform.get_cpu_architecture() == CpuArchEnum.ARM
++    ):
++        backends.insert(0, Int8MoeBackend.FUSED_CPP_ARM)
++        if envs.VLLM_CPU_FUSED_CPP_STRICT:
++            return [Int8MoeBackend.FUSED_CPP_ARM]
++    return backends
+ 
+ 
+ def backend_to_kernel_cls(
+@@ -76,6 +88,13 @@ def backend_to_kernel_cls(
+         )
+ 
+         return [ArmCPUExpertsInt8, CPUExpertsInt8]
++    elif backend == Int8MoeBackend.FUSED_CPP_ARM:
++        from vllm.model_executor.layers.fused_moe.experts.fused_cpp_cpu_moe import (
++            FusedCppArmW8A8Experts,
++            FusedCppArmW8A16Experts,
++        )
++
++        return [FusedCppArmW8A8Experts, FusedCppArmW8A16Experts]
+     else:
+         raise ValueError(f"Unknown Int8 MoE backend: {backend.value}")
+ 
+@@ -272,7 +291,11 @@ def convert_to_int8_moe_kernel_format(
+             quant_config=_humming_int8_weight_schema(w13, layer.w13_weight_scale),
+         )
+         return layer.w13_weight, layer.w2_weight
+-    elif int8_backend not in (Int8MoeBackend.TRITON, Int8MoeBackend.CPU):
++    elif int8_backend not in (
++        Int8MoeBackend.TRITON,
++        Int8MoeBackend.CPU,
++        Int8MoeBackend.FUSED_CPP_ARM,
++    ):
+         raise ValueError(f"Unsupported Int8 MoE backend: {int8_backend.value}")
+ 
+     return w13, w2
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/unquantized.py b/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+index cf884df50..7c2d928af 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -25,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+     convert_moe_weights_to_flashinfer_trtllm_block_layout,
+     swap_w13_to_w31,
+ )
+-from vllm.platforms import current_platform
++from vllm.platforms import CpuArchEnum, current_platform
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+@@ -40,6 +41,7 @@ class UnquantizedMoeBackend(Enum):
+     TRITON = "TRITON"
+     BATCHED_TRITON = "BATCHED_TRITON"
+     CPU = "CPU"
++    FUSED_CPP_ARM = "fused_cpp Arm Plan V2"
+     XPU = "XPU"
+     TPU = "TPU"
+     OOT = "OOT"
+@@ -95,7 +97,15 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
+     elif current_platform.is_xpu():
+         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.XPU]
+     elif current_platform.is_cpu():
+-        _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.CPU]
++        if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
++            _AVAILABLE_BACKENDS = [
++                UnquantizedMoeBackend.FUSED_CPP_ARM,
++                UnquantizedMoeBackend.CPU,
++            ]
++            if envs.VLLM_CPU_FUSED_CPP_STRICT:
++                _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.FUSED_CPP_ARM]
++        else:
++            _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.CPU]
+     return _AVAILABLE_BACKENDS
+ 
+ 
+@@ -159,6 +169,13 @@ def backend_to_kernel_cls(
+             CPUUnquantizedExperts,
+         ]
+ 
++    elif backend == UnquantizedMoeBackend.FUSED_CPP_ARM:
++        from vllm.model_executor.layers.fused_moe.experts.fused_cpp_cpu_moe import (
++            FusedCppArmExperts,
++        )
++
++        return [FusedCppArmExperts]
++
+     else:
+         raise ValueError(f"Unknown unquantized MoE backend: {backend.value}")
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/routed_experts.py b/vllm/model_executor/layers/fused_moe/routed_experts.py
+index 87fc3b1c3..55a6f38c6 100644
+--- a/vllm/model_executor/layers/fused_moe/routed_experts.py
++++ b/vllm/model_executor/layers/fused_moe/routed_experts.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -25,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+ from vllm.model_executor.layers.quantization.base_config import (
+     QuantizationConfig,
+ )
++from vllm.model_executor.parameter import is_tp_pre_sharded
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+@@ -482,6 +484,7 @@ class RoutedExperts(PluggableLayer):
+         tp_rank: int,
+         load_full: bool = False,
+     ):
++        load_full = load_full or is_tp_pre_sharded(loaded_weight)
+         # Index the loaded weight for tp sharding.
+         # gate_up_proj: "MergedColumnParallel", so tp sharding on output_dim
+         if self.moe_config.is_act_and_mul:
+@@ -532,6 +535,7 @@ class RoutedExperts(PluggableLayer):
+         tp_rank: int,
+         load_full: bool = False,
+     ):
++        load_full = load_full or is_tp_pre_sharded(loaded_weight)
+         # Index the loaded weight for tp sharding.
+         # down_proj: "RowParallel" so tp sharding on input_dim
+         # Only narrow if the loaded_weight is not a scalar (0-dim tensor)
+diff --git a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+index aaf9ba614..790c72695 100644
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections.abc import Callable, Iterable
+@@ -585,7 +586,11 @@ class MoERunner(MoERunnerInterface):
+         )
+ 
+         if self.routed_experts.quant_method.is_monolithic:
+-            # Monolithic kernels: pass router_logits to routed_experts
++            # Monolithic kernels select experts themselves. Keep the hash
++            # table current so DeepSeek V4 hash layers match the router.
++            self.routed_experts._hash_indices_table = getattr(
++                self.router, "_hash_indices_table", None
++            )
+             fused_out = self.routed_experts.forward_monolithic(
+                 x=hidden_states,
+                 router_logits=router_logits,
+diff --git a/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py b/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
+index 6ed173073..2dba3fbf7 100644
+--- a/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
++++ b/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -163,7 +164,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
+                 routing_tables=layer._expert_routing_tables(),
+             )
+ 
+-            if self.unquantized_backend == UnquantizedMoeBackend.CPU:
++            if self.unquantized_backend in (
++                UnquantizedMoeBackend.CPU,
++                UnquantizedMoeBackend.FUSED_CPP_ARM,
++            ):
+                 # The CPU experts need the layer itself for the setup that
+                 # convert_to_unquantized_kernel_format cannot express, since
+                 # it only sees the two weight tensors: padding and prepacking
+diff --git a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py
+index f27c54c8f..819431a7f 100644
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -207,6 +208,10 @@ class CompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
+     ) -> torch.Tensor:
+         assert self.is_monolithic
+         assert self.moe_kernel is not None
++        experts = getattr(getattr(self.moe_kernel, "impl", None), "fused_experts", None)
++        if experts is not None:
++            experts._routing_input_ids = input_ids
++            experts._hash_indices_table = getattr(layer, "_hash_indices_table", None)
+         return self.moe_kernel.apply_monolithic(
+             x,
+             layer.w13_weight,
+diff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py
+index 16539bdf6..b218eb424 100644
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Utility methods for model layers."""
+@@ -266,10 +267,111 @@ def check_cpu_sgl_kernel(n: int, k: int, dtype: torch.dtype) -> bool:
+     return k % 32 == 0 and n % 16 == 0
+ 
+ 
++def _cpu_fused_cpp_linear_required(layer: torch.nn.Module) -> bool:
++    """Whether ``layer`` is an explicitly required fused_cpp linear.
++
++    The marker is deliberately opt-in.  DeepSeek V4's CPU implementation sets
++    it only on projections covered by the fused execution contract; unrelated
++    CPU models retain the upstream SGL/oneDNN/Torch selection order.
++    """
++
++    return bool(getattr(layer, "_cpu_fused_cpp_linear_required", False))
++
++
++def _try_dispatch_fused_cpp_bf16_linear(
++    layer: torch.nn.Module,
++    remove_weight: bool,
++) -> bool:
++    required = _cpu_fused_cpp_linear_required(layer)
++    requested = required or bool(getattr(layer, "_cpu_fused_cpp_linear_enabled", False))
++
++    def fail(reason: str, exc: Exception | None = None) -> bool:
++        if required:
++            error = RuntimeError(
++                "This CPU linear is marked as requiring fused_cpp bf16_linear, "
++                f"but {reason}."
++            )
++            if exc is not None:
++                raise error from exc
++            raise error
++        logger.debug_once("Skipping fused_cpp bf16_linear: %s.", reason)
++        return False
++
++    # Only explicitly marked Arm CPU linears enter this dispatch.  In
++    # particular, grouped WO_A weights use the DeepSeek V4 output-stage API
++    # instead of the generic linear kernel.
++    if not requested:
++        return False
++    if current_platform.get_cpu_architecture() != CpuArchEnum.ARM:
++        return fail("the current CPU is not Arm")
++    if getattr(layer, "is_bmm", False):
++        return fail("batched/grouped GEMM weights use a different backend")
++    if layer.weight.dtype != torch.bfloat16:
++        return fail(f"the weight dtype is {layer.weight.dtype}")
++
++    bias = getattr(layer, "bias", None)
++    if bias is not None and bias.dtype != torch.bfloat16:
++        return fail(f"the bias dtype is {bias.dtype}")
++
++    try:
++        from fused_cpp import bf16_linear
++    except (ImportError, AttributeError) as exc:
++        return fail("fused_cpp could not be imported", exc)
++
++    if not getattr(bf16_linear, "_supports_bf16_linear", False):
++        return fail("the fused_cpp C++ backend is unavailable")
++
++    try:
++        prepared_weight = bf16_linear.prepare(layer.weight.detach())
++    except (RuntimeError, TypeError, ValueError) as exc:
++        return fail("weight preparation failed", exc)
++
++    out_dtype = getattr(layer, "_cpu_fused_cpp_out_dtype", torch.bfloat16)
++    if out_dtype not in (torch.bfloat16, torch.float32):
++        return fail(f"the requested output dtype is {out_dtype}")
++    num_threads = torch.get_num_threads()
++
++    def fused_cpp_bf16_linear(
++        x: torch.Tensor,
++        weight: torch.Tensor,
++        bias: torch.Tensor | None,
++    ) -> torch.Tensor:
++        del weight
++        output = bf16_linear.linear(
++            x,
++            prepared_weight,
++            out_dtype=out_dtype,
++            nthreads=num_threads,
++        )
++        if bias is not None:
++            output = output + bias
++        return output
++
++    layer.cpu_linear = fused_cpp_bf16_linear
++    layer._cpu_fused_cpp_prepared_weight = prepared_weight
++    if remove_weight:
++        layer.weight = torch.nn.Parameter(
++            torch.empty(0, dtype=torch.bfloat16), requires_grad=False
++        )
++    logger.info_once(
++        "Using required fused_cpp bf16_linear for a DeepSeek V4 CPU "
++        "projection (nthreads=%d).",
++        num_threads,
++    )
++    return True
++
++
+ def dispatch_cpu_unquantized_gemm(
+     layer: torch.nn.Module,
+     remove_weight: bool,
+ ) -> None:
++    # DeepSeek V4's fused input/post stages prepare several projections
++    # together after all checkpoint tensors have loaded.  Individual linear
++    # dispatch may still build a fallback handle, but must retain the source
++    # tensor until that owning attention layer completes joint preparation.
++    if getattr(layer, "_cpu_keep_raw_weight", False):
++        remove_weight = False
++
+     # skip for missing layers
+     if layer.weight.is_meta:
+         layer.cpu_linear = torch.nn.functional.linear
+@@ -298,9 +400,16 @@ def dispatch_cpu_unquantized_gemm(
+             layer.weight.data = ops.causal_conv1d_weight_pack(unpacked)
+         return
+ 
++    if getattr(layer, "is_bmm", False):
++        layer.cpu_linear = torch.nn.functional.linear
++        return
++
+     N, K = layer.weight.size()
+     dtype = layer.weight.dtype
+ 
++    if _try_dispatch_fused_cpp_bf16_linear(layer, remove_weight):
++        return
++
+     # Zen CPU path: zentorch_linear_unary with optional eager weight prepacking.
+     if current_platform.is_zen_cpu() and hasattr(
+         torch.ops.zentorch, "zentorch_linear_unary"
+diff --git a/vllm/model_executor/model_loader/default_loader.py b/vllm/model_executor/model_loader/default_loader.py
+index 039a577f8..0eb49e69a 100644
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import dataclasses
+@@ -39,6 +40,8 @@ from vllm.transformers_utils.repo_utils import list_filtered_repo_files
+ 
+ logger = init_logger(__name__)
+ 
++_CPU_MOE_PREPACKED_DIR_ENV = "VLLM_CPU_MOE_PREPACKED_DIR"
++
+ 
+ class DefaultModelLoader(BaseModelLoader):
+     """Model loader that can load different file types from disk."""
+@@ -264,18 +267,42 @@ class DefaultModelLoader(BaseModelLoader):
+                 self.load_config.use_tqdm_on_load,
+             )
+         elif use_safetensors:
++            skip_prepacked_moe_weights = bool(
++                os.environ.get(_CPU_MOE_PREPACKED_DIR_ENV)
++            )
++            if skip_prepacked_moe_weights:
++                logger.info_once(
++                    "Loading CPU MoE prepack cache from %s; checkpoint expert "
++                    "weight and scale tensors will not be materialized.",
++                    os.environ[_CPU_MOE_PREPACKED_DIR_ENV],
++                )
+             if self.load_config.load_format == "fastsafetensors":
++                if skip_prepacked_moe_weights:
++                    raise ValueError(
++                        "VLLM_CPU_MOE_PREPACKED_DIR requires the default "
++                        "safetensors iterator, not fastsafetensors"
++                    )
+                 weights_iterator = fastsafetensors_weights_iterator(
+                     hf_weights_files,
+                     self.load_config.use_tqdm_on_load,
+                 )
+             elif self.load_config.load_format == "instanttensor":
++                if skip_prepacked_moe_weights:
++                    raise ValueError(
++                        "VLLM_CPU_MOE_PREPACKED_DIR requires the default "
++                        "safetensors iterator, not instanttensor"
++                    )
+                 weights_iterator = instanttensor_weights_iterator(
+                     hf_weights_files,
+                     self.load_config.use_tqdm_on_load,
+                 )
+             else:
+                 if extra_config.get("enable_multithread_load"):
++                    if skip_prepacked_moe_weights:
++                        raise ValueError(
++                            "VLLM_CPU_MOE_PREPACKED_DIR is incompatible with "
++                            "enable_multithread_load"
++                        )
+                     weights_iterator = multi_thread_safetensors_weights_iterator(
+                         hf_weights_files,
+                         self.load_config.use_tqdm_on_load,
+@@ -284,11 +311,20 @@ class DefaultModelLoader(BaseModelLoader):
+                         ),
+                     )
+                 else:
++                    if skip_prepacked_moe_weights and (
++                        self.load_config.safetensors_load_strategy
++                        in ("eager", "torchao")
++                    ):
++                        raise ValueError(
++                            "VLLM_CPU_MOE_PREPACKED_DIR requires lazy/default "
++                            "safetensors loading so raw expert tensors are not read"
++                        )
+                     weights_iterator = safetensors_weights_iterator(
+                         hf_weights_files,
+                         self.load_config.use_tqdm_on_load,
+                         self.load_config.safetensors_load_strategy,
+                         local_expert_ids=self.local_expert_ids,
++                        skip_prepacked_moe_weights=skip_prepacked_moe_weights,
+                         safetensors_prefetch_num_threads=(
+                             self.load_config.safetensors_prefetch_num_threads
+                         ),
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index 772835c9f..0c371d785 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Utilities for downloading and initializing model weights."""
+@@ -831,6 +832,7 @@ def safetensors_weights_iterator(
+     use_tqdm_on_load: bool,
+     safetensors_load_strategy: str | None = None,
+     local_expert_ids: set[int] | None = None,
++    skip_prepacked_moe_weights: bool = False,
+     *,
+     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+@@ -912,6 +914,25 @@ def safetensors_weights_iterator(
+         )
+ 
+     leftover_state_dict: dict[str, torch.Tensor] = {}
++
++    def should_skip(name: str) -> bool:
++        if should_skip_weight(name, local_expert_ids):
++            return True
++        if not skip_prepacked_moe_weights:
++            return False
++        return (
++            ".ffn.experts." in name or ".ffn.shared_experts." in name
++        ) and name.endswith(
++            (
++                ".w1.weight",
++                ".w2.weight",
++                ".w3.weight",
++                ".w1.scale",
++                ".w2.scale",
++                ".w3.scale",
++            )
++        )
++
+     for st_file in tqdm(
+         sorted_files,
+         desc=loading_desc,
+@@ -922,7 +943,7 @@ def safetensors_weights_iterator(
+             with open(st_file, "rb") as f:
+                 state_dict = load(f.read())
+             for name, param in state_dict.items():
+-                if not should_skip_weight(name, local_expert_ids):
++                if not should_skip(name):
+                     yield name, param
+         elif safetensors_load_strategy == "torchao":
+             # we can't load flattened torchao tensor subclasses directly into the model
+@@ -939,7 +960,7 @@ def safetensors_weights_iterator(
+             with safe_open(st_file, framework="pt") as f:
+                 state_dict = {}
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if should_skip(name):
+                         continue
+                     state_dict[name] = f.get_tensor(name)
+ 
+@@ -957,7 +978,7 @@ def safetensors_weights_iterator(
+         else:
+             with safe_open(st_file, framework="pt") as f:
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if should_skip(name):
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
+diff --git a/vllm/model_executor/parameter.py b/vllm/model_executor/parameter.py
+index 7f96ceda0..1fe5c2a52 100644
+--- a/vllm/model_executor/parameter.py
++++ b/vllm/model_executor/parameter.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -22,12 +23,20 @@ __all__ = [
+     "ModelWeightParameter",
+     "ChannelQuantScaleParameter",
+     "GroupQuantScaleParameter",
++    "is_tp_pre_sharded",
+     "PackedColumnParameter",
+     "RowvLLMParameter",
+ ]
+ 
+ logger = init_logger(__name__)
+ 
++_TP_PRE_SHARDED_ATTR = "_vllm_tp_pre_sharded"
++
++
++def is_tp_pre_sharded(weight: torch.Tensor) -> bool:
++    """Return whether a checkpoint tensor already contains this rank's TP shard."""
++    return bool(getattr(weight, _TP_PRE_SHARDED_ATTR, False))
++
+ 
+ class BasevLLMParameter(Parameter):
+     """
+@@ -146,6 +155,9 @@ class _ColumnvLLMParameter(BasevLLMParameter):
+         return self._output_dim
+ 
+     def load_column_parallel_weight(self, loaded_weight: torch.Tensor):
++        if is_tp_pre_sharded(loaded_weight):
++            self._assert_and_load(loaded_weight)
++            return
+         shard_size = self.data.shape[self.output_dim]
+         loaded_weight = loaded_weight.narrow(
+             self.output_dim, self.tp_rank * shard_size, shard_size
+@@ -169,9 +181,10 @@ class _ColumnvLLMParameter(BasevLLMParameter):
+         param_data = self.data
+ 
+         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
+-        loaded_weight = loaded_weight.narrow(
+-            self.output_dim, self.tp_rank * shard_size, shard_size
+-        )
++        if not is_tp_pre_sharded(loaded_weight):
++            loaded_weight = loaded_weight.narrow(
++                self.output_dim, self.tp_rank * shard_size, shard_size
++            )
+         assert param_data.shape == loaded_weight.shape
+         param_data.copy_(loaded_weight)
+ 
+@@ -193,9 +206,10 @@ class _ColumnvLLMParameter(BasevLLMParameter):
+         param_data = self.data
+         shard_id_int = self.tp_rank if shard_id == "q" else self.tp_rank // num_heads
+         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
+-        loaded_weight = loaded_weight.narrow(
+-            self.output_dim, shard_id_int * shard_size, shard_size
+-        )
++        if not is_tp_pre_sharded(loaded_weight):
++            loaded_weight = loaded_weight.narrow(
++                self.output_dim, shard_id_int * shard_size, shard_size
++            )
+ 
+         assert param_data.shape == loaded_weight.shape
+         param_data.copy_(loaded_weight)
+@@ -218,10 +232,11 @@ class RowvLLMParameter(BasevLLMParameter):
+         return self._input_dim
+ 
+     def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
+-        shard_size = self.data.shape[self.input_dim]
+-        loaded_weight = loaded_weight.narrow(
+-            self.input_dim, self.tp_rank * shard_size, shard_size
+-        )
++        if not is_tp_pre_sharded(loaded_weight):
++            shard_size = self.data.shape[self.input_dim]
++            loaded_weight = loaded_weight.narrow(
++                self.input_dim, self.tp_rank * shard_size, shard_size
++            )
+ 
+         if len(loaded_weight.shape) == 0:
+             loaded_weight = loaded_weight.reshape(1)

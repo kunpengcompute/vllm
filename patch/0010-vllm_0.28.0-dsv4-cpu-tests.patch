@@ -1,0 +1,2874 @@
+diff --git a/tests/benchmarks/test_cpu_acceptance.py b/tests/benchmarks/test_cpu_acceptance.py
+new file mode 100644
+index 000000000..5fb35a64e
+--- /dev/null
++++ b/tests/benchmarks/test_cpu_acceptance.py
+@@ -0,0 +1,233 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Validate answer and stream checks independently of model performance."""
++
++import importlib.util
++import json
++import os
++import threading
++from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++SCRIPT = Path(__file__).resolve().parents[2] / "scripts/accept_deepseek_v4_cpu.py"
++SPEC = importlib.util.spec_from_file_location("cpu_acceptance", SCRIPT)
++assert SPEC is not None and SPEC.loader is not None
++acceptance = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(acceptance)
++
++
++@pytest.mark.parametrize(
++    "text,finish,correct",
++    [
++        ('{"编号":"验收001"}', "stop", True),
++        ('```json\n{"编号":"验收001"}\n```', "stop", True),
++        ('{"编号":"验收002"}', "stop", False),
++        ('{"编号":"验收001"}', "length", False),
++        ('{"编号":"验收001","额外":"解释"}', "stop", False),
++        ('说明：{"编号":"验收001"}', "stop", False),
++        ('{"编号":"验收001�"}', "stop", False),
++        ("", "stop", False),
++    ],
++)
++def test_answer_requires_gold_fields_and_complete_output(text, finish, correct):
++    assert acceptance.judge(text, {"编号": "验收001"}, finish)["correct"] is correct
++
++
++@contextmanager
++def stream_server(events, done=True, status=200):
++    class Handler(BaseHTTPRequestHandler):
++        def do_POST(self):
++            self.rfile.read(int(self.headers["Content-Length"]))
++            self.send_response(status)
++            self.end_headers()
++            for event in events:
++                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
++            if done:
++                self.wfile.write(b"data: [DONE]\n\n")
++
++        def log_message(self, *args):
++            pass
++
++    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    thread = threading.Thread(target=server.serve_forever)
++    thread.start()
++    try:
++        yield f"http://127.0.0.1:{server.server_port}"
++    finally:
++        server.shutdown()
++        thread.join()
++        server.server_close()
++
++
++@pytest.mark.parametrize(
++    "done,status,error", [(True, 200, False), (False, 200, True), (True, 500, True)]
++)
++def test_stream_requires_success_and_done_marker(done, status, error):
++    events = [
++        {
++            "choices": [
++                {
++                    "text": '{"编号":"验收001"}',
++                    "logprobs": {"token_logprobs": [-0.1, -0.2]},
++                    "finish_reason": "stop",
++                }
++            ]
++        },
++        {"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 2}},
++    ]
++    case = {
++        "case_id": "验收001",
++        "input_tokens": 2,
++        "prompt_token_ids": [1, 2],
++        "expected": {"编号": "验收001"},
++    }
++    with stream_server(events, done, status) as url:
++        row = acceptance.complete(url, "model", case, 64, 10)
++    assert (row["error"] is not None) is error
++    assert row["judgment"]["correct"] is (not error)
++    if not error:
++        assert row["ttft_s"] is not None and row["tpot_s"] is not None
++
++
++def test_native_batch_maps_out_of_order_choices_to_their_own_prompt():
++    cases = [
++        {"case_id": f"验收{i}", "input_tokens": 2, "expected": {"编号": f"验收{i}"}}
++        for i in range(2)
++    ]
++    response = {
++        "choices": [
++            {
++                "index": i,
++                "text": json.dumps(cases[i]["expected"]),
++                "finish_reason": "stop",
++                "logprobs": {"token_logprobs": [-0.1]},
++            }
++            for i in (1, 0)
++        ],
++        "usage": {"prompt_tokens": 4, "completion_tokens": 2},
++    }
++    rows = acceptance.validate_api_batch(response, cases)
++    assert [r["case_id"] for r in rows] == ["验收0", "验收1"]
++    assert all(r["judgment"]["correct"] for r in rows)
++    response["choices"][0]["text"] = response["choices"][1]["text"]
++    rows = acceptance.validate_api_batch(response, cases)
++    assert [r["judgment"]["correct"] for r in rows] == [True, False]
++
++
++@pytest.mark.parametrize("indices", [[0], [0, 0]])
++def test_native_batch_rejects_missing_or_duplicate_answer_indices(indices):
++    response = {"choices": [{"index": i} for i in indices]}
++    with pytest.raises(ValueError, match="missing or duplicate"):
++        acceptance.validate_api_batch(response, [{}, {}])
++
++
++@pytest.mark.parametrize("difference", [None, "model", "missing", "length", "gold"])
++def test_continued_phase_requires_matching_single_baseline(tmp_path, difference):
++    case = {"case_id": "验收001", "input_tokens": 2, "expected": {"编号": "验收001"}}
++    protocol = {"model": "bf16"}
++    row = dict(case)
++    if difference == "model":
++        protocol["model"] = "int8"
++    elif difference == "missing":
++        row["case_id"] = "验收002"
++    elif difference == "length":
++        row["input_tokens"] = 3
++    elif difference == "gold":
++        row["expected"] = {"编号": "验收002"}
++    (tmp_path / "protocol.json").write_text(json.dumps(protocol))
++    path = tmp_path / "batch1-requests.json"
++    path.write_text(json.dumps([row]))
++    if difference is not None:
++        with pytest.raises(ValueError):
++            acceptance.load_baseline(path, [case], "bf16")
++    else:
++        assert acceptance.load_baseline(path, [case], "bf16") == {"验收001": row}
++
++
++def test_pressure_failure_keeps_outcomes_of_already_started_requests(
++    tmp_path, monkeypatch
++):
++    cases = [
++        {
++            "case_id": str(i),
++            "input_tokens": 2,
++            "prompt_token_ids": [1, i],
++            "expected": {"编号": str(i)},
++        }
++        for i in (1, 2)
++    ]
++    cases_file = tmp_path / "cases.jsonl"
++    cases_file.write_text("".join(json.dumps(c) + "\n" for c in cases))
++    baseline = tmp_path / "baseline"
++    baseline.mkdir()
++    (baseline / "protocol.json").write_text(json.dumps({"model": "test"}))
++    baseline_rows = [
++        {**case, "error": None, "judgment": {"parsed": case["expected"]}}
++        for case in cases
++    ]
++    (baseline / "batch1-requests.json").write_text(json.dumps(baseline_rows))
++    service = tmp_path / "service"
++    service.mkdir()
++    (service / "server.log").write_text(
++        "\n".join(f"Worker_TP{i} pid={os.getpid()}" for i in range(4))
++    )
++    release_success = threading.Event()
++    real_save = acceptance.save
++
++    def save_and_release(path, value):
++        real_save(path, value)
++        if path.name == "stress-requests.json" and any(r["error"] for r in value):
++            release_success.set()
++
++    def complete_request(_url, _model, case, _max_tokens, _timeout):
++        failed = case["case_id"] == "1"
++        if not failed:
++            assert release_success.wait(timeout=5)
++        return {
++            "case_id": case["case_id"],
++            "error": "HTTP 500" if failed else None,
++            "elapsed_s": 0.1,
++            "ttft_s": 0.01,
++            "tpot_s": 0.01,
++            "usage": {"completion_tokens": 2},
++            "judgment": {
++                "correct": not failed,
++                "parsed": case["expected"],
++                "garbled": False,
++                "empty": False,
++                "truncated": False,
++            },
++        }
++
++    monkeypatch.setattr(acceptance, "save", save_and_release)
++    monkeypatch.setattr(acceptance, "complete", complete_request)
++    output = tmp_path / "result"
++    with stream_server([]) as url:
++        args = SimpleNamespace(
++            cases=cases_file,
++            model="test",
++            service_run=service,
++            output_dir=output,
++            baseline=baseline / "batch1-requests.json",
++            base_url=url,
++            warmup=0,
++            batch_sizes=[],
++            stress_concurrency=2,
++            stress_seconds=60,
++            max_tokens=64,
++            timeout=10,
++        )
++        with pytest.raises(RuntimeError, match="Sustained-load request failed"):
++            acceptance.run(args)
++    rows = json.loads((output / "stress-requests.json").read_text())
++    assert {r["case_id"] for r in rows} == {"1", "2"}
++    summary = json.loads((output / "summary.json").read_text())["stress2"]
++    assert summary["started_requests"] == summary["requests"] == 2
++    assert summary["errors"] == summary["correct"] == 1
++    assert summary["aborted_due_to_error"] is True
++    assert summary["load_duration_s"] < 60
+diff --git a/tests/benchmarks/test_deepseek_v4_2k_client.py b/tests/benchmarks/test_deepseek_v4_2k_client.py
+new file mode 100644
+index 000000000..4b08753b9
+--- /dev/null
++++ b/tests/benchmarks/test_deepseek_v4_2k_client.py
+@@ -0,0 +1,179 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Check HTTP timing, distinct sampling and offline JSON analysis."""
++
++import importlib.util
++import json
++import threading
++import time
++from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++SCRIPT = Path(__file__).resolve().parents[2] / "scripts/benchmark_deepseek_v4_2k.py"
++SPEC = importlib.util.spec_from_file_location("deepseek_2k_client", SCRIPT)
++assert SPEC is not None and SPEC.loader is not None
++client = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(client)
++
++
++@contextmanager
++def completion_server(status=200):
++    requests = []
++
++    class Handler(BaseHTTPRequestHandler):
++        def do_POST(self):
++            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++            requests.append(payload)
++            self.send_response(status)
++            self.end_headers()
++            # Delay after headers: E2E must include reading the response body.
++            time.sleep(0.02)
++            self.wfile.write(
++                json.dumps(
++                    {
++                        "usage": {
++                            "prompt_tokens": len(payload["prompt"]),
++                            "completion_tokens": 1,
++                        },
++                        "choices": [{"text": "测", "finish_reason": "length"}],
++                    }
++                ).encode()
++            )
++
++        def log_message(self, *args):
++            pass
++
++    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    thread = threading.Thread(target=server.serve_forever)
++    thread.start()
++    try:
++        yield f"http://127.0.0.1:{server.server_port}", requests
++    finally:
++        server.shutdown()
++        thread.join()
++        server.server_close()
++
++
++def test_packaged_dataset_has_100_distinct_exact_2k_inputs():
++    cases = client.select_cases(client.DEFAULT_DATASET, 100, 19)
++    assert len({case["case_id"] for case in cases}) == 100
++    assert len({tuple(case["prompt_token_ids"]) for case in cases}) == 100
++    assert {len(case["prompt_token_ids"]) for case in cases} == {2048}
++    assert cases == client.select_cases(client.DEFAULT_DATASET, 100, 19)
++    assert cases != client.select_cases(client.DEFAULT_DATASET, 100, 20)
++
++
++def test_statistics_exclude_failed_requests_and_interpolate_percentiles():
++    rows = [{"success": True, "e2e_s": n} for n in [1, 2, 3, 4]]
++    rows.append({"success": False, "e2e_s": 240})
++    summary = client.summarize(rows)
++    assert summary["attempted"] == 5
++    assert summary["failed"] == 1
++    assert summary["avg_s"] == pytest.approx(2.5)
++    assert summary["p50_s"] == pytest.approx(2.5)
++    assert summary["p95_s"] == pytest.approx(3.85)
++    assert summary["p99_s"] == pytest.approx(3.97)
++
++
++def test_http_run_records_requests_timing_order_and_excludes_warmup(
++    tmp_path, monkeypatch
++):
++    sleeps: list[float] = []
++    monkeypatch.setattr(
++        client,
++        "time",
++        SimpleNamespace(
++            time=time.time, perf_counter=time.perf_counter, sleep=sleeps.append
++        ),
++    )
++    with completion_server() as (url, received):
++        rc = client.main(
++            [
++                "--requests",
++                "3",
++                "--warmup",
++                "1",
++                "--seed",
++                "19",
++                "--prepack-cache-version",
++                "v028-482e03e",
++                "--interval-seconds",
++                "5",
++                "--base-url",
++                url,
++                "--output-dir",
++                str(tmp_path / "result"),
++            ]
++        )
++    folder = tmp_path / "result"
++    run = json.loads((folder / "requests.json").read_text())
++    rows = run["requests"]
++    assert run["protocol"]["prepack_cache_version"] == "v028-482e03e"
++    expected = client.select_cases(client.DEFAULT_DATASET, 3, 19)
++    assert rc == 0
++    assert [r["case_id"] for r in rows] == [c["case_id"] for c in expected]
++    assert [r["prompt"] for r in received] == [expected[0]["prompt_token_ids"]] + [
++        c["prompt_token_ids"] for c in expected
++    ]
++    assert [r["request"] for r in run["warmups"] + rows] == received
++    assert all(r["max_tokens"] == 1 and r["ignore_eos"] for r in received)
++    assert all(r["e2e_s"] >= 0.02 and r["end_unix"] >= r["start_unix"] for r in rows)
++    assert sleeps == [5, 5, 5]
++    summary = json.loads((folder / "summary.json").read_text())
++    assert summary["successful"] == 3
++    assert summary["warmup_attempted"] == 1
++    assert summary["complete"]
++    assert summary["avg_s"] == pytest.approx(sum(r["e2e_s"] for r in rows) / 3)
++    assert (
++        client.main(
++            [
++                "--analyze",
++                str(folder / "requests.json"),
++                "--output-dir",
++                str(tmp_path / "recomputed"),
++            ]
++        )
++        == 0
++    )
++    assert json.loads((tmp_path / "recomputed/summary.json").read_text()) == summary
++
++
++@pytest.mark.parametrize("warmup", [0, 1])
++def test_http_failure_saves_partial_json_and_returns_nonzero(tmp_path, warmup):
++    with completion_server(status=500) as (url, received):
++        rc = client.main(
++            [
++                "--requests",
++                "3",
++                "--warmup",
++                str(warmup),
++                "--interval-seconds",
++                "0",
++                "--base-url",
++                url,
++                "--output-dir",
++                str(tmp_path / "failed"),
++            ]
++        )
++    summary = json.loads((tmp_path / "failed/summary.json").read_text())
++    run = json.loads((tmp_path / "failed/requests.json").read_text())
++    assert rc == 1
++    assert len(received) == 1
++    assert not summary["complete"]
++    assert summary["successful"] == 0
++    assert summary["avg_s"] is None
++    assert summary["warmup_failed"] == warmup
++    assert summary["failed"] == 1 - warmup
++    assert client.analyze_results(run) == summary
++    saved = (run["warmups"] + run["requests"])[0]
++    assert saved["error"].startswith("HTTP 500:")
++
++
++def test_requested_count_cannot_repeat_dataset_cases():
++    with pytest.raises(ValueError, match="1–100"):
++        client.select_cases(client.DEFAULT_DATASET, 101, 0)
+diff --git a/tests/engine/test_arg_utils.py b/tests/engine/test_arg_utils.py
+index 2feb9f7a0..78c8a1eab 100644
+--- a/tests/engine/test_arg_utils.py
++++ b/tests/engine/test_arg_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -622,6 +623,30 @@ def test_numa_bind_args():
+     assert engine_args.numa_bind_cpus == ["0-3", "4-7", "8-11", "12-15"]
+ 
+ 
++def test_numa_bind_node_groups_args():
++    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
++    args = parser.parse_args(
++        [
++            "--numa-bind",
++            "--numa-bind-node-groups",
++            "0,1",
++            "2,3",
++            "4,5",
++            "6,7",
++            "--numa-bind-cpus",
++            "0-79",
++            "80-159",
++            "160-239",
++            "240-319",
++        ]
++    )
++    engine_args = EngineArgs.from_cli_args(args=args)
++    assert engine_args.numa_bind_node_groups == ["0,1", "2,3", "4,5", "6,7"]
++    assert engine_args.numa_bind_cpus == [
++        "0-79", "80-159", "160-239", "240-319"
++    ]
++
++
+ def test_ir_op_priority():
+     from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+ 
+diff --git a/tests/model_executor/test_cpu_unquantized_gemm_dispatch.py b/tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
+index f18780cf6..a46788ec6 100644
+--- a/tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
++++ b/tests/model_executor/test_cpu_unquantized_gemm_dispatch.py
+@@ -1,12 +1,20 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Tests for CPU unquantized GEMM dispatch behavior."""
+ 
++import sys
++import types
++
+ import pytest
+ import torch
+ 
++from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
++    CPUInt8ScaledMMLinearKernel,
++)
+ from vllm.model_executor.layers import utils
+ from vllm.platforms import current_platform
++from vllm.platforms.interface import CpuArchEnum
+ 
+ 
+ @pytest.fixture(scope="module")
+@@ -89,3 +97,126 @@ def test_dispatch_cpu_unquantized_gemm_logs_zentorch_dispatch(monkeypatch):
+             expected_prepacked,
+         )
+     ]
++
++
++def test_required_fused_cpp_bf16_linear_prepares_once(monkeypatch):
++    calls = {"prepare": 0, "linear": 0}
++
++    class FakeBF16Linear:
++        _supports_bf16_linear = True
++
++        @staticmethod
++        def prepare(weight):
++            calls["prepare"] += 1
++            return weight.detach().clone()
++
++        @staticmethod
++        def linear(x, prepared, *, out_dtype, nthreads):
++            calls["linear"] += 1
++            assert out_dtype == torch.bfloat16
++            assert nthreads == torch.get_num_threads()
++            return torch.nn.functional.linear(x, prepared).to(out_dtype)
++
++    fake_fused_cpp = types.ModuleType("fused_cpp")
++    fake_fused_cpp.bf16_linear = FakeBF16Linear  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "fused_cpp", fake_fused_cpp)
++    monkeypatch.setattr(
++        current_platform, "get_cpu_architecture", lambda: CpuArchEnum.ARM
++    )
++
++    layer = torch.nn.Linear(16, 8, bias=True, dtype=torch.bfloat16)
++    layer._cpu_fused_cpp_linear_required = True
++    x = torch.randn(4, 16, dtype=torch.bfloat16)
++    # fused_cpp returns BF16 before the optional bias add, so compare with the
++    # same two-stage rounding rather than Torch's fused linear+bias epilogue.
++    expected = torch.nn.functional.linear(x, layer.weight) + layer.bias
++
++    utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
++    assert layer.weight.numel() == 0
++    assert calls["prepare"] == 1
++
++    output0 = layer.cpu_linear(x, layer.weight, layer.bias)
++    output1 = layer.cpu_linear(x, layer.weight, layer.bias)
++    torch.testing.assert_close(output0, expected)
++    torch.testing.assert_close(output1, expected)
++    assert calls == {"prepare": 1, "linear": 2}
++
++
++def test_required_fused_cpp_bf16_linear_fails_closed(monkeypatch):
++    fake_fused_cpp = types.ModuleType("fused_cpp")
++    fake_fused_cpp.bf16_linear = types.SimpleNamespace(  # type: ignore[attr-defined]
++        _supports_bf16_linear=False
++    )
++    monkeypatch.setitem(sys.modules, "fused_cpp", fake_fused_cpp)
++    monkeypatch.setattr(
++        current_platform, "get_cpu_architecture", lambda: CpuArchEnum.ARM
++    )
++
++    layer = torch.nn.Linear(16, 8, bias=False, dtype=torch.bfloat16)
++    layer._cpu_fused_cpp_linear_required = True
++
++    with pytest.raises(RuntimeError, match="C\\+\\+ backend is unavailable"):
++        utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
++
++
++def test_unmarked_linear_keeps_upstream_dispatch(monkeypatch):
++    monkeypatch.setattr(current_platform, "is_zen_cpu", lambda: False)
++    monkeypatch.setattr(utils, "check_cpu_sgl_kernel", lambda *args: False)
++    monkeypatch.setattr(utils.ops, "_supports_onednn", False)
++
++    layer = torch.nn.Linear(16, 8, bias=False, dtype=torch.bfloat16)
++    utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
++
++    assert layer.cpu_linear is not None
++    assert not hasattr(layer, "_cpu_fused_cpp_prepared_weight")
++
++
++def test_mtp_int8_linear_dequantizes_once_to_bf16():
++    layer = torch.nn.Module()
++    int8_weight = torch.tensor([[2, -4], [3, 1]], dtype=torch.int8)
++    scale = torch.tensor([0.5, 0.25], dtype=torch.float32)
++    layer.register_parameter(
++        "weight", torch.nn.Parameter(int8_weight, requires_grad=False)
++    )
++    layer.register_parameter(
++        "weight_scale", torch.nn.Parameter(scale, requires_grad=False)
++    )
++    layer._cpu_int8_dequantize_to_bf16 = True
++
++    kernel = object.__new__(CPUInt8ScaledMMLinearKernel)
++    kernel.layer_param_names = (
++        "weight",
++        "weight_scale",
++        "input_scale",
++        "input_zero_point",
++        "azp_adj",
++    )
++    kernel.process_weights_after_loading(layer)
++
++    expected_weight = (int8_weight.float() * scale[:, None]).to(torch.bfloat16)
++    torch.testing.assert_close(layer.weight, expected_weight)
++    x = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
++    output = kernel.apply_weights(layer, x)
++    torch.testing.assert_close(output, torch.nn.functional.linear(x, expected_weight))
++
++
++def test_joint_int8_linear_fails_closed_until_owner_prepares_weights():
++    layer = torch.nn.Module()
++    layer.register_parameter(
++        "weight",
++        torch.nn.Parameter(torch.ones(2, 2, dtype=torch.int8), requires_grad=False),
++    )
++    layer._cpu_fused_cpp_joint_int8_owned = True
++
++    kernel = object.__new__(CPUInt8ScaledMMLinearKernel)
++    kernel.layer_param_names = (
++        "weight",
++        "weight_scale",
++        "input_scale",
++        "input_zero_point",
++        "azp_adj",
++    )
++    kernel.process_weights_after_loading(layer)
++
++    with pytest.raises(RuntimeError, match="not prepared by its fused_cpp joint owner"):
++        kernel.apply_weights(layer, torch.ones(1, 2, dtype=torch.bfloat16))
+diff --git a/tests/model_executor/test_routed_experts_capture.py b/tests/model_executor/test_routed_experts_capture.py
+index 21b7ba423..2ca7af6ca 100644
+--- a/tests/model_executor/test_routed_experts_capture.py
++++ b/tests/model_executor/test_routed_experts_capture.py
+@@ -1,9 +1,11 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import types
+ from types import SimpleNamespace
+ from unittest.mock import Mock, patch
+ 
++import numpy as np
+ import pytest
+ import torch
+ 
+@@ -11,6 +13,10 @@ from vllm.config import ModelConfig, VllmConfig
+ from vllm.config.compilation import CompilationMode
+ from vllm.distributed.eplb.eplb_state import EplbLayerState
+ from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
++from vllm.model_executor.layers.fused_moe.file_route_recorder import (
++    FileRouteRecorder,
++    write_route_control,
++)
+ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+     RoutedExpertsCapturer,
+     RoutedExpertsManager,
+@@ -427,3 +433,58 @@ def test_v2_model_runner_accepts_routed_experts(monkeypatch):
+     unsupported = VllmConfig._get_v2_model_runner_unsupported_features(config)
+ 
+     assert "routed experts capture" not in unsupported
++
++
++def test_file_route_recorder_saves_prompt_routes(tmp_path):
++    control_path = tmp_path / "control.json"
++    write_route_control(
++        control_path,
++        {
++            "capture_id": "case-1",
++            "output_file": "case-1.npz",
++            "case_id": "case-1",
++            "prompt_token_ids": [10, 11, 12],
++        },
++    )
++    recorder = FileRouteRecorder(
++        tmp_path,
++        control_path,
++        num_layers=2,
++        num_experts=8,
++        experts_per_token=2,
++        num_shared_experts=1,
++    )
++
++    recorder.capture(0, torch.tensor([[1, 2], [3, 4], [5, 6]]))
++    assert not (tmp_path / "case-1.npz").exists()
++    recorder.capture(1, torch.tensor([[2, 3], [4, 5], [6, 7]]))
++
++    with np.load(tmp_path / "case-1.npz", allow_pickle=False) as payload:
++        assert payload["expert_ids"].shape == (3, 2, 2)
++        assert payload["expert_ids"][:, 0].tolist() == [[1, 2], [3, 4], [5, 6]]
++        assert payload["expert_ids"][:, 1].tolist() == [[2, 3], [4, 5], [6, 7]]
++        assert payload["prompt_token_ids"].tolist() == [10, 11, 12]
++        assert payload["shared_expert_ids"].tolist() == [8]
++
++
++def test_file_route_recorder_rejects_invalid_expert_id(tmp_path):
++    control_path = tmp_path / "control.json"
++    write_route_control(
++        control_path,
++        {
++            "capture_id": "bad",
++            "output_file": "bad.npz",
++            "prompt_token_ids": [10],
++        },
++    )
++    recorder = FileRouteRecorder(
++        tmp_path,
++        control_path,
++        num_layers=1,
++        num_experts=8,
++        experts_per_token=2,
++        num_shared_experts=0,
++    )
++
++    with pytest.raises(ValueError, match="expert IDs"):
++        recorder.capture(0, torch.tensor([[1, 8]]))
+diff --git a/tests/models/test_deepseek_v4_cpu_v028.py b/tests/models/test_deepseek_v4_cpu_v028.py
+new file mode 100644
+index 000000000..c3d59ac7b
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_cpu_v028.py
+@@ -0,0 +1,1229 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Focused tests for the v0.28 DeepSeek V4 CPU platform package."""
++
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch.nn.functional as F
++from safetensors.torch import save_file
++
++import vllm._custom_ops as ops
++import vllm.envs as envs
++from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
++from vllm.model_executor.layers.fused_moe.experts import fused_cpp_cpu_moe
++from vllm.model_executor.layers.fused_moe.experts.fused_cpp_cpu_moe import (
++    FusedCppArmExperts,
++)
++from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
++from vllm.model_executor.model_loader.weight_utils import (
++    safetensors_weights_iterator,
++)
++from vllm.model_executor.parameter import ModelWeightParameter
++from vllm.models.deepseek_v4.cpu import mhc as cpu_mhc
++from vllm.models.deepseek_v4.cpu.attention import (
++    DeepseekV4CPUAttention,
++    _compressed_prefill_ranges,
++)
++from vllm.models.deepseek_v4.cpu.fp8_requant import (
++    convert_block_fp8_weight,
++    convert_fp8_checkpoint_for_cpu_w8a8,
++    is_cpu_w8a8_target,
++    make_cpu_w8a8_quantization_config,
++)
++from vllm.models.deepseek_v4.cpu.mhc import hc_head, mhc_post, mhc_pre
++from vllm.models.deepseek_v4.cpu.model import (
++    DeepseekV4DecoderLayer,
++    DeepseekV4MoE,
++    _configure_cpu_router_gate,
++)
++from vllm.models.deepseek_v4.cpu.mtp import DeepSeekV4MTP
++from vllm.models.deepseek_v4.cpu.ops import (
++    gather_paged_cache,
++    save_compressor_states,
++    sparse_mla_reference,
++    write_paged_cache,
++)
++from vllm.models.deepseek_v4.cpu.sparse_mla import (
++    DeepseekV4CPUSWAMetadataBuilder,
++    compressed_slot_mapping_torch,
++)
++from vllm.platforms.cpu import CpuPlatform
++from vllm.v1.attention.backend import CommonAttentionMetadata
++from vllm.v1.attention.backends.registry import AttentionBackendEnum
++
++
++def test_cpu_package_does_not_import_platform_gpu_model_modules():
++    import subprocess
++
++    code = """
++import importlib
++import sys
++
++importlib.import_module("vllm.models.deepseek_v4.cpu")
++forbidden = (
++    "vllm.models.deepseek_v4.nvidia.model",
++    "vllm.models.deepseek_v4.amd.model",
++    "vllm.models.deepseek_v4.xpu.model",
++    "vllm.model_executor.kernels.mhc.tilelang",
++)
++assert all(name not in sys.modules for name in forbidden)
++"""
++    subprocess.run([sys.executable, "-c", code], check=True)
++
++
++def test_cpu_platform_selects_v4_sparse_mla_backend():
++    selector = SimpleNamespace(use_sparse=True, use_mla=True)
++    path = CpuPlatform.get_attn_backend_cls(
++        AttentionBackendEnum.CPU_MLA_SPARSE_DSV4,
++        selector,
++    )
++    assert path.endswith("DeepseekV4CPUSparseMLABackend")
++
++
++def test_attention_post_load_hook_accepts_dtype_and_is_idempotent():
++    attention = object.__new__(DeepseekV4CPUAttention)
++    attention._weights_prepared = True
++    attention.process_weights_after_loading(torch.bfloat16)
++
++
++def test_attention_joint_int8_requires_fused_cpp_even_when_non_strict(
++    monkeypatch,
++):
++    monkeypatch.setenv("VLLM_CPU_FUSED_CPP_STRICT", "0")
++    monkeypatch.setitem(sys.modules, "fused_cpp", None)
++    attention = object.__new__(DeepseekV4CPUAttention)
++    torch.nn.Module.__init__(attention)
++    attention._weights_prepared = False
++    attention.indexer = None
++    attention.wq_b = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
++    attention.wo_b = torch.nn.Module()
++    attention.wo_b.register_parameter(
++        "weight",
++        torch.nn.Parameter(torch.ones(2, 2, dtype=torch.int8), requires_grad=False),
++    )
++    attention.wo_b._cpu_fused_cpp_joint_int8_owned = True
++
++    with pytest.raises(RuntimeError, match="fused_cpp import failed"):
++        attention.process_weights_after_loading()
++
++
++def test_int8_shared_experts_require_fused_moe_preparation():
++    class FusedCppExpertsStub:
++        pass
++
++    moe = object.__new__(DeepseekV4MoE)
++    torch.nn.Module.__init__(moe)
++    moe.experts = SimpleNamespace(
++        routed_experts=SimpleNamespace(
++            quant_method=SimpleNamespace(
++                moe_kernel=SimpleNamespace(
++                    impl=SimpleNamespace(fused_experts=FusedCppExpertsStub())
++                )
++            )
++        )
++    )
++    projection = torch.nn.Module()
++    projection.register_parameter(
++        "weight",
++        torch.nn.Parameter(torch.ones(2, 2, dtype=torch.int8), requires_grad=False),
++    )
++    moe.shared_experts = SimpleNamespace(
++        gate_up_proj=projection,
++        down_proj=torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16),
++    )
++
++    with pytest.raises(RuntimeError, match="require fused_cpp Plan V2 preparation"):
++        moe.ensure_joint_int8_experts_prepared()
++
++
++def test_cpu_sqrtsoftplus_routing_matches_v028_reference():
++    gating = torch.tensor(
++        [[-1.0, 0.5, 2.0, -0.25], [float("nan")] * 4],
++        dtype=torch.bfloat16,
++    )
++    bias = torch.tensor([0.3, -0.2, 0.1, 0.0])
++    weights = torch.empty(2, 2, dtype=torch.float32)
++    ids = torch.empty(2, 2, dtype=torch.int32)
++    source_rows = torch.empty_like(ids)
++    ops.topk_hash_softplus_sqrt(
++        weights,
++        ids,
++        source_rows,
++        gating,
++        renormalize=True,
++        routed_scaling_factor=1.5,
++        e_score_correction_bias=bias,
++        is_padding=torch.tensor([False, True]),
++    )
++
++    scores = F.softplus(gating[:1].float()).sqrt()
++    expected_ids = torch.topk(
++        scores + bias,
++        2,
++        dim=-1,
++        sorted=envs.VLLM_BATCH_INVARIANT,
++    ).indices
++    expected_weights = scores.gather(1, expected_ids)
++    expected_weights = expected_weights / expected_weights.sum(-1, keepdim=True) * 1.5
++    torch.testing.assert_close(ids[0], expected_ids[0].to(torch.int32))
++    torch.testing.assert_close(weights[0], expected_weights[0])
++    assert ids[1].tolist() == [-1, -1]
++    assert weights[1].tolist() == [0.0, 0.0]
++    assert source_rows.tolist() == [[0, 2], [1, 3]]
++
++
++def test_all_zero_hash_table_uses_score_routing():
++    moe = object.__new__(DeepseekV4MoE)
++    moe.prefix = "model.layers.0.ffn"
++    table = torch.zeros(8, 2, dtype=torch.int32)
++    moe.gate = SimpleNamespace(tid2eid=table)
++    router = SimpleNamespace(_hash_indices_table=table)
++    moe.experts = SimpleNamespace(router=router)
++    assert moe.disable_placeholder_hash_routing()
++    assert router._hash_indices_table is None
++
++
++def test_router_gate_uses_fused_cpp_fp32_contract():
++    gate = SimpleNamespace()
++    _configure_cpu_router_gate(gate, strict=True)
++    assert gate._cpu_fused_cpp_linear_enabled
++    assert gate._cpu_fused_cpp_linear_required
++    assert gate._cpu_fused_cpp_out_dtype is torch.float32
++
++
++def test_nonzero_hash_table_remains_enabled():
++    moe = object.__new__(DeepseekV4MoE)
++    moe.prefix = "model.layers.0.ffn"
++    table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
++    moe.gate = SimpleNamespace(tid2eid=table)
++    router = SimpleNamespace(_hash_indices_table=table)
++    moe.experts = SimpleNamespace(router=router)
++    assert not moe.disable_placeholder_hash_routing()
++    assert router._hash_indices_table is table
++
++
++def test_torch_mhc_reference_shapes_and_head_formula():
++    torch.manual_seed(0)
++    tokens, hc_mult, hidden = 3, 2, 8
++    residual = torch.randn(tokens, hc_mult, hidden, dtype=torch.bfloat16)
++    mix = (2 + hc_mult) * hc_mult
++    fn = torch.randn(mix, hc_mult * hidden, dtype=torch.float32)
++    scale = torch.randn(3, dtype=torch.float32)
++    base = torch.randn(mix, dtype=torch.float32)
++    post, combine, layer_input = mhc_pre(residual, fn, scale, base, 1e-6, 1e-6, 2.0, 3)
++    assert post.shape == (tokens, hc_mult, 1)
++    assert combine.shape == (tokens, hc_mult, hc_mult)
++    assert layer_input.shape == (tokens, hidden)
++    reconstructed = mhc_post(layer_input, residual, post, combine)
++    assert reconstructed.shape == residual.shape
++
++    head_fn = fn[:hc_mult]
++    head = hc_head(residual, head_fn, scale[:1], base[:hc_mult], 1e-6, 1e-6)
++    x = residual.reshape(tokens, -1).float()
++    rrms = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
++    gates = torch.sigmoid((x @ head_fn.t()) * rrms * scale[0] + base[:hc_mult])
++    expected = ((gates + 1e-6).unsqueeze(-1) * residual.float()).sum(1)
++    torch.testing.assert_close(head.float(), expected.to(torch.bfloat16).float())
++
++
++def test_fused_cpp_mhc_adapter_prepares_once_and_forwards_contract(monkeypatch):
++    calls = []
++    prepared = object()
++    expected = (
++        torch.empty(2, 4, 1),
++        torch.empty(2, 4, 4),
++        torch.empty(2, 8, dtype=torch.bfloat16),
++    )
++
++    def prepare_mhc_weight(weight, **kwargs):
++        calls.append(("prepare", weight, kwargs))
++        return prepared
++
++    def mhc_pre_rmsnorm(*args, **kwargs):
++        calls.append(("pre", args, kwargs))
++        return expected
++
++    fake_mhc = SimpleNamespace(
++        prepare_mhc_weight=prepare_mhc_weight,
++        mhc_pre_rmsnorm_sve_candidate=mhc_pre_rmsnorm,
++    )
++    monkeypatch.setattr(cpu_mhc, "_load_fused_cpp_mhc", lambda: fake_mhc)
++    weight = torch.empty(24, 32, dtype=torch.float32)
++    assert (
++        cpu_mhc.prepare_fused_cpp_mhc_weight(
++            weight,
++            kind="pre",
++            required=True,
++        )
++        is prepared
++    )
++    residual = torch.empty(2, 4, 8, dtype=torch.bfloat16)
++    scale = torch.empty(3)
++    base = torch.empty(24)
++    norm_weight = torch.empty(8, dtype=torch.bfloat16)
++    actual = cpu_mhc.fused_cpp_mhc_pre_rmsnorm(
++        residual,
++        prepared,
++        scale,
++        base,
++        norm_weight,
++        1e-6,
++        1e-6,
++        2.0,
++        20,
++    )
++    assert actual is expected
++    assert calls[0] == ("prepare", weight, {"kind": "pre"})
++    assert calls[1][1][:5] == (residual, prepared, scale, base, norm_weight)
++    assert calls[1][2] == {
++        "rms_eps": 1e-6,
++        "hc_pre_eps": 1e-6,
++        "hc_sinkhorn_eps": 1e-6,
++        "hc_post_mult_value": 2.0,
++        "sinkhorn_repeat": 20,
++        "norm_eps": 1e-6,
++        "num_threads": torch.get_num_threads(),
++    }
++
++
++def test_decoder_mhc_weights_are_prepared_once(monkeypatch):
++    calls = []
++
++    def prepare(weight, *, kind, required):
++        calls.append((weight, kind, required))
++        return object()
++
++    monkeypatch.setenv("VLLM_CPU_FUSED_CPP_STRICT", "1")
++    monkeypatch.setattr(
++        "vllm.models.deepseek_v4.cpu.model.prepare_fused_cpp_mhc_weight",
++        prepare,
++    )
++    layer = object.__new__(DeepseekV4DecoderLayer)
++    torch.nn.Module.__init__(layer)
++    layer.hc_attn_fn = torch.nn.Parameter(torch.empty(24, 32))
++    layer.hc_ffn_fn = torch.nn.Parameter(torch.empty(24, 32))
++    layer._prepared_hc_attn_fn = None
++    layer._prepared_hc_ffn_fn = None
++
++    layer.process_mhc_weights_after_loading()
++    layer.process_mhc_weights_after_loading()
++
++    assert len(calls) == 2
++    assert [call[1] for call in calls] == ["pre", "pre"]
++    assert all(call[2] for call in calls)
++
++
++def test_compressed_slot_mapping_handles_padding_and_page_lookup():
++    cm = CommonAttentionMetadata(
++        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
++        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
++        seq_lens=torch.tensor([4], dtype=torch.int32),
++        num_reqs=1,
++        num_actual_tokens=4,
++        max_query_len=4,
++        max_seq_len=4,
++        block_table_tensor=torch.tensor([[7, 9]], dtype=torch.int32),
++        slot_mapping=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
++    )
++    output = torch.empty(8, dtype=torch.int64)
++    actual = compressed_slot_mapping_torch(cm, 2, 2, output)
++    assert actual.tolist() == [-1, 14, -1, 15]
++    assert output[4:].tolist() == [-1, -1, -1, -1]
++
++
++def test_compressed_slot_mapping_vectorizes_positions_and_padding():
++    cm = CommonAttentionMetadata(
++        query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32),
++        query_start_loc_cpu=torch.tensor([0, 3, 6], dtype=torch.int32),
++        seq_lens=torch.tensor([3, 3], dtype=torch.int32),
++        num_reqs=2,
++        num_actual_tokens=6,
++        max_query_len=3,
++        max_seq_len=3,
++        block_table_tensor=torch.tensor([[7], [9]], dtype=torch.int32),
++        slot_mapping=torch.tensor([0, 1, 2, 3, -1, 5], dtype=torch.int64),
++        positions=torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int64),
++    )
++    output = torch.empty(6, dtype=torch.int64)
++    actual = compressed_slot_mapping_torch(cm, 4, 2, output)
++    assert actual.tolist() == [-1, 28, -1, -1, -1, -1]
++
++
++def test_compressed_prefill_ranges_are_vectorized_per_request():
++    cu_lens, starts, ends = _compressed_prefill_ranges(
++        positions=torch.tensor([0, 1, 4, 5, 6]),
++        req_ids=torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32),
++        seq_lens=torch.tensor([2, 7], dtype=torch.int32),
++        compress_ratio=2,
++    )
++    assert cu_lens.tolist() == [0, 1, 4]
++    assert starts.tolist() == [0, 0, 1, 1, 1]
++    assert ends.tolist() == [0, 1, 3, 4, 4]
++
++
++def test_page_padded_cache_write_and_gather():
++    storage = torch.zeros(2, 5, 4, dtype=torch.bfloat16)
++    cache = storage[:, :3, :]
++    assert not cache.is_contiguous()
++    values = torch.arange(12, dtype=torch.float32).reshape(3, 4).to(torch.bfloat16)
++    slots = torch.tensor([0, -1, 5])
++    write_paged_cache(cache, values, slots)
++    gathered = gather_paged_cache(cache, torch.tensor([0, 5]))
++    torch.testing.assert_close(gathered, values[[0, 2]])
++
++
++def test_compressor_states_persist_in_page_padded_cache():
++    """Later compression must see KV and position-biased scores saved by Torch."""
++    storage = torch.full((3, 12), -99.0)
++    cache = storage[:, :8].view(3, 2, 4)
++    kv = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.bfloat16)
++    scores = torch.tensor([[10, 20], [30, 40], [50, 60]], dtype=torch.bfloat16)
++    ape = torch.tensor([[0.5, 1.5], [2.5, 3.5]])
++
++    save_compressor_states(
++        kv, scores, ape, torch.tensor([3, 4, 5]), cache, torch.tensor([4, -1, 1]), 2
++    )
++
++    expected = torch.full_like(storage, -99.0)
++    expected[2, :4] = torch.tensor([1, 2, 12.5, 23.5])
++    expected[0, 4:8] = torch.tensor([5, 6, 52.5, 63.5])
++    torch.testing.assert_close(storage, expected)
++
++
++def test_strict_c4a_decode_post_returns_to_torch(monkeypatch):
++    monkeypatch.setenv("VLLM_CPU_FUSED_CPP_STRICT", "1")
++    attention = object.__new__(DeepseekV4CPUAttention)
++    attention._fused_post_weights = object()
++    attention._fused_ops = {}
++    attention.compress_ratio = 4
++    attention.prefix = "layers.0.self_attn"
++    attention.indexer = SimpleNamespace(k_cache=SimpleNamespace(prefix="indexer.k"))
++    attention.swa_cache_layer = SimpleNamespace(prefix="swa")
++    metadata = {
++        "swa": SimpleNamespace(num_decode_tokens=1, num_prefill_tokens=0),
++        "layers.0.self_attn": SimpleNamespace(),
++        "indexer.k": SimpleNamespace(),
++    }
++
++    result = attention._execute_fused_post(
++        torch.empty(1, 4),
++        torch.empty(1, 8),
++        None,
++        None,
++        None,
++        torch.tensor([8]),
++        metadata,
++    )
++
++    assert result is None
++
++
++def test_strict_swa_metadata_skips_unused_prefill_index_matrix(monkeypatch):
++    monkeypatch.setenv("VLLM_CPU_FUSED_CPP_STRICT", "1")
++    spec = SimpleNamespace(sliding_window=8, block_size=4)
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(max_model_len=32),
++        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
++        speculative_config=None,
++        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
++    )
++    builder = DeepseekV4CPUSWAMetadataBuilder(
++        spec, ["layer"], config, torch.device("cpu")
++    )
++    cm = CommonAttentionMetadata(
++        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
++        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
++        seq_lens=torch.tensor([4], dtype=torch.int32),
++        num_reqs=1,
++        num_actual_tokens=4,
++        max_query_len=4,
++        max_seq_len=4,
++        block_table_tensor=torch.tensor([[2]], dtype=torch.int32),
++        slot_mapping=torch.tensor([8, 9, 10, 11], dtype=torch.int64),
++        positions=torch.arange(4, dtype=torch.int64),
++    )
++    metadata = builder.build(0, cm)
++    assert metadata.num_decode_tokens == 0
++    assert metadata.prefill_swa_indices is None
++    assert metadata.prefill_gather_lens.tolist() == [4]
++
++
++@pytest.mark.parametrize("strict", [False, True])
++@pytest.mark.parametrize("invalid_last_token", [False, True])
++def test_mixed_swa_metadata_preserves_prefill_rows_for_attention(
++    monkeypatch, strict, invalid_last_token
++):
++    monkeypatch.setenv("VLLM_CPU_FUSED_CPP_STRICT", str(int(strict)))
++    spec = SimpleNamespace(sliding_window=8, block_size=4)
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(max_model_len=32),
++        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
++        speculative_config=None,
++        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
++    )
++    builder = DeepseekV4CPUSWAMetadataBuilder(
++        spec, ["layer"], config, torch.device("cpu")
++    )
++    query_start = torch.tensor([0, 1, 5], dtype=torch.int32)
++    positions = torch.tensor([8, 0, 1, 2, 3], dtype=torch.int64)
++    cm = CommonAttentionMetadata(
++        query_start_loc=query_start,
++        query_start_loc_cpu=query_start,
++        seq_lens=torch.tensor([9, 4], dtype=torch.int32),
++        num_reqs=2,
++        num_actual_tokens=5,
++        max_query_len=4,
++        max_seq_len=9,
++        block_table_tensor=torch.tensor([[2, 3, 4], [6, 0, 0]], dtype=torch.int32),
++        slot_mapping=torch.tensor(
++            [16, 24, 25, 26, -1 if invalid_last_token else 27], dtype=torch.int64
++        ),
++        positions=positions,
++    )
++    metadata = builder.build(0, cm)
++    assert metadata.num_decode_tokens == 1
++    assert metadata.num_prefill_tokens == 4
++    torch.testing.assert_close(
++        metadata.decode_swa_indices[0], torch.arange(9, 17, dtype=torch.int32)
++    )
++    assert metadata.prefill_swa_indices is not None
++    assert metadata.prefill_swa_lens is not None
++    expected = torch.full((4, 8), -1, dtype=torch.int32)
++    for index in range(4):
++        if index != 3 or not invalid_last_token:
++            expected[index, : index + 1] = torch.arange(24, 25 + index)
++    torch.testing.assert_close(metadata.prefill_swa_indices, expected)
++    torch.testing.assert_close(
++        metadata.prefill_swa_lens,
++        torch.tensor([1, 2, 3, 0 if invalid_last_token else 4], dtype=torch.int32),
++    )
++    attention = object.__new__(DeepseekV4CPUAttention)
++    torch.nn.Module.__init__(attention)
++    attention.compress_ratio = 1
++    cache = torch.arange(64, dtype=torch.float32).reshape(8, 4, 2)
++    attention.swa_cache_layer = SimpleNamespace(kv_cache=cache)
++    rows = attention._candidate_rows(4, positions, metadata, None, None)
++    expected_rows = cache[6, : 0 if invalid_last_token else 4]
++    torch.testing.assert_close(rows, expected_rows)
++
++
++def test_sparse_mla_reference_includes_sink_denominator():
++    q = torch.tensor([[[1.0, 0.0]]], dtype=torch.bfloat16)
++    keys = [torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.bfloat16)]
++    out = torch.empty_like(q)
++    sink = torch.tensor([0.0], dtype=torch.float32)
++    sparse_mla_reference(q, keys, 1.0, sink, out)
++    logits = torch.tensor([1.0, 0.0, 0.0])
++    probs = logits.softmax(0)
++    expected = probs[0] * keys[0][0].float() + probs[1] * keys[0][1].float()
++    torch.testing.assert_close(out[0, 0].float(), expected.to(torch.bfloat16).float())
++
++
++def test_prepack_iterator_skips_expert_weights_and_scales(tmp_path):
++    checkpoint = tmp_path / "model.safetensors"
++    tensors = {
++        "model.layers.0.ffn.experts.0.w1.weight": torch.ones(2, 2),
++        "model.layers.0.ffn.experts.0.w1.scale": torch.ones(2),
++        "model.layers.0.ffn.shared_experts.w2.weight": torch.ones(2, 2),
++        "model.layers.0.attn.wq_b.weight": torch.ones(2, 2),
++    }
++    save_file(tensors, checkpoint)
++    loaded = dict(
++        safetensors_weights_iterator(
++            [str(checkpoint)],
++            use_tqdm_on_load=False,
++            skip_prepacked_moe_weights=True,
++        )
++    )
++    assert loaded.keys() == {"model.layers.0.attn.wq_b.weight"}
++
++
++def test_fused_cpp_experts_reuses_modular_moe_output(monkeypatch):
++    runtime = object()
++    calls = []
++
++    def execute(hidden_states, prepared, topk_weights, topk_ids, **kwargs):
++        calls.append((hidden_states, prepared, topk_weights, topk_ids, kwargs))
++        kwargs["out"].fill_(3)
++        return kwargs["out"]
++
++    fake_moe = SimpleNamespace(get_default_moe_planner_runtime=lambda: runtime)
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_load_fused_cpp_moe", lambda: fake_moe)
++    experts = object.__new__(FusedCppArmExperts)
++    experts.prepared = object()
++    experts.runtime = runtime
++    experts.execute = execute
++    experts.num_threads = 80
++    experts.moe_config = SimpleNamespace(swiglu_limit=10.0)
++    hidden = torch.randn(4, 8, dtype=torch.bfloat16)
++    output = torch.empty_like(hidden)
++    weights = torch.empty(0)
++    topk_weights = torch.rand(4, 2)
++    topk_ids = torch.zeros(4, 2, dtype=torch.int32)
++    experts.apply(
++        output,
++        hidden,
++        weights,
++        weights,
++        topk_weights,
++        topk_ids,
++        MoEActivation.SILU,
++        8,
++        None,
++        None,
++        None,
++        torch.empty(0),
++        torch.empty(0),
++        None,
++        False,
++    )
++    assert torch.all(output == 3)
++    assert calls[0][-1]["out"] is output
++    assert calls[0][-1]["num_threads"] == 80
++    assert calls[0][-1]["swiglu_limit"] == 10.0
++
++
++def test_fused_cpp_prepack_key_covers_rank_shapes_quant_and_abi(monkeypatch):
++    projection = lambda weight_shape, scale_shape: SimpleNamespace(
++        weight=torch.empty(weight_shape, dtype=torch.int8),
++        weight_scale=torch.empty(scale_shape, dtype=torch.float32),
++    )
++    layer = SimpleNamespace(
++        layer_name="model.layers.7.ffn.experts",
++        w13_weight=torch.empty(8, 16, 4, dtype=torch.int8),
++        w2_weight=torch.empty(8, 4, 8, dtype=torch.int8),
++        w13_weight_scale=torch.empty(8, 16, 1),
++        w2_weight_scale=torch.empty(8, 4, 1),
++        _dsv4_shared_experts=SimpleNamespace(
++            gate_up_proj=projection((16, 4), (16, 1)),
++            down_proj=projection((4, 8), (4, 1)),
++        ),
++    )
++    config = SimpleNamespace(model_config=SimpleNamespace(model="dsv4-test"))
++    monkeypatch.setattr(fused_cpp_cpu_moe, "get_current_vllm_config", lambda: config)
++    monkeypatch.setattr(
++        fused_cpp_cpu_moe, "get_tensor_model_parallel_world_size", lambda: 4
++    )
++    monkeypatch.setattr(fused_cpp_cpu_moe, "get_tensor_model_parallel_rank", lambda: 2)
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_layer_id", lambda _: 7)
++    key = fused_cpp_cpu_moe._cache_key(layer, "W8A8")
++    assert key["backend_abi"] == "fused_cpp-482e03e-plan-v2"
++    assert (key["model"], key["tp_size"], key["tp_rank"]) == (
++        "dsv4-test",
++        4,
++        2,
++    )
++    assert key["routed_w13_shape"] == (8, 16, 4)
++    assert key["shared_w2_scale_shape"] == (4, 1)
++    assert key["quant_mode"] == "W8A8"
++
++
++def test_fused_cpp_calibrates_rank_in_system_tmp(monkeypatch, tmp_path: Path):
++    calls = []
++
++    def calibrate(cpu_ids, *, output):
++        calls.append((cpu_ids, output))
++        Path(output).write_text("{}\n", encoding="utf-8")
++        return SimpleNamespace(cpu_ids=tuple(reversed(cpu_ids)), elapsed_seconds=0.25)
++
++    monkeypatch.setattr(fused_cpp_cpu_moe.tempfile, "gettempdir", lambda: str(tmp_path))
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_AUTO_PROFILE_DIR", None)
++    moe = SimpleNamespace(calibrate_moe_planner_quick=calibrate)
++
++    profile, cpu_ids = fused_cpp_cpu_moe._calibrate_temp_profile(moe, 2, (80, 81))
++    try:
++        assert Path(profile).is_file()
++        assert Path(profile).parent.parent == tmp_path
++        assert cpu_ids == (81, 80)
++        assert calls == [((80, 81), Path(profile))]
++    finally:
++        fused_cpp_cpu_moe._AUTO_PROFILE_DIR.cleanup()
++
++
++def test_fused_cpp_failed_calibration_cleans_temp_profile(monkeypatch, tmp_path: Path):
++    def calibrate(cpu_ids, *, output):
++        raise RuntimeError("probe failed")
++
++    monkeypatch.setattr(fused_cpp_cpu_moe.tempfile, "gettempdir", lambda: str(tmp_path))
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_AUTO_PROFILE_DIR", None)
++    moe = SimpleNamespace(calibrate_moe_planner_quick=calibrate)
++
++    with pytest.raises(RuntimeError, match="probe failed"):
++        fused_cpp_cpu_moe._calibrate_temp_profile(moe, 2, (80, 81))
++    assert not list(tmp_path.glob("vllm-dsv4-moe-rank2-*"))
++
++
++def test_fused_cpp_auto_profile_is_reused(monkeypatch, tmp_path: Path):
++    calls = []
++    profile = str(tmp_path / "rank2.json")
++
++    def calibrate(moe, tp_rank, cpu_ids):
++        calls.append((tp_rank, cpu_ids))
++        return profile, cpu_ids
++
++    monkeypatch.delenv("FUSED_CPP_MOE_PLANNER_PROFILE", raising=False)
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_AUTO_PROFILE", None)
++    monkeypatch.setattr(fused_cpp_cpu_moe, "_calibrate_temp_profile", calibrate)
++
++    assert fused_cpp_cpu_moe._runtime_profile(None, 2, (80, 81)) == (
++        profile,
++        (80, 81),
++    )
++    assert fused_cpp_cpu_moe._runtime_profile(None, 2, (80, 81)) == (
++        profile,
++        (80, 81),
++    )
++    assert calls == [(2, (80, 81))]
++
++
++def test_fused_cpp_explicit_profile_skips_calibration(monkeypatch, tmp_path: Path):
++    profile = tmp_path / "rank2.json"
++    profile.write_text("{}\n", encoding="utf-8")
++    monkeypatch.setenv(
++        "FUSED_CPP_MOE_PLANNER_PROFILE", str(tmp_path / "rank{tp_rank}.json")
++    )
++
++    assert fused_cpp_cpu_moe._runtime_profile(None, 2, (80, 81)) == (
++        str(profile),
++        (80, 81),
++    )
++
++
++def test_fused_cpp_missing_explicit_profile_fails(monkeypatch, tmp_path: Path):
++    monkeypatch.setenv("FUSED_CPP_MOE_PLANNER_PROFILE", str(tmp_path / "missing.json"))
++
++    with pytest.raises(RuntimeError, match="must name an existing rank-local"):
++        fused_cpp_cpu_moe._runtime_profile(None, 2, (80, 81))
++
++
++@pytest.mark.parametrize(
++    "experts_cls",
++    [FusedCppArmExperts, fused_cpp_cpu_moe.FusedCppArmW8A8Experts],
++)
++def test_fused_cpp_auto_calibration_only_selects_deepseek_v4(experts_cls):
++    assert experts_cls._supports_routing_method(
++        RoutingMethodType.DeepseekV4, None, None
++    )
++    assert not experts_cls._supports_routing_method(
++        RoutingMethodType.Default, None, None
++    )
++
++
++def test_block_fp8_conversion_produces_int8_per_channel_and_bf16():
++    source = torch.tensor(
++        [
++            [1.0, -2.0, 3.0, -4.0],
++            [2.0, 1.0, -1.0, -2.0],
++            [4.0, -3.0, 2.0, -1.0],
++        ],
++        dtype=torch.float32,
++    ).to(torch.float8_e4m3fn)
++    block_scales = torch.tensor([[0.5, 2.0], [1.5, 0.25]])
++    expanded = torch.tensor(
++        [
++            [0.5, 0.5, 2.0, 2.0],
++            [0.5, 0.5, 2.0, 2.0],
++            [1.5, 1.5, 0.25, 0.25],
++        ]
++    )
++    dequantized = source.float() * expanded
++
++    int8_weight, int8_scale = convert_block_fp8_weight(
++        source,
++        block_scales,
++        to_int8=True,
++        block_size=(2, 2),
++        rows_per_chunk=2,
++    )
++    assert int8_scale is not None
++    expected_scale = dequantized.abs().amax(dim=1, keepdim=True) / 127
++    expected_int8 = (
++        dequantized.div(expected_scale).round().clamp(-127, 127).to(torch.int8)
++    )
++    torch.testing.assert_close(int8_scale, expected_scale)
++    torch.testing.assert_close(int8_weight, expected_int8)
++
++    bf16_weight, bf16_scale = convert_block_fp8_weight(
++        source,
++        block_scales,
++        to_int8=False,
++        block_size=(2, 2),
++        rows_per_chunk=2,
++    )
++    assert bf16_scale is None
++    torch.testing.assert_close(bf16_weight, dequantized.to(torch.bfloat16))
++
++
++def test_fp8_checkpoint_stream_converts_supported_targets_only():
++    fp8 = torch.tensor([[1.0, -2.0], [3.0, 4.0]]).to(torch.float8_e4m3fn)
++    scale = torch.tensor([[0.5]], dtype=torch.float32)
++    norm = torch.ones(2, dtype=torch.bfloat16)
++    converted = dict(
++        convert_fp8_checkpoint_for_cpu_w8a8(
++            [
++                ("layers.0.attn.wq_b.scale", scale),
++                ("layers.0.attn.wq_b.weight", fp8),
++                ("layers.0.attn.wq_a.weight", fp8),
++                ("layers.0.attn.wq_a.scale", scale),
++                ("layers.0.attn_norm.weight", norm),
++            ],
++            block_size=(2, 2),
++            rows_per_chunk=2,
++        )
++    )
++    assert converted["layers.0.attn.wq_b.weight"].dtype is torch.int8
++    assert converted["layers.0.attn.wq_b.weight_scale"].shape == (2, 1)
++    assert converted["layers.0.attn.wq_a.weight"].dtype is torch.bfloat16
++    assert "layers.0.attn.wq_a.scale" not in converted
++    assert converted["layers.0.attn_norm.weight"] is norm
++
++
++def test_mtp_loader_converts_only_its_fp8_weight_stream():
++    mtp = object.__new__(DeepSeekV4MTP)
++    torch.nn.Module.__init__(mtp)
++    mtp.config = SimpleNamespace(
++        cpu_fp8_to_int8=True,
++        cpu_fp8_source_block_size=(2, 2),
++        cpu_fp8_conversion_rows_per_chunk=2,
++    )
++    fp8 = torch.tensor([[1.0, -2.0], [3.0, 4.0]]).to(torch.float8_e4m3fn)
++    scale = torch.tensor([[0.5]], dtype=torch.float32)
++
++    converted = dict(
++        mtp._prepare_weight_stream(
++            [
++                ("layers.0.attn.wq_b.scale", scale),
++                ("layers.0.attn.wq_b.weight", fp8),
++                ("mtp.0.attn.wq_b.scale", scale),
++                ("mtp.0.attn.wq_b.weight", fp8),
++                ("mtp.0.attn.wq_a.weight", fp8),
++                ("mtp.0.attn.wq_a.scale", scale),
++                ("mtp.0.ffn.experts.3.w2.scale", scale),
++                ("mtp.0.ffn.experts.3.w2.weight", fp8),
++            ],
++            tp_rank=0,
++            tp_size=1,
++        )
++    )
++
++    assert "layers.0.attn.wq_b.weight" not in converted
++    assert converted["mtp.0.attn.wq_b.weight"].dtype is torch.int8
++    assert converted["mtp.0.attn.wq_b.weight_scale"].shape == (2, 1)
++    assert converted["mtp.0.attn.wq_a.weight"].dtype is torch.bfloat16
++    assert "mtp.0.attn.wq_a.scale" not in converted
++    assert converted["mtp.0.ffn.experts.3.w2.weight"].dtype is torch.int8
++    assert converted["mtp.0.ffn.experts.3.w2.weight_scale"].shape == (2, 1)
++
++
++def test_pro_cpu_w8a8_targets_and_ignore_config_cover_even_indexers():
++    assert is_cpu_w8a8_target("layers.0.ffn.experts.383.w2.weight")
++    assert is_cpu_w8a8_target("layers.0.ffn.shared_experts.w3.weight")
++    assert is_cpu_w8a8_target("layers.60.attn.indexer.wq_b.weight")
++    assert not is_cpu_w8a8_target("layers.60.attn.wq_a.weight")
++
++    config = make_cpu_w8a8_quantization_config(61)
++    ignore = config["ignore"]
++    assert isinstance(ignore, list)
++    assert "layers.60.attn.indexer.weights_proj" in ignore
++    assert "layers.60.attn.wq_a" in ignore
++    assert "layers.60.attn.wq_b" not in ignore
++    assert "mtp.0.attn.wq_b" in ignore
++
++
++def test_fp8_checkpoint_stream_slices_column_parallel_before_conversion():
++    source = torch.arange(32, dtype=torch.float32).reshape(8, 4).to(torch.float8_e4m3fn)
++    scale = torch.ones(4, 2, dtype=torch.float32)
++    converted = dict(
++        convert_fp8_checkpoint_for_cpu_w8a8(
++            [
++                ("layers.0.ffn.experts.0.w1.scale", scale),
++                ("layers.0.ffn.experts.0.w1.weight", source),
++            ],
++            block_size=(2, 2),
++            rows_per_chunk=2,
++            tp_rank=2,
++            tp_size=4,
++        )
++    )
++    weight = converted["layers.0.ffn.experts.0.w1.weight"]
++    weight_scale = converted["layers.0.ffn.experts.0.w1.weight_scale"]
++    assert weight.shape == (2, 4)
++    assert weight_scale.shape == (2, 1)
++    assert weight._vllm_tp_pre_sharded
++    assert weight_scale._vllm_tp_pre_sharded
++
++    row_parallel = dict(
++        convert_fp8_checkpoint_for_cpu_w8a8(
++            [
++                ("layers.0.ffn.experts.0.w2.scale", scale),
++                ("layers.0.ffn.experts.0.w2.weight", source),
++            ],
++            block_size=(2, 2),
++            rows_per_chunk=2,
++            tp_rank=2,
++            tp_size=4,
++        )
++    )["layers.0.ffn.experts.0.w2.weight"]
++    assert row_parallel.shape == source.shape
++    assert not getattr(row_parallel, "_vllm_tp_pre_sharded", False)
++
++    replicated_indexer = dict(
++        convert_fp8_checkpoint_for_cpu_w8a8(
++            [
++                ("layers.0.attn.indexer.wq_b.scale", scale),
++                ("layers.0.attn.indexer.wq_b.weight", source),
++            ],
++            block_size=(2, 2),
++            rows_per_chunk=2,
++            tp_rank=2,
++            tp_size=4,
++        )
++    )["layers.0.attn.indexer.wq_b.weight"]
++    assert replicated_indexer.shape == source.shape
++    assert not getattr(replicated_indexer, "_vllm_tp_pre_sharded", False)
++
++
++def test_pre_sharded_linear_and_moe_loaders_do_not_slice_twice(monkeypatch):
++    monkeypatch.setattr(
++        "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0
++    )
++    monkeypatch.setattr(
++        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1
++    )
++    linear = ModelWeightParameter(
++        data=torch.zeros(2, 3),
++        input_dim=1,
++        output_dim=0,
++        weight_loader=lambda _: None,
++    )
++    linear.tp_rank = 3
++    local = torch.arange(6, dtype=torch.float32).reshape(2, 3)
++    local._vllm_tp_pre_sharded = True
++    linear.load_column_parallel_weight(local)
++    torch.testing.assert_close(linear, local)
++
++    merged = ModelWeightParameter(
++        data=torch.zeros(4, 3),
++        input_dim=1,
++        output_dim=0,
++        weight_loader=lambda _: None,
++    )
++    merged.tp_rank = 3
++    merged.load_merged_column_weight(local, shard_offset=2, shard_size=2)
++    torch.testing.assert_close(merged[2:], local)
++    assert torch.count_nonzero(merged[:2]) == 0
++
++    routed = object.__new__(RoutedExperts)
++    routed.moe_config = SimpleNamespace(
++        is_act_and_mul=True,
++        moe_parallel_config=SimpleNamespace(tp_size=4),
++    )
++    destination = torch.zeros(4, 3)
++    routed._load_w13(
++        destination,
++        shard_dim=0,
++        shard_id="w1",
++        loaded_weight=local,
++        tp_rank=3,
++    )
++    torch.testing.assert_close(destination[:2], local)
++    assert torch.count_nonzero(destination[2:]) == 0
++
++
++def _deepseek_v4_model_config():
++    from pathlib import Path
++
++    from vllm.config import ModelConfig
++
++    model_dir = (
++        Path(__file__).resolve().parents[2] / "model_configs" / "DeepSeek-V4-Flash-BF16"
++    )
++    return ModelConfig(
++        model=str(model_dir),
++        skip_tokenizer_init=True,
++        trust_remote_code=True,
++        dtype="bfloat16",
++        max_model_len=4096,
++        enforce_eager=True,
++    )
++
++
++def _apply_cpu_prefix_cache_config(model_config, *, enable_prefix_caching: bool):
++    from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, VllmConfig
++
++    # VllmConfig construction runs the current platform update. Reset the
++    # flags under test, then call the shipped CPU update directly.
++    config = VllmConfig(
++        model_config=model_config,
++        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
++        scheduler_config=SchedulerConfig.default_factory(
++            max_model_len=model_config.max_model_len,
++            max_num_batched_tokens=128,
++            enable_chunked_prefill=True,
++        ),
++        device_config=DeviceConfig(device="cpu"),
++    )
++    config.cache_config.enable_prefix_caching = enable_prefix_caching
++    config.scheduler_config.enable_chunked_prefill = True
++    config.scheduler_config.max_num_batched_tokens = 128
++    CpuPlatform.check_and_update_config(config)
++    return config
++
++
++def test_deepseek_v4_cpu_prefix_caching_stays_enabled():
++    import copy
++
++    model = _deepseek_v4_model_config()
++    assert model.hf_config.model_type == "deepseek_v4"
++    assert model.use_mla is True
++
++    enabled = _apply_cpu_prefix_cache_config(model, enable_prefix_caching=True)
++    assert enabled.cache_config.enable_prefix_caching is True
++    assert enabled.scheduler_config.enable_chunked_prefill is False
++    assert enabled.scheduler_config.max_num_batched_tokens == 4096
++
++    disabled = _apply_cpu_prefix_cache_config(model, enable_prefix_caching=False)
++    assert disabled.cache_config.enable_prefix_caching is False
++    assert disabled.scheduler_config.enable_chunked_prefill is False
++
++    other = copy.copy(model)
++    other.hf_config = copy.copy(model.hf_config)
++    other.hf_text_config = other.hf_config
++    other.hf_config.model_type = "deepseek_v3"
++    assert other.use_mla is True
++    other_mla = _apply_cpu_prefix_cache_config(other, enable_prefix_caching=True)
++    assert other_mla.cache_config.enable_prefix_caching is False
++    assert other_mla.scheduler_config.enable_chunked_prefill is False
++
++
++def test_arm_cpu_int8_moe_accepts_deepseek_v4_routing():
++    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
++    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
++        ArmCPUExpertsInt8,
++    )
++    from vllm.model_executor.layers.quantization.utils.quant_utils import (
++        kInt8DynamicTokenSym,
++        kInt8StaticChannelSym,
++    )
++
++    assert ArmCPUExpertsInt8._supports_routing_method(
++        RoutingMethodType.DeepseekV4,
++        kInt8StaticChannelSym,
++        kInt8DynamicTokenSym,
++    )
++    assert not ArmCPUExpertsInt8._supports_routing_method(
++        RoutingMethodType.Unspecified,
++        kInt8StaticChannelSym,
++        kInt8DynamicTokenSym,
++    )
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("use_fused", [False, True])
++def test_sparse_candidate_chunks_bound_gathers_and_preserve_query_order(
++    dtype: torch.dtype, use_fused: bool
++) -> None:
++    """Long mixed batches retain at most 32 query gathers and keep global slots."""
++    generator = torch.Generator().manual_seed(35)
++    q = torch.randn(65, 2, 8, generator=generator).to(dtype)
++    rows = [
++        torch.randn(1 + token % 5, 8, generator=generator).to(dtype)
++        for token in range(q.shape[0])
++    ]
++    sink = torch.tensor([-0.2, 0.3])
++    scale = 0.5
++    expected = torch.empty_like(q)
++    for token, keys in enumerate(rows):
++        logits = q[token].double() @ keys.double().t() * scale
++        logits = torch.cat((logits, sink.double()[:, None]), dim=-1)
++        probabilities = torch.exp(logits - torch.logsumexp(logits, dim=-1)[:, None])
++        values = torch.cat((keys.double(), torch.zeros(1, 8, dtype=torch.float64)))
++        expected[token] = (probabilities @ values).to(dtype)
++
++    positions = torch.arange(q.shape[0])
++    swa = SimpleNamespace(num_decode_tokens=1)
++    topk = torch.arange(q.shape[0])[:, None]
++    gathered, pending, call_sizes = [], [], []
++
++    def candidate(token, actual_positions, actual_swa, sparse, actual_topk):
++        assert actual_positions is positions and actual_swa is swa
++        assert sparse is None and actual_topk is topk
++        gathered.append(token)
++        pending.append(token)
++        assert len(pending) <= 32
++        return rows[token]
++
++    def fused(query_chunk, key_rows, output_chunk):
++        assert len(key_rows) == len(pending) == query_chunk.shape[0]
++        torch.testing.assert_close(query_chunk, q[pending], rtol=0, atol=0)
++        call_sizes.append(len(key_rows))
++        if use_fused:
++            sparse_mla_reference(query_chunk, key_rows, scale, sink, output_chunk)
++        pending.clear()
++        return use_fused
++
++    layer = SimpleNamespace(
++        _candidate_rows=candidate,
++        _run_fused_sparse=fused,
++        scale=scale,
++        attn_sink=sink,
++    )
++    output = torch.empty_like(q)
++    DeepseekV4CPUAttention._run_sparse_candidates(
++        layer, q, positions, swa, None, topk, output
++    )
++    assert gathered == list(range(q.shape[0]))
++    assert call_sizes == [32, 32, 1]
++    torch.testing.assert_close(output.float(), expected.float(), rtol=1e-5, atol=1e-5)
++
++
++class _RowwiseGate(torch.nn.Module):
++    """Router gate whose rows do not depend on the batch (no GEMM blocking)."""
++
++    def __init__(self, weight: torch.Tensor) -> None:
++        super().__init__()
++        self.weight = weight
++
++    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
++        return (x.float()[:, None, :] * self.weight[None]).sum(-1), None
++
++
++def _router_split_moe(gate, router, tp_size: int) -> DeepseekV4MoE:
++    moe = DeepseekV4MoE.__new__(DeepseekV4MoE)
++    torch.nn.Module.__init__(moe)
++    moe.tp_size = tp_size
++    moe.gate = gate
++    moe.experts = SimpleNamespace(router=router, gate=gate, is_monolithic=False)
++    moe._router_token_split = None
++    return moe
++
++
++@pytest.mark.parametrize("hash_layer", [False, True])
++def test_router_token_split_matches_replicated_routing(monkeypatch, hash_layer):
++    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
++        FusedTopKBiasRouter,
++    )
++    from vllm.models.deepseek_v4.cpu import model as cpu_model
++
++    tp_size, tokens, experts, hidden, top_k = 4, 512, 16, 8, 3
++    generator = torch.Generator().manual_seed(41)
++    x = torch.randn(tokens, hidden, generator=generator).to(torch.bfloat16)
++    gate = _RowwiseGate(torch.randn(experts, hidden, generator=generator))
++    bias = torch.randn(experts, generator=generator) * 0.01
++    input_ids = torch.randint(0, 64, (tokens,), generator=generator)
++    table = torch.randint(
++        0, experts, (64, top_k), generator=generator, dtype=torch.int32
++    )
++
++    def make_router():
++        return FusedTopKBiasRouter(
++            top_k=top_k,
++            global_num_experts=experts,
++            e_score_correction_bias=None if hash_layer else bias,
++            renormalize=True,
++            routed_scaling_factor=1.5,
++            scoring_func="sqrtsoftplus",
++            hash_indices_table=table if hash_layer else None,
++        )
++
++    reference = make_router()
++    logits, _ = gate(x)
++    expected = reference._compute_routing(x, logits, torch.int32, input_ids=input_ids)
++
++    monkeypatch.setenv("VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT", "1")
++    # Pass 1 records what each rank sends; pass 2 returns the concatenation.
++    sent: list[torch.Tensor] = []
++    results = []
++    for gathered in (None, "concat"):
++        for rank in range(tp_size):
++            monkeypatch.setattr(
++                cpu_model, "get_tensor_model_parallel_rank", lambda r=rank: r
++            )
++
++            def all_gather(packed, dim, _rank=rank, _mode=gathered):
++                assert dim == 0
++                if _mode is None:
++                    sent.append(packed.clone())
++                    return packed.repeat(tp_size, 1)
++                return torch.cat(sent, dim=0)
++
++            monkeypatch.setattr(
++                cpu_model, "tensor_model_parallel_all_gather", all_gather
++            )
++            router = make_router()
++            moe = _router_split_moe(gate, router, tp_size)
++            moe._maybe_split_router_tokens()
++            assert moe._router_token_split and moe.experts.gate is None
++            out = router._compute_routing(x, x, torch.int32, input_ids=input_ids)
++            if gathered is not None:
++                results.append(out)
++    assert [packed.shape[0] for packed in sent] == [tokens // tp_size] * tp_size
++    for topk_weights, topk_ids in results:
++        assert torch.equal(topk_weights, expected[0])
++        assert torch.equal(topk_ids, expected[1])
++        assert topk_ids.dtype == expected[1].dtype
++
++
++@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
++def test_router_token_split_packs_ids_bit_exactly(monkeypatch, ids_dtype):
++    from vllm.models.deepseek_v4.cpu import model as cpu_model
++
++    weights = torch.rand(5, 6)
++    ids = torch.tensor([[0, 255, -1, 7, 2**20, 3]] * 5, dtype=ids_dtype)
++    monkeypatch.setattr(
++        cpu_model,
++        "tensor_model_parallel_all_gather",
++        lambda packed, dim: packed.repeat(2, 1),
++    )
++    gathered_weights, gathered_ids = cpu_model._all_gather_routing(weights, ids)
++    assert torch.equal(gathered_weights, weights.repeat(2, 1))
++    assert torch.equal(gathered_ids, ids.repeat(2, 1))
++    assert gathered_ids.dtype == ids_dtype
++
++
++def test_router_token_split_keeps_small_batches_replicated(monkeypatch):
++    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
++        FusedTopKBiasRouter,
++    )
++    from vllm.models.deepseek_v4.cpu import model as cpu_model
++
++    monkeypatch.setenv("VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT", "1")
++    monkeypatch.setattr(cpu_model, "get_tensor_model_parallel_rank", lambda: 1)
++
++    def no_all_gather(packed, dim):
++        raise AssertionError("small batches must not all-gather")
++
++    monkeypatch.setattr(cpu_model, "tensor_model_parallel_all_gather", no_all_gather)
++    gate = _RowwiseGate(torch.randn(16, 8))
++    router = FusedTopKBiasRouter(
++        top_k=3,
++        global_num_experts=16,
++        e_score_correction_bias=torch.zeros(16),
++        scoring_func="sqrtsoftplus",
++    )
++    moe = _router_split_moe(gate, router, 4)
++    moe._maybe_split_router_tokens()
++    for tokens in (1, 6, 4 * 63, 4 * 64 + 2):
++        x = torch.randn(tokens, 8).to(torch.bfloat16)
++        logits, _ = gate(x)
++        expected = FusedTopKBiasRouter(
++            top_k=3,
++            global_num_experts=16,
++            e_score_correction_bias=torch.zeros(16),
++            scoring_func="sqrtsoftplus",
++        )._compute_routing(x, logits, torch.int32)
++        weights, ids = router._compute_routing(x, x, torch.int32)
++        assert torch.equal(weights, expected[0]) and torch.equal(ids, expected[1])
++
++    monkeypatch.setenv("VLLM_CPU_DSV4_ROUTER_TOKEN_SPLIT", "0")
++    disabled = _router_split_moe(
++        gate, FusedTopKBiasRouter(top_k=3, global_num_experts=16), 4
++    )
++    disabled._maybe_split_router_tokens()
++    assert disabled._router_token_split is False and disabled.experts.gate is gate
+diff --git a/tests/utils_/test_numa_utils.py b/tests/utils_/test_numa_utils.py
+index 9f718703a..59b636abb 100644
+--- a/tests/utils_/test_numa_utils.py
++++ b/tests/utils_/test_numa_utils.py
+@@ -1,3 +1,4 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+@@ -7,7 +8,7 @@ from types import SimpleNamespace
+ import pytest
+ 
+ from vllm.config import ParallelConfig
+-from vllm.utils import numa_utils
++from vllm.utils import cpu_resource_utils, numa_utils
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -41,6 +42,7 @@ def _make_config(**parallel_kwargs):
+     parallel_defaults = dict(
+         numa_bind=False,
+         numa_bind_nodes=None,
++        numa_bind_node_groups=None,
+         numa_bind_cpus=None,
+         distributed_executor_backend="mp",
+         data_parallel_backend="mp",
+@@ -59,7 +61,7 @@ def test_get_numactl_args_with_node_binding():
+     vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+     assert (
+         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+-        == "--cpunodebind=1 --membind=1"
++        == "--all --cpunodebind=1 --membind=1"
+     )
+ 
+ 
+@@ -71,7 +73,29 @@ def test_get_numactl_args_with_cpu_binding():
+     )
+     assert (
+         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+-        == "--physcpubind=4-7 --membind=1"
++        == "--all --physcpubind=4-7 --membind=1"
++    )
++
++
++def test_get_numactl_args_with_node_groups():
++    vllm_config = _make_config(
++        numa_bind=True,
++        numa_bind_node_groups=["0,1", "2,3", "4,5", "6,7"],
++        numa_bind_cpus=["0-79", "80-159", "160-239", "240-319"],
++        tensor_parallel_size=4,
++    )
++    for rank in range(4):
++        assert numa_utils._get_numactl_worker_args(
++            vllm_config.parallel_config, local_rank=rank
++        ) == (
++            f"--all --physcpubind={rank * 80}-{rank * 80 + 79} "
++            f"--membind={rank * 2},{rank * 2 + 1}"
++        )
++    assert (
++        numa_utils._get_numactl_enginecore_args(
++            vllm_config.parallel_config, local_rank=0
++        )
++        == "--cpunodebind=0,1,2,3,4,5,6,7 --membind=0,1,2,3,4,5,6,7"
+     )
+ 
+ 
+@@ -209,7 +233,7 @@ def test_get_numactl_args_uses_pct_when_user_did_not_specify_cpus(monkeypatch):
+     vllm_config = _make_config(numa_bind=True, numa_bind_nodes=[0, 1])
+     assert (
+         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+-        == "--physcpubind=0,1,16,17,64,65,80,81 --membind=1"
++        == "--all --physcpubind=0,1,16,17,64,65,80,81 --membind=1"
+     )
+ 
+ 
+@@ -364,7 +388,7 @@ def test_get_numactl_args_user_cpus_override_pct(monkeypatch):
+     )
+     assert (
+         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+-        == "--physcpubind=4-7 --membind=1"
++        == "--all --physcpubind=4-7 --membind=1"
+     )
+ 
+ 
+@@ -378,7 +402,7 @@ def test_get_numactl_args_uses_dp_offset():
+     )
+     assert (
+         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
+-        == "--cpunodebind=1 --membind=1"
++        == "--all --cpunodebind=1 --membind=1"
+     )
+ 
+ 
+@@ -460,6 +484,37 @@ def test_parallel_config_validates_numa_bind_nodes():
+         ParallelConfig(numa_bind_nodes=[0, -1])
+ 
+ 
++@pytest.mark.parametrize("group", ["", "0-1", "0,,1", "-1,0", "a,b"])
++def test_parallel_config_rejects_invalid_numa_bind_node_groups(group):
++    with pytest.raises(ValueError, match="numa_bind_node_groups"):
++        ParallelConfig(numa_bind=True, numa_bind_node_groups=[group])
++
++
++def test_parallel_config_rejects_mixed_numa_node_options():
++    with pytest.raises(ValueError, match="exclusive"):
++        ParallelConfig(
++            numa_bind=True,
++            numa_bind_nodes=[0],
++            numa_bind_node_groups=["0,1"],
++        )
++
++
++def test_memory_node_group_uses_pair_capacity_with_one_cgroup_limit(monkeypatch):
++    node_info = {
++        4: cpu_resource_utils.MemoryNodeInfo(100, 80),
++        5: cpu_resource_utils.MemoryNodeInfo(100, 70),
++    }
++    monkeypatch.setattr(
++        cpu_resource_utils, "get_memory_node_info", node_info.__getitem__
++    )
++    monkeypatch.setattr(
++        cpu_resource_utils, "get_cgroup_memory_limit", lambda: (120, 20)
++    )
++    assert cpu_resource_utils.get_memory_nodes_info([4, 5]) == (
++        cpu_resource_utils.MemoryNodeInfo(120, 100)
++    )
++
++
+ @pytest.mark.parametrize("cpuset", ["", "abc", "1-", "4-1", "1,,2", "1:2"])
+ def test_parallel_config_rejects_invalid_numa_bind_cpus(cpuset):
+     with pytest.raises(ValueError, match="numa_bind_cpus"):
+@@ -486,12 +541,15 @@ def test_configure_subprocess_numa_fallback(monkeypatch):
+ 
+     monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run([]))
+     with numa_utils.configure_subprocess(node_config, local_rank=0):
+-        assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--cpunodebind=0 --membind=0"
++        assert (
++            os.environ[numa_utils._NUMACTL_ARGS_ENV]
++            == "--all --cpunodebind=0 --membind=0"
++        )
+ 
+     membind_fails = _fake_numactl_run(["--membind="])
+     monkeypatch.setattr(numa_utils.subprocess, "run", membind_fails)
+     with numa_utils.configure_subprocess(node_config, local_rank=0):
+-        assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--cpunodebind=0"
++        assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--all --cpunodebind=0"
+ 
+     cpu_config = _make_config(
+         numa_bind=True,
+@@ -499,7 +557,7 @@ def test_configure_subprocess_numa_fallback(monkeypatch):
+         numa_bind_cpus=["0-3"],
+     )
+     with numa_utils.configure_subprocess(cpu_config, local_rank=0):
+-        assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--physcpubind=0-3"
++        assert os.environ[numa_utils._NUMACTL_ARGS_ENV] == "--all --physcpubind=0-3"
+ 
+     before = multiprocessing.spawn.get_executable()
+     monkeypatch.setattr(
+@@ -510,3 +568,14 @@ def test_configure_subprocess_numa_fallback(monkeypatch):
+     with numa_utils.configure_subprocess(node_config, local_rank=0):
+         assert multiprocessing.spawn.get_executable() == before
+         assert numa_utils._NUMACTL_ARGS_ENV not in os.environ
++
++
++def test_node_groups_require_memory_binding(monkeypatch):
++    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/numactl")
++    monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run(["--membind="]))
++    config = _make_config(numa_bind=True, numa_bind_node_groups=["0,1"])
++    with (
++        pytest.raises(RuntimeError, match="requires numactl memory binding"),
++        numa_utils.configure_subprocess(config, local_rank=0),
++    ):
++        pass
+diff --git a/tests/v1/e2e/generation_sampling/generation_prefill_suite.py b/tests/v1/e2e/generation_sampling/generation_prefill_suite.py
+new file mode 100644
+index 000000000..82c23c2fa
+--- /dev/null
++++ b/tests/v1/e2e/generation_sampling/generation_prefill_suite.py
+@@ -0,0 +1,622 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Run exact-token prefill cases sequentially in one vLLM engine."""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import os
++import threading
++import time
++from pathlib import Path
++
++import numpy as np
++import regex as re
++
++from vllm import LLM, SamplingParams, TokensPrompt
++from vllm.config import ProfilerConfig
++from vllm.model_executor.layers.fused_moe.file_route_recorder import (
++    ROUTE_CAPTURE_CONTROL_ENV,
++    ROUTE_CAPTURE_DIR_ENV,
++    write_route_control,
++)
++from vllm.outputs import RequestOutput
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--model", required=True)
++    parser.add_argument("--cases", required=True)
++    parser.add_argument("--output", required=True)
++    parser.add_argument("--tensor-parallel-size", type=int, default=4)
++    parser.add_argument("--max-model-len", type=int, default=2100)
++    parser.add_argument("--max-num-batched-tokens", type=int)
++    parser.add_argument("--block-size", type=int, default=256)
++    parser.add_argument("--gpu-memory-utilization", type=float, default=0.4)
++    parser.add_argument("--kv-cache-memory-bytes", type=int)
++    parser.add_argument("--numa-bind-cpus")
++    parser.add_argument("--numa-bind-nodes")
++    parser.add_argument("--numa-bind-node-groups")
++    parser.add_argument("--expected-prompt-tokens", type=int, default=2048)
++    parser.add_argument("--min-measured-cases", type=int, default=10)
++    parser.add_argument("--request-interval-seconds", type=float, default=0.0)
++    parser.add_argument("--request-cadence-seconds", type=float, default=0.0)
++    parser.add_argument(
++        "--profile-dir",
++        help="Profile all measured requests in one worker trace per TP rank.",
++    )
++    parser.add_argument("--warmup-case-index", type=int, default=0)
++    parser.add_argument(
++        "--repeat-measured-case-index",
++        type=int,
++        help="Measure only this case, repeated --repeat-measured-case-count times.",
++    )
++    parser.add_argument("--repeat-measured-case-count", type=int, default=10)
++    parser.add_argument(
++        "--exclude-warmup-case",
++        action="store_true",
++        help="Do not run the warmup case again as a measured request.",
++    )
++    parser.add_argument("--seed", type=int, default=42)
++    parser.add_argument("--max-tokens", type=int, default=1)
++    parser.add_argument(
++        "--frequency-probe-cpus",
++        help="Pipe-separated CPU-id groups sampled from scaling_cur_freq.",
++    )
++    parser.add_argument("--frequency-probe-interval-seconds", type=float, default=0.05)
++    parser.add_argument(
++        "--thermal-probe-zones",
++        help="Comma-separated thermal zone ids sampled after each request.",
++    )
++    parser.add_argument(
++        "--route-capture-dir",
++        help=(
++            "Capture prompt-token MoE expert IDs as one compressed NPZ per case "
++            "and write aggregate route summaries."
++        ),
++    )
++    return parser.parse_args()
++
++
++def split(value: str | None, separator: str) -> list[str] | None:
++    if value is None:
++        return None
++    return [item.strip() for item in value.split(separator) if item.strip()]
++
++
++def load_cases(path: str, expected_tokens: int) -> list[dict[str, object]]:
++    cases = []
++    with open(path, encoding="utf-8") as f:
++        for line_number, line in enumerate(f, 1):
++            if not line.strip():
++                continue
++            case = json.loads(line)
++            token_ids = case.get("prompt_token_ids")
++            if not isinstance(token_ids, list) or len(token_ids) != expected_tokens:
++                raise ValueError(
++                    f"line {line_number}: expected {expected_tokens} prompt tokens"
++                )
++            cases.append(case)
++    if not cases:
++        raise ValueError("at least one case is required")
++    return cases
++
++
++def build_profiler_config(profile_dir: str) -> ProfilerConfig:
++    profile_path = os.path.abspath(profile_dir)
++    os.makedirs(profile_path, exist_ok=True)
++    return ProfilerConfig(
++        profiler="torch",
++        torch_profiler_dir=profile_path,
++        torch_profiler_with_stack=False,
++        torch_profiler_with_memory=False,
++        torch_profiler_record_shapes=False,
++        torch_profiler_with_flops=False,
++        torch_profiler_use_gzip=False,
++        torch_profiler_dump_cuda_time_total=False,
++        ignore_frontend=True,
++        delay_iterations=0,
++        max_iterations=0,
++        warmup_iterations=0,
++        active_iterations=1,
++        wait_iterations=0,
++    )
++
++
++def route_output_name(
++    phase: str,
++    request_index: int,
++    source_case_index: int,
++    case_id: object,
++) -> str:
++    safe_case_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(case_id))
++    return (
++        f"{phase}_request{request_index:03d}_case{source_case_index:03d}_"
++        f"{safe_case_id}.npz"
++    )
++
++
++def run_with_route_capture(
++    llm: LLM,
++    prompt: TokensPrompt,
++    sampling_params: SamplingParams,
++    *,
++    route_dir: Path | None,
++    control_path: Path | None,
++    phase: str,
++    request_index: int,
++    source_case_index: int,
++    case: dict[str, object],
++) -> tuple[list[RequestOutput], Path | None]:
++    route_path = None
++    if route_dir is not None:
++        assert control_path is not None
++        output_name = route_output_name(
++            phase,
++            request_index,
++            source_case_index,
++            case["case_id"],
++        )
++        route_path = route_dir / output_name
++        route_path.unlink(missing_ok=True)
++        write_route_control(
++            control_path,
++            {
++                "capture_id": f"{phase}:{request_index}:{source_case_index}",
++                "output_file": output_name,
++                "phase": phase,
++                "request_index": request_index,
++                "source_case_index": source_case_index,
++                "case_id": case["case_id"],
++                "title": case["title"],
++                "prompt_token_ids": case["prompt_token_ids"],
++            },
++        )
++    try:
++        outputs = llm.generate([prompt], sampling_params)
++    finally:
++        if control_path is not None:
++            control_path.unlink(missing_ok=True)
++    if route_path is not None and not route_path.is_file():
++        raise RuntimeError(f"expected MoE route capture file {route_path}")
++    return outputs, route_path
++
++
++def summarize_route_captures(
++    route_dir: Path,
++    manifest_rows: list[dict[str, object]],
++    expected_tokens: int,
++) -> dict[str, object]:
++    route_dir.mkdir(parents=True, exist_ok=True)
++    manifest_path = route_dir / "route_manifest.jsonl"
++    counts_by_case = None
++    aggregate_counts = None
++    route_shape = None
++    with manifest_path.open("w", encoding="utf-8") as manifest_file:
++        for row_index, row in enumerate(manifest_rows):
++            route_path = route_dir / str(row["route_file"])
++            with np.load(route_path, allow_pickle=False) as payload:
++                expert_ids = payload["expert_ids"]
++                prompt_token_ids = payload["prompt_token_ids"]
++                shared_expert_ids = payload["shared_expert_ids"]
++            if expert_ids.shape[0] != expected_tokens or expert_ids.ndim != 3:
++                raise ValueError(
++                    f"unexpected expert route shape {expert_ids.shape} in {route_path}"
++                )
++            if prompt_token_ids.shape != (expected_tokens,):
++                raise ValueError(
++                    f"unexpected prompt token shape {prompt_token_ids.shape}"
++                )
++            if route_shape is None:
++                route_shape = expert_ids.shape
++                num_cases = len(manifest_rows)
++                counts_by_case = np.zeros(
++                    (num_cases, route_shape[1], 256), dtype=np.int64
++                )
++                aggregate_counts = np.zeros((route_shape[1], 256), dtype=np.int64)
++            elif expert_ids.shape != route_shape:
++                raise ValueError(
++                    f"route shape changed from {route_shape} to {expert_ids.shape}"
++                )
++            assert counts_by_case is not None
++            assert aggregate_counts is not None
++            if expert_ids.size and (expert_ids.min() < 0 or expert_ids.max() >= 256):
++                raise ValueError(f"invalid expert ID in {route_path}")
++            for layer in range(expert_ids.shape[1]):
++                counts = np.bincount(expert_ids[:, layer, :].reshape(-1), minlength=256)
++                counts_by_case[row_index, layer] = counts
++                aggregate_counts[layer] += counts
++            row["shape"] = list(expert_ids.shape)
++            row["shared_expert_ids"] = shared_expert_ids.tolist()
++            manifest_file.write(
++                json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
++            )
++
++    assert route_shape is not None
++    assert counts_by_case is not None
++    assert aggregate_counts is not None
++    np.save(route_dir / "expert_counts_by_case.npy", counts_by_case)
++    np.save(route_dir / "expert_counts_by_layer.npy", aggregate_counts)
++    with (route_dir / "expert_counts_by_layer.csv").open(
++        "w", encoding="utf-8", newline=""
++    ) as csv_file:
++        writer = csv.writer(csv_file)
++        writer.writerow(("layer", "expert_id", "token_assignments"))
++        for layer, layer_counts in enumerate(aggregate_counts):
++            for expert_id, count in enumerate(layer_counts):
++                writer.writerow((layer, expert_id, int(count)))
++
++    assignments_per_layer = route_shape[0] * route_shape[2] * len(manifest_rows)
++    summary = {
++        "schema_version": 1,
++        "case_count": len(manifest_rows),
++        "route_shape_per_case": list(route_shape),
++        "routed_expert_count": 256,
++        "shared_expert_ids": manifest_rows[0]["shared_expert_ids"],
++        "assignments_per_layer": assignments_per_layer,
++        "all_layers_complete": bool(
++            np.all(aggregate_counts.sum(axis=1) == assignments_per_layer)
++        ),
++        "top_experts_by_layer": [
++            [
++                {"expert_id": int(expert_id), "count": int(layer_counts[expert_id])}
++                for expert_id in np.argsort(layer_counts)[-10:][::-1]
++            ]
++            for layer_counts in aggregate_counts
++        ],
++        "manifest": str(manifest_path),
++    }
++    with (route_dir / "route_summary.json").open("w", encoding="utf-8") as file:
++        json.dump(summary, file, ensure_ascii=False, indent=2, sort_keys=True)
++        file.write("\n")
++    return {
++        "case_count": summary["case_count"],
++        "route_shape_per_case": summary["route_shape_per_case"],
++        "assignments_per_layer": summary["assignments_per_layer"],
++        "all_layers_complete": summary["all_layers_complete"],
++        "summary_file": str(route_dir / "route_summary.json"),
++    }
++
++
++def probe_cpu_frequencies(
++    cpu_groups: list[list[int]],
++    interval_s: float,
++    stop: threading.Event,
++    samples: list[list[float]],
++) -> None:
++    paths = [
++        [
++            Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
++            for cpu in group
++        ]
++        for group in cpu_groups
++    ]
++    while not stop.is_set():
++        group_means = []
++        for group_paths in paths:
++            values = [float(path.read_text().strip()) / 1000 for path in group_paths]
++            group_means.append(float(np.mean(values)))
++        samples.append(group_means)
++        stop.wait(interval_s)
++
++
++def main() -> None:
++    args = parse_args()
++    cases = load_cases(args.cases, args.expected_prompt_tokens)
++    if not 0 <= args.warmup_case_index < len(cases):
++        raise ValueError("--warmup-case-index is out of range")
++    if args.max_tokens <= 0:
++        raise ValueError("--max-tokens must be positive")
++
++    rank_cpus = split(args.numa_bind_cpus, "|")
++    rank_nodes_text = split(args.numa_bind_nodes, ",")
++    rank_nodes = [int(node) for node in rank_nodes_text] if rank_nodes_text else None
++    rank_node_groups = split(args.numa_bind_node_groups, "|")
++    llm_kwargs: dict[str, object] = {
++        "model": args.model,
++        "seed": args.seed,
++        "max_model_len": args.max_model_len,
++        "tensor_parallel_size": args.tensor_parallel_size,
++        "enforce_eager": True,
++        "trust_remote_code": True,
++        "generation_config": "vllm",
++        "enable_chunked_prefill": False,
++        "enable_prefix_caching": False,
++        "block_size": args.block_size,
++        "gpu_memory_utilization": args.gpu_memory_utilization,
++    }
++    if rank_cpus is not None or rank_nodes is not None or rank_node_groups is not None:
++        if rank_cpus is None or (rank_nodes is None) == (rank_node_groups is None):
++            raise ValueError("NUMA CPUs require exactly one node binding option")
++        if len(rank_cpus) != args.tensor_parallel_size:
++            raise ValueError("one NUMA CPU list is required per TP rank")
++        selected_nodes = rank_nodes if rank_nodes is not None else rank_node_groups
++        if len(selected_nodes) != args.tensor_parallel_size:
++            raise ValueError("one NUMA node binding is required per TP rank")
++        llm_kwargs.update(
++            numa_bind=True,
++            numa_bind_cpus=rank_cpus,
++        )
++        if rank_nodes is not None:
++            llm_kwargs["numa_bind_nodes"] = rank_nodes
++        else:
++            llm_kwargs["numa_bind_node_groups"] = rank_node_groups
++    if args.kv_cache_memory_bytes is not None:
++        llm_kwargs["kv_cache_memory_bytes"] = args.kv_cache_memory_bytes
++    if args.max_num_batched_tokens is not None:
++        llm_kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
++    if args.profile_dir:
++        llm_kwargs["profiler_config"] = build_profiler_config(args.profile_dir)
++
++    route_dir = (
++        Path(args.route_capture_dir).resolve() if args.route_capture_dir else None
++    )
++    control_path = route_dir / "capture_control.json" if route_dir else None
++    if route_dir is not None:
++        route_dir.mkdir(parents=True, exist_ok=True)
++        assert control_path is not None
++        control_path.unlink(missing_ok=True)
++        os.environ[ROUTE_CAPTURE_DIR_ENV] = str(route_dir)
++        os.environ[ROUTE_CAPTURE_CONTROL_ENV] = str(control_path)
++
++    print(f"model={args.model}")
++    print(f"cases={len(cases)} x {args.expected_prompt_tokens} tokens")
++    profile_status = (
++        "enabled:" + os.path.abspath(args.profile_dir)
++        if args.profile_dir
++        else "disabled"
++    )
++    print(f"profile={profile_status}")
++    print(f"route_capture={route_dir if route_dir is not None else 'disabled'}")
++    llm = LLM(**llm_kwargs)
++    sampling_params = SamplingParams(
++        temperature=0,
++        max_tokens=args.max_tokens,
++        ignore_eos=True,
++        repetition_penalty=1.1,
++        seed=args.seed,
++    )
++
++    warmup = cases[args.warmup_case_index]
++    warmup_start = time.perf_counter_ns()
++    _, warmup_route_path = run_with_route_capture(
++        llm,
++        TokensPrompt(prompt_token_ids=warmup["prompt_token_ids"]),
++        sampling_params,
++        route_dir=route_dir,
++        control_path=control_path,
++        phase="warmup",
++        request_index=0,
++        source_case_index=args.warmup_case_index,
++        case=warmup,
++    )
++    warmup_s = (time.perf_counter_ns() - warmup_start) / 1e9
++    print(f"warmup case={warmup['case_id']} duration_s={warmup_s:.6f} excluded=true")
++    if args.request_interval_seconds < 0 or args.request_cadence_seconds < 0:
++        raise ValueError("request interval and cadence must be non-negative")
++    if args.request_interval_seconds and args.request_cadence_seconds:
++        raise ValueError("request interval and cadence are mutually exclusive")
++
++    if args.repeat_measured_case_index is not None:
++        if not 0 <= args.repeat_measured_case_index < len(cases):
++            raise ValueError("--repeat-measured-case-index is out of range")
++        if args.repeat_measured_case_count <= 0:
++            raise ValueError("--repeat-measured-case-count must be positive")
++        measurement_cases = [
++            (args.repeat_measured_case_index, cases[args.repeat_measured_case_index])
++            for _ in range(args.repeat_measured_case_count)
++        ]
++    else:
++        measurement_cases = [
++            (index, case)
++            for index, case in enumerate(cases)
++            if not args.exclude_warmup_case or index != args.warmup_case_index
++        ]
++    if len(measurement_cases) < args.min_measured_cases:
++        raise ValueError(
++            f"at least {args.min_measured_cases} measured cases are required, "
++            f"got {len(measurement_cases)}"
++        )
++
++    output = Path(args.output)
++    output.parent.mkdir(parents=True, exist_ok=True)
++    durations = []
++    request_starts_ns: list[int] = []
++    previous_start_ns = warmup_start
++    route_manifest_rows: list[dict[str, object]] = []
++    if warmup_route_path is not None:
++        route_manifest_rows.append(
++            {
++                "phase": "warmup",
++                "request_index": 0,
++                "source_case_index": args.warmup_case_index,
++                "case_id": warmup["case_id"],
++                "title": warmup["title"],
++                "route_file": warmup_route_path.name,
++            }
++        )
++    frequency_cpu_groups = None
++    if args.frequency_probe_cpus:
++        frequency_cpu_groups = [
++            [int(cpu) for cpu in group.split(",")]
++            for group in args.frequency_probe_cpus.split("|")
++        ]
++        if args.frequency_probe_interval_seconds <= 0:
++            raise ValueError("--frequency-probe-interval-seconds must be positive")
++    thermal_zones = (
++        [int(zone) for zone in args.thermal_probe_zones.split(",")]
++        if args.thermal_probe_zones
++        else None
++    )
++    if args.profile_dir:
++        llm.start_profile()
++    try:
++        with output.open("w", encoding="utf-8") as f:
++            for index, (source_case_index, case) in enumerate(measurement_cases):
++                if args.request_cadence_seconds:
++                    deadline_ns = previous_start_ns + round(
++                        args.request_cadence_seconds * 1e9
++                    )
++                    delay_s = (deadline_ns - time.perf_counter_ns()) / 1e9
++                    if delay_s > 0:
++                        time.sleep(delay_s)
++                elif args.request_interval_seconds:
++                    time.sleep(args.request_interval_seconds)
++                frequency_samples: list[list[float]] = []
++                frequency_stop = threading.Event()
++                frequency_thread = None
++                if frequency_cpu_groups is not None:
++                    frequency_thread = threading.Thread(
++                        target=probe_cpu_frequencies,
++                        args=(
++                            frequency_cpu_groups,
++                            args.frequency_probe_interval_seconds,
++                            frequency_stop,
++                            frequency_samples,
++                        ),
++                        daemon=True,
++                    )
++                    frequency_thread.start()
++                start_ns = time.perf_counter_ns()
++                previous_start_ns = start_ns
++                request_starts_ns.append(start_ns)
++                outputs, route_path = run_with_route_capture(
++                    llm,
++                    TokensPrompt(prompt_token_ids=case["prompt_token_ids"]),
++                    sampling_params,
++                    route_dir=route_dir,
++                    control_path=control_path,
++                    phase="measured",
++                    request_index=index,
++                    source_case_index=source_case_index,
++                    case=case,
++                )
++                end_ns = time.perf_counter_ns()
++                if frequency_thread is not None:
++                    frequency_stop.set()
++                    frequency_thread.join()
++                duration_s = (end_ns - start_ns) / 1e9
++                durations.append(duration_s)
++                completion = outputs[0].outputs[0]
++                generated_token_ids = list(completion.token_ids)
++                generated_tokens = len(generated_token_ids)
++                row = {
++                    "request_index": index,
++                    "case_id": case["case_id"],
++                    "title": case["title"],
++                    "prompt_tokens": len(case["prompt_token_ids"]),
++                    "generated_tokens": generated_tokens,
++                    "generated_token_ids": generated_token_ids,
++                    "generated_text": completion.text,
++                    "duration_s": duration_s,
++                    "request_start_ns": start_ns,
++                    "input_tokens_per_s": len(case["prompt_token_ids"]) / duration_s,
++                }
++                if route_path is not None:
++                    row["route_capture_file"] = route_path.name
++                    route_manifest_rows.append(
++                        {
++                            "phase": "measured",
++                            "request_index": index,
++                            "source_case_index": source_case_index,
++                            "case_id": case["case_id"],
++                            "title": case["title"],
++                            "route_file": route_path.name,
++                        }
++                    )
++                if frequency_samples:
++                    frequency_array = np.asarray(frequency_samples)
++                    row["frequency_mhz"] = [
++                        {
++                            "mean": float(np.mean(frequency_array[:, group_index])),
++                            "min": float(np.min(frequency_array[:, group_index])),
++                            "max": float(np.max(frequency_array[:, group_index])),
++                        }
++                        for group_index in range(frequency_array.shape[1])
++                    ]
++                if thermal_zones is not None:
++                    row["thermal_c"] = [
++                        float(
++                            Path(
++                                f"/sys/class/thermal/thermal_zone{zone}/temp"
++                            ).read_text()
++                        )
++                        / 1000
++                        for zone in thermal_zones
++                    ]
++                f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
++                f.flush()
++                print(
++                    f"request={index} case={case['case_id']} title={case['title']} "
++                    f"duration_s={duration_s:.6f}"
++                )
++                if frequency_samples:
++                    means = ",".join(
++                        f"group{group_index}={values['mean']:.1f}MHz"
++                        for group_index, values in enumerate(row["frequency_mhz"])
++                    )
++                    print(f"frequency request={index} {means}")
++                if thermal_zones is not None:
++                    temperatures = ",".join(
++                        f"zone{zone}={temperature:.1f}C"
++                        for zone, temperature in zip(
++                            thermal_zones, row["thermal_c"], strict=True
++                        )
++                    )
++                    print(f"thermal request={index} {temperatures}")
++    finally:
++        if args.profile_dir:
++            llm.stop_profile()
++
++    route_summary = None
++    if route_dir is not None:
++        route_summary = summarize_route_captures(
++            route_dir,
++            route_manifest_rows,
++            args.expected_prompt_tokens,
++        )
++
++    summary = {
++        "schema_version": 1,
++        "model": args.model,
++        "cases_file": os.path.abspath(args.cases),
++        "sample_count": len(durations),
++        "prompt_tokens_per_case": args.expected_prompt_tokens,
++        "max_tokens": args.max_tokens,
++        "warmup_case_id": warmup["case_id"],
++        "warmup_duration_s": warmup_s,
++        "warmup_excluded": True,
++        "request_interval_seconds": args.request_interval_seconds,
++        "request_cadence_seconds": args.request_cadence_seconds,
++        "observed_request_start_intervals_s": [
++            (later - earlier) / 1e9
++            for earlier, later in zip(
++                request_starts_ns, request_starts_ns[1:], strict=False
++            )
++        ],
++        "profile_dir": os.path.abspath(args.profile_dir) if args.profile_dir else None,
++        "route_capture_dir": str(route_dir) if route_dir is not None else None,
++        "route_capture_summary": route_summary,
++        "avg_duration_s": float(np.mean(durations)),
++        "p95_duration_s": float(np.percentile(durations, 95, method="linear")),
++        "min_duration_s": float(np.min(durations)),
++        "max_duration_s": float(np.max(durations)),
++        "avg_input_tokens_per_s": float(
++            args.expected_prompt_tokens / np.mean(durations)
++        ),
++        "p95_method": "numpy linear interpolation",
++    }
++    summary_path = output.with_suffix(output.suffix + ".summary.json")
++    with summary_path.open("w", encoding="utf-8") as f:
++        json.dump(summary, f, ensure_ascii=False, indent=2, sort_keys=True)
++        f.write("\n")
++    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/v1/e2e/generation_sampling/inspect_moe_routes.py b/tests/v1/e2e/generation_sampling/inspect_moe_routes.py
+new file mode 100644
+index 000000000..f316d7a65
+--- /dev/null
++++ b/tests/v1/e2e/generation_sampling/inspect_moe_routes.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Inspect per-token MoE expert IDs captured by generation_prefill_suite.py."""
++
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--route-dir", required=True)
++    parser.add_argument("--case-id", required=True)
++    parser.add_argument("--layer", type=int, required=True)
++    parser.add_argument("--token-position", type=int)
++    parser.add_argument("--output")
++    return parser.parse_args()
++
++
++def load_manifest(route_dir: Path, case_id: str) -> dict[str, object]:
++    matches = []
++    with (route_dir / "route_manifest.jsonl").open(encoding="utf-8") as file:
++        for line in file:
++            row = json.loads(line)
++            if str(row["case_id"]) == case_id:
++                matches.append(row)
++    if not matches:
++        raise ValueError(f"case {case_id!r} is not present in the route manifest")
++    measured = [row for row in matches if row["phase"] == "measured"]
++    return measured[0] if measured else matches[0]
++
++
++def main() -> None:
++    args = parse_args()
++    route_dir = Path(args.route_dir)
++    manifest = load_manifest(route_dir, args.case_id)
++    route_path = route_dir / str(manifest["route_file"])
++    with np.load(route_path, allow_pickle=False) as payload:
++        expert_ids = payload["expert_ids"]
++        prompt_token_ids = payload["prompt_token_ids"]
++        shared_expert_ids = payload["shared_expert_ids"].tolist()
++    if not 0 <= args.layer < expert_ids.shape[1]:
++        raise ValueError(f"layer must be in [0, {expert_ids.shape[1]})")
++    positions = (
++        [args.token_position]
++        if args.token_position is not None
++        else range(expert_ids.shape[0])
++    )
++    output_path = Path(args.output) if args.output else None
++    output_file = output_path.open("w", encoding="utf-8") if output_path else None
++    try:
++        for position in positions:
++            if not 0 <= position < expert_ids.shape[0]:
++                raise ValueError(
++                    f"token position must be in [0, {expert_ids.shape[0]})"
++                )
++            row = {
++                "case_id": args.case_id,
++                "layer": args.layer,
++                "token_position": position,
++                "token_id": int(prompt_token_ids[position]),
++                "routed_expert_ids": expert_ids[position, args.layer].tolist(),
++                "shared_expert_ids": shared_expert_ids,
++            }
++            text = json.dumps(row, ensure_ascii=False, sort_keys=True)
++            if output_file is None:
++                print(text)
++            else:
++                output_file.write(text + "\n")
++    finally:
++        if output_file is not None:
++            output_file.close()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/v1/e2e/generation_sampling/prompts/long_zh_2048.txt b/tests/v1/e2e/generation_sampling/prompts/long_zh_2048.txt
+new file mode 100644
+index 000000000..43b2ed961
+--- /dev/null
++++ b/tests/v1/e2e/generation_sampling/prompts/long_zh_2048.txt
+@@ -0,0 +1,41 @@
++清晨七点半，青石路两侧的早餐摊已经支起了蒸笼。雨后的路面还带着潮气，骑车上班的人从临时围挡旁绕过，几名社区工作人员站在路口维持秩序。这个片区建成时间较早，楼栋密度高，老人多，商铺多，停车和排水问题也多。去年冬天，街道把它列入城市更新试点，但真正启动前，大家最担心的不是工程能不能开工，而是改造会不会打乱原有生活。
++
++上午九点，居民议事厅坐满了人。物业经理先把最近一轮入户走访结果投到屏幕上：八成住户支持更换老旧管线，六成住户希望补足夜间照明，赞成增加非机动车棚的人最多，但对机动车位调整意见分歧明显。一楼商户担心围挡影响客流，三楼以上住户更关心电梯加装的费用和后期维护。街道干部没有急着表态，只把几类意见按楼栋、年龄和出行习惯分开记录，准备下午再和设计单位核对。
++
++设计单位带来的第一版方案看上去很完整：主路重新铺装，雨污管线分流，楼道线路整理，公共区域增加摄像头和照明，靠近学校的一侧设置慢行通道。可居民代表翻到施工时间表时，很快发现问题。四号楼和五号楼之间的通道是老人去菜市场最近的路，如果连续封闭两周，很多人只能绕到大路上；幼儿园门口如果同时施工，早晚高峰会更拥堵。施工方承认，图纸上只考虑了设备进场路线，没有把居民日常路线标得足够细。
++
++中午休息时，几名志愿者拿着纸质地图在小区里走了一圈。地图上被红笔圈出的地方，比会议室里讨论的还多。西门台阶下雨天容易积水，东门快递柜前常有三轮车停靠，二号楼后面的绿化带虽然面积不大，却是许多老人晒太阳的地方。一个住在这里二十多年的退休教师说，改造不是把小区刷得更新，而是要让人走得顺、坐得住、晚上回家心里踏实。
++
++下午的协调会因此改了方向。设计师把施工分成更小的单元，先做地下管线，再做路面恢复；临时通行线不再只画一条，而是按早高峰、晚高峰和周末集市分别安排。物业承诺每天傍晚在业主群更新第二天的封闭区域，并在楼门口贴纸质通知。对不会使用智能手机的老人，网格员负责上门说明。至于噪音较大的切割和破拆，施工方同意避开午休和晚间时段，特殊情况提前一天报备。
++
++争议最大的仍是停车。原先小区里很多车位是多年自然形成的，有些车停在消防通道边，有些压着树池和井盖。要彻底规范，就意味着一部分车主短期内要把车停到外部共享停车场。车主代表提出，希望街道能协调月租优惠，并把夜间回场路线说明清楚。交警和城管也参加了讨论，他们建议先做一个月试运行，不急着划死所有车位，等真实流量出来后再调整。
++
++傍晚六点，第一天会议结束。没有人觉得所有问题都解决了，但很多人承认，方案比上午更像这个小区自己的方案。楼栋长把修改后的时间表带回去征求意见，商户代表约好第二天单独讨论门前围挡，学校老师则提醒施工队注意孩子放学时的视线盲区。社区书记在记录本最后写下几句话：能今天确认的今天确认，不能确认的列出责任人和截止日期；不要让居民只在开工通知上看到结果。
++
++接下来一周，工作人员继续补充细节。维修基金怎么使用，电梯加装如何表决，雨棚样式是否统一，垃圾临时投放点放在哪里，每一个问题都不大，却都牵动具体的人。有人希望快一点，有人担心快了会粗糙。街道最后把进度表分成三栏：已经确定、仍需协商、暂不实施。这样一来，居民知道哪些事情会马上发生，哪些事情还可以继续提意见，也减少了很多误解。
++
++试点工程真正开工那天，现场并不热闹。围挡外贴着简明的路线图，路口摆了防滑垫，志愿者提醒骑车人减速。几位老人站在楼下看了一会儿，说这次通知比以前清楚。也有人仍然抱怨工期太长、停车不方便，但愿意把问题发到专门的反馈群里。一个城市更新项目的成败，往往不只在竣工照片里，也在这些琐碎的沟通里：门能不能进，路能不能走，意见有没有回音，临时的不方便是否换来长期的安心。
++
++工程推进到第三周时，最早开挖的管沟开始回填。居民对施工的紧张感慢慢下降，新的问题却接着出现。因为雨季提前到来，几处临时排水口需要加固；小区西侧的水果店反映，送货车每天清晨进不来，货物只能停在大路边再用手推车转运。街道把这些情况写进周例会纪要，没有简单地要求商户克服，而是协调施工方把材料堆放点后移三米，并给两家临街店铺留出固定卸货窗口。
++
++这些调整并不显眼，却影响着居民对工程的信任。过去一些项目容易出现这样的情况：会开得很认真，开工后却很少反馈，居民只能在噪音和尘土里猜测进度。这次社区尝试把进度写得更细，哪一段管线完成，哪一处路面还要养护，哪天会短暂停水，哪天恢复通行，都用同一张表公布。表格不复杂，颜色也不花哨，但楼下公告栏前经常有人停下来看一眼，物业群里的重复询问明显少了。
++
++有一次，施工队在整理弱电箱时发现几条旧线路没有登记，继续施工可能影响整栋楼网络。按照原计划，这个位置应该当天封板。项目经理临时叫停，联系运营商到场确认。等待期间，居民代表有些着急，担心工期又要拖延。后来运营商查明其中两条线路已经废弃，剩下的需要迁改，施工队只延后了半天。当天晚上，社区把原因和处理结果写进日报，虽然不是大事，却让不少人觉得项目没有糊弄。
++
++到月底，第一批完成改造的路段开放试走。孩子放学后从新铺的步道经过，几位老人坐在临时长椅上聊天，保洁员推着清运车试了一遍坡道。有人提出路灯色温偏冷，有人觉得雨水篦子边缘还要再打磨，物业把意见逐条拍照上传。设计师第二天来到现场，承认部分细节在图纸上不容易看出来，只有真正走一遍才知道。于是路灯换成柔和一点的型号，坡道口又补了一块防滑垫。
++
++这类基层工程很难用一句话评价。它不像新建项目那样从空地开始，而是在已经形成的生活秩序里一点点调整。每一项改动都会碰到原来的习惯、利益和记忆。有人怀念老树下的石凳，有人盼着早点清走乱停的车辆；有人希望小区安静，有人希望商铺生意不要受影响。好的改造不是让所有意见同时满足，而是把必须解决的问题排在前面，把暂时不能解决的理由说清楚，并让居民看到下一次讨论仍然有效。
++
++第二次居民代表会安排在周六下午。会议没有设置主席台，几张长桌拼在一起，设计图、费用估算和施工照片摊在桌面上。街道先公布了上一轮意见的处理情况：关于电梯加装，先由意愿最集中的三栋楼启动评估；关于快递柜位置，暂时不迁到主入口，而是把周边乱停的三轮车纳入管理；关于绿化带，保留原有香樟树，补种耐阴灌木，并把破损石凳换成带靠背的长椅。每项后面都写着理由，有些是采纳，有些是部分采纳，也有少数暂缓。
++
++一位年轻业主提到，自己平时早出晚归，很少参加线下会议，但并不代表没有意见。他建议把重要节点做成一页式说明，发到楼栋群里，别让大家在长文件里找重点。这个建议很快被接受。第二天，社区把“本周施工影响”“需要居民配合”“仍在征求意见”三块内容做成简表，贴在电梯口，也发给网格员。后来统计发现，简表发布后，反馈集中度更高，抱怨虽然没有消失，但很多问题能直接指向具体位置和具体时段。
++
++工程中期评估时，区里的工作人员来现场查看。他们原本更关注进度、资金和安全台账，走了一圈后却把居民参与过程也写进记录。因为同样的预算和工期，执行方式不同，效果会差很多。一个入口多留半米，老人推车就方便；一个通知提前一天，商户就能安排备货；一个争议点没有回避，后面返工的概率就会降低。项目负责人说，这些并不增加多少工程量，但需要各方愿意把现场经验带回会议桌，而不是只按图纸推进。
++
++一个月后，小区的变化逐渐看得见。夜间主路亮了，楼道里杂乱的线缆少了，雨后积水退得更快。仍有一些遗留问题，比如外部停车场价格还要继续谈，个别楼栋对电梯费用分摊没有达成一致，临时垃圾点也需要再换位置。社区没有把这些问题包装成已经解决，而是继续列在公开表格里。居民对结果的评价并不完全一致，但多数人承认，这次改造至少让大家知道事情为什么这样做、下一步谁来做、做不好可以找谁。
++
++入冬前，最后一批路面完成养护，社区把前后照片贴在议事厅门口。有人专门去看自己提过意见的角落，发现排水沟盖板确实换了，楼门口的坡道也缓了一些。项目没有变成轰轰烈烈的样板故事，却留下了一套可继续使用的办法：先听真实路线，再排施工顺序；先解释限制条件，再讨论选择；先把小问题记下来，再决定是否进入下一轮改造。
++
++后续维护也被写进清单，包含照明巡检、井盖复查、树木修剪和停车协调，避免工程结束后问题重新回到无人负责的状态。
++
++这些记录后来成为下一年社区治理计划的起点，也让居民更愿意继续参加讨论。
