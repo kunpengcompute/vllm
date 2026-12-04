@@ -1,0 +1,4315 @@
+diff --git a/docs/design/compact_greedy_token_graph.md b/docs/design/compact_greedy_token_graph.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8924d90127906034c472626f63aa2961d09249be
+--- /dev/null
++++ b/docs/design/compact_greedy_token_graph.md
+@@ -0,0 +1,131 @@
++# compact 和独立输出头小图：分别省掉哪部分工作
++
++## 本次范围
++
++本次继续现有 PR !8，按用户决定撤销 positions 优化，保留 compact greedy 和独立输出头小图。两项默认关闭，可分别验证；小图依赖 compact 准入。位置、序列长度和 KV 地址继续由原输入准备路径处理。
++
++输出头方案承接 !6，两个 PR 存在重叠代码。这些输出头实现不重复认领为本轮新增成果，合入时应按最终提交范围处理重叠。本次源码身份与验证结果以本轮实际记录为准。
++
++- **compact：少传数据。** 普通 greedy 最后只需要一个 token；各 rank 先选候选，再交换候选分数和 token ID，避免汇集整份词表分数。
++- **独立小图：少下发指令。** 冷阶段捕获完整输出头计算，运行时按实际行数回放。`all_admitted` 在合同满足时可独立于本步主干是否命中图。
++
++输出头小图在模型前向之后运行，覆盖从 hidden states 到 token ID 的计算。
++
++## 改前与改后
++
++| 优化点 | AS-IS | TO-BE |
++| --- | --- | --- |
++| compact greedy | 每 rank 计算本地 logits，TP 汇集完整词表，裁去 padding，执行原 soft-cap/scale 和通用 Sampler。 | 复用现有 `LogitsProcessor.get_top_tokens`，在本地应用必要处理并求候选，只汇集各 rank 的候选分数和 token ID，再选全局 token。严格限制请求和输出头能力，保持最终 greedy 结果。 |
++| 独立输出头小图 | 主干图之后，输出头的 GEMM、局部选择和 TP 操作仍逐步下发；主干 mixed 步可能没有图。 | 冷阶段捕获完整 hidden-to-token callable；按精确行数复制输入、回放、克隆输出。`all_admitted` 在合同通过时可独立于本步主干是否命中图。 |
++
++```mermaid
++flowchart TD
++    H[原路径准备输入与主干输出 sample hidden] --> B{冷绑定支持 compact?}
++    B -->|否| F[原完整 logits + Sampler，执行一次]
++    B -->|是| L[共享 SchedulerOutput 与生命周期缓存决定请求准入]
++    L --> A{共享请求均支持?}
++    A -->|否| F
++    A -->|是| V{本地 hidden 与 metadata 合同仍满足?}
++    V -->|否| E[抛错，由 worker/executor 终止；不回退重算]
++    V -->|是| K{小图合同、scope、精确 key 均满足?}
++    K -->|否| C[直接调用完整 compact 输出头]
++    K -->|是| R[输入 copy → graph replay → 输出 clone]
++    C --> T[一维 int64 token IDs]
++    R --> T
++    T --> O[原异步消费、discard 和记账]
++    F --> O
++```
++
++compact 可单独启用。图不支持或未命中时仍可直接执行 compact；不会把任意请求改成 greedy。
++
++## 按能力接入，不按模型名接入
++
++`resolve_output_head` 在初始化或安全重载时完成两层检查，热路径使用已绑定的 callable。
++
++1. **证明完整调用。** 检查实际 `compute_logits` 的受限源码与当前活动 code，识别静态 processor/head/bias 属性路径。支持原样继承和有限纯委托；字段不要求叫 `lm_head`，也不检查模型名称。无法取到源码、动态属性、未知分支、装饰器或额外变换时拒绝自动接入。
++2. **检查公共算子能力。** `StandardOutputHeadAdapter` 检查真实 `LogitsProcessor`、输出头 GEMM 实现、Tensor 派发和 TP 分片元数据。方法/code/defaults 替换、活动 hooks 或未知实现均保守回退。模型主体量化不等于量化输出头自动支持。
++
++新模型若完整输出头符合已知公共能力，可直接自动准入；不承诺所有架构自动支持。norm、mask、ID 重映射等特殊完整头可以通过公共 `register_output_head_adapter` 显式接入，adapter 必须保留全部语义，无须修改模型类。
++
++| 公共接口 | 含义 |
++| --- | --- |
++| `compute_logits(hidden)` | 保留模型完整最终 logits/None 语义，作为参照。 |
++| `supports_compact_greedy()` | 声明当前输出头及存储是否支持 compact。 |
++| `output_head_contract()` | 非空、有限 JSON tuple，用于冷阶段 TP 合同协商。 |
++| `compute_greedy_token_ids(hidden)` | 完整 hidden-to-token 计算，包括该头必要的 norm/bias/映射和平局顺序。 |
++| `get_compact_greedy_cudagraph_input(hidden)` | 单 Tensor 图输入模板；返回 None 只拒绝图。 |
++| 可选 `compact_greedy_cudagraph_contract()` | 声明 sample hidden 加冻结的 head/TP 状态构成跨阶段完整输入。 |
++
++自动证明及实现检查属于冷阶段，不在每 token 上重新解析源码。运行中仍复核请求 metadata 和普通 Tensor 类型。模型原 `compute_logits` 的返回接口不变。
++
++## 正确性与运行边界
++
++- **请求准入：** 仅严格 greedy；请求 logprobs、penalty、grammar、自定义 token 修改等不支持特性时执行原路径。LoRA、spec、pooling、ubatching、weight transfer 等组合不扩大支持范围。
++- **数学：** 复用原 helper，不新增 kernel；标准头检查 padding、连续 TP 分片、有限正 scale/soft-cap 和已知 unquantized GEMM。FP16/BF16/FP32 按实际能力检查。沿用 helper 的最小全局 token ID 平局顺序；float32 ID 打包要求词表小于 `2**24`。
++- **TP 分支一致：** 冷态一次协商输出头、执行配置和 processor 合同；只接受已知 `LogitsProcessors` 容器及三个内置 processor 的确切类型和字段结构，自定义、子类、未知 schema 或 thinking-budget holder 保守关闭 compact。请求准入由广播的 `scheduled_new_reqs` 缓存，`finished_req_ids` 清理；streaming 替换及同 ID 重用重新判定，暂停/恢复保留同一请求合同。每步只按共享 `num_scheduled_tokens` 中所有请求的缓存和 grammar 标志选择 compact/full，无额外 CPU 队列、准入 all-reduce 或设备同步。缺失缓存/本地请求、参数对象被独立替换、batch ID 或已准入 hidden/metadata 合同改变均在评分前抛错；不允许单 rank 切换 collective 或捕获后重算。跨进程不比较 Python 对象 identity。
++- **参数更新边界：** SamplingParams 的修改必须通过广播的新请求/streaming 事件；绕过该生命周期原地修改参数不受支持。热路径不重新执行完整参数 gate。仍检查实际 metadata 和内置 processor 活动；不符时抛错。支持范围是正常内置 processor 与共享请求生命周期，不保证任意运行时 monkeypatch 的正确性。请求过 prompt logprobs 的 ID 在 finished 前保留共享保守屏障，覆盖暂停及 streaming 遗留的 prompt-logprob 状态，因此期间其他已调度 greedy 请求也可能走原路径。
++- **小图：** 默认 `decode` 保留原 uniform/query-length=1 条件；`all_admitted` 另需阶段无关合同，不能依赖可变 ForwardContext。全局 enforce_eager/body Graph NONE 仍不开图。使用精确行数 key、冷捕获及每 rank 内存预算，不在热路径捕获或按 padding 行数猜测命中。
++- **生命周期：** 约束同一 producer thread/stream；返回独立 clone，后续回放不能覆盖待消费输出。权重更新前失效，待消费 typed 输出阻止更新；稀疏 patch 后回原路径直到安全重初始化。带活跃请求重载时，冷态协商保守关闭 compact，直到下一次无旧请求的冷态初始化；不从本地旧状态补造新 manager 的共享准入缓存。捕获失败或 rank 合同不一致不得公布部分可用状态。
++- **异常退出：** 本地合同错误在评分前抛出，交由既有 worker/executor 错误处理。被 worker 捕获的 RuntimeError 不等于进程退出；非回复 rank 的错误可能要等设备 collective 或 RPC 超时后才被观察，再由引擎清理其他 worker，因此不承诺所有 rank 立即退出。独立小图的冷态 prepare/ready 共识保持原有协议。
++
++## 配置与代码位置
++
++启用示例，其他服务参数保持原配置：
++
++```bash
++vllm serve <model> --compilation-config '{"compact_greedy":true,"sample_logits_cudagraph":true,"sample_logits_cudagraph_scope":"all_admitted"}'
++```
++
++| 配置 | 默认值 |
++| --- | --- |
++| `compact_greedy` | `false` |
++| `sample_logits_cudagraph` | `false` |
++| `sample_logits_cudagraph_scope` | `"decode"`，可显式选 `"all_admitted"` |
++| `sample_logits_cudagraph_capture_sizes` | `null`，继承主干捕获行数集合；实际使用精确 key |
++| `sample_logits_cudagraph_max_bytes` | 每 rank 64 MiB |
++
++| 代码 | 职责 |
++| --- | --- |
++| `layers/output_head.py`、`output_head_discovery.py` | 公共完整头接口、自动证明、标准实现与特殊 adapter 后备。 |
++| `layers/logits_processor.py` | 公共能力锚点；保留原完整 logits 和 `get_top_tokens` 数学。 |
++| `layers/compact_greedy_provider.py` | Runner 到公共输出头的薄桥。 |
++| `worker/compact_greedy_backport.py` | 冷态 TP 合同、共享请求准入缓存、typed 输出消费及权重生命周期。 |
++| `worker/compact_greedy_graph.py`、`worker/gpu/sample_logits_graph.py` | 小图捕获/回放、scope、key、合同和所有权。 |
++| `worker/gpu_model_runner.py`、`config/compilation.py` | V1 调用点和默认关闭的配置。 |
++
++路径分别位于 `vllm/model_executor/`、`vllm/v1/`、`vllm/`；该方案不修改模型类。
++
++## 验证与历史观测
++
++### 本次修订的验证记录
++
++撤销输入准备优化后，生产代码和测试与 compact＋小图提交 9ed30a23d 一致。
++
++- CoreX Linux，CPython 3.11.6，隐藏 GPU。**57 项通过**，包含真实的双进程 Gloo 测试。
++- Windows CPU 环境 **56 项通过**。双进程 Gloo 在 Linux 执行。
++- 本轮尚无实卡性能复测。
++
++Linux 验证覆盖以下四个测试文件。
++
++```bash
++.venv/bin/python -m pytest --confcutdir=tests/v1/worker -q \
++  tests/v1/worker/test_output_head.py \
++  tests/v1/worker/test_compact_greedy.py \
++  tests/v1/worker/test_independent_head_graph.py \
++  tests/v1/worker/test_compact_greedy_tp.py
++```
++
++### 用户设计文档中的历史三组观测
++
++以下原值保留用于历史追溯。它们的原始报告、源码批次和完整运行设置尚未绑定；无法确定其中是否启用了现已撤销的输入准备优化或其它 HostOpt。行名仅复述当时文档标签，不能视为已经核实的单变量对照，也不能代表本次修订的性能。
++
++| 历史标签 | H+G（s） | S（s） | 业务墙钟（s） | 输出吞吐（token/s） | TTFT（ms） | TPOT（ms） |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: |
++| 基线 | 3.497 | 35.054 | 38.559 | 331.95 | 215.469 | 21.713 |
++| compact greedy | 3.746（+7.12%） | 34.344（−2.03%） | 38.098（−1.20%） | 335.97（+1.21%） | 215.334（−0.06%） | 21.429（−1.31%） |
++| compact greedy + 小图 `all_admitted` | 3.318（−5.11%） | 34.777（−0.79%） | 38.103（−1.18%） | 335.93（+1.20%） | 215.703（+0.11%） | 21.430（−1.30%） |
++| 加开小图的历史差额 | −11.41% | +1.26% | +0.01% | −0.01% | +0.17% | +0.005% |
++
++百分比按历史文档原值保留，表内数字已舍入。因运行设置未知，以上差额不能作为 compact 或小图独立贡献的证明；不据此声称六对同向、显著性、严格非劣或本次修订仍有相同收益。
++
++H+G 是完整 worker span 扣除已截获同步 API 时间 S 的 wall 残差，包含间隙，不等于纯 CPU 时间或设备 kernel 时间。H+G、S 和端到端应分别解释，不沿用其它批次的置信区间、源码哈希或同步等待归因。
+diff --git a/tests/v1/worker/test_compact_greedy.py b/tests/v1/worker/test_compact_greedy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bcf32330d346d7358e5e2fd6e3a8689e580ba73
+--- /dev/null
++++ b/tests/v1/worker/test_compact_greedy.py
+@@ -0,0 +1,310 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Core compact admission, exact fallback and pending-output protection."""
++
++import importlib.util
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++ROOT = Path(__file__).resolve().parents[3]
++
++
++def load_source(name, relative):
++    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture
++def compact():
++    return load_source(
++        "compact_greedy_policy_test",
++        "vllm/v1/worker/compact_greedy_backport.py",
++    )
++
++
++def ordinary_greedy(**changes):
++    values: dict[str, Any] = dict(
++        temperature=0.0,
++        logprobs=None,
++        prompt_logprobs=None,
++        presence_penalty=0.0,
++        frequency_penalty=0.0,
++        repetition_penalty=1.0,
++        min_tokens=0,
++        logit_bias=None,
++        allowed_token_ids=None,
++        bad_words=None,
++        _bad_words_token_ids=[],
++        structured_outputs=None,
++        extra_args=None,
++        top_k=-1,
++        top_p=1.0,
++        min_p=0.0,
++    )
++    values.update(changes)
++    return SimpleNamespace(**values)
++
++
++def selection_runner(weight):
++    events: dict[str, Any] = dict(full=0, compact=0, fallback=[])
++
++    def full(hidden):
++        events["full"] += 1
++        return F.linear(hidden, weight)
++
++    def produce(hidden, **kwargs):
++        events["compact"] += 1
++        return F.linear(hidden, weight).argmax(-1)
++
++    metadata = SimpleNamespace(
++        all_greedy=True,
++        all_random=False,
++        max_num_logprobs=None,
++        logprob_token_ids=None,
++        no_penalties=True,
++        allowed_token_ids_mask=None,
++        bad_words_token_ids={},
++        logitsprocs=SimpleNamespace(non_argmax_invariant=[], argmax_invariant=[]),
++    )
++    params = ordinary_greedy()
++    runner = SimpleNamespace(
++        model=SimpleNamespace(compute_logits=full),
++        compact_greedy=SimpleNamespace(
++            supported=True,
++            tp_world_size=1,
++            calls=0,
++            builtins=[],
++            head_graph=None,
++            admission={"a": (params, True)},
++            prompt_logprob_request_ids=set(),
++            processors=metadata.logitsprocs,
++            produce=produce,
++            fallback=events["fallback"].append,
++        ),
++        input_batch=SimpleNamespace(
++            num_reqs=1, req_ids=["a"], sampling_metadata=metadata
++        ),
++        num_prompt_logprobs={},
++        requests={"a": SimpleNamespace(sampling_params=params)},
++        scheduler_config=SimpleNamespace(max_num_seqs=1),
++    )
++    return runner, events
++
++
++def scheduled(*ids, grammar=False, new=(), finished=()):
++    return SimpleNamespace(
++        has_structured_output_requests=grammar,
++        num_scheduled_tokens=dict.fromkeys(ids, 1),
++        scheduled_new_reqs=list(new),
++        finished_req_ids=set(finished),
++    )
++
++
++def register_requests(compact, runner):
++    compact.update_requests(
++        runner,
++        scheduled(
++            *runner.requests,
++            new=[
++                SimpleNamespace(
++                    req_id=key, sampling_params=state.sampling_params, lora_request=None
++                )
++                for key, state in runner.requests.items()
++            ],
++        ),
++    )
++
++
++class NonstandardHead:
++    def __init__(self, *, mapping=False, capture=True):
++        self.weight = torch.tensor(
++            [[1.0, 0.0, -1.0], [0.0, 2.0, 1.0], [2.0, -1.0, 0.0], [-1.0, 1.0, 2.0]]
++        )
++        self.bias = torch.tensor([0.3, -0.2, 0.5, 0.1])
++        self.gain = torch.tensor([0.5, 1.5, 2.0])
++        self.mapping = (2, 0, 3, 1) if mapping else None
++        self.capture = capture
++        self.transforms = 0
++
++    def compute_logits(self, hidden):
++        normalized = F.rms_norm(hidden, (3,), self.gain, eps=1e-5)
++        logits = F.linear(normalized, self.weight, self.bias)
++        mapping = self.mapping
++        if mapping is not None:
++            inverse = sorted(range(4), key=lambda local: mapping[local])
++            logits = logits[:, inverse]
++        return logits
++
++
++class NonstandardProvider:
++    def __init__(self, model):
++        self.model = model
++
++    def compute_logits(self, hidden):
++        return self.model.compute_logits(hidden)
++
++    def supports_compact_greedy(self):
++        return True
++
++    def output_head_contract(self):
++        return ("norm-bias-v1", 3, 4, self.model.mapping)
++
++    def compute_greedy_token_ids(self, hidden):
++        self.model.transforms += 1
++        hidden = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + 1e-5)
++        hidden = hidden * self.model.gain
++        logits = F.linear(hidden, self.model.weight, self.model.bias)
++        if self.model.mapping is not None:
++            inverse = sorted(range(4), key=lambda local: self.model.mapping[local])
++            logits = logits[:, inverse]
++        return logits.argmax(-1)
++
++    def get_compact_greedy_cudagraph_input(self, hidden):
++        return hidden[:1].contiguous() if self.model.capture else None
++
++
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
++def test_ordinary_sample_tensors_keep_compact_admission(compact, dtype):
++    weight = torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=dtype)
++    runner, events = selection_runner(weight)
++    hidden = torch.tensor([[2.0, 0.0, 0.0]], dtype=dtype)
++    logits, ids = compact.select(runner, hidden, scheduled("a"), None)
++    assert logits is None and ids.tolist() == [0]
++    assert events == dict(full=0, compact=1, fallback=[])
++
++
++def test_weight_change_cannot_discard_unconsumed_typed_tokens(compact):
++    manager = object()
++    runner = SimpleNamespace(
++        compact_greedy=manager,
++        execute_model_state=SimpleNamespace(greedy_output=object()),
++    )
++    with pytest.raises(RuntimeError, match="pending compact"):
++        compact.invalidate(runner)
++    assert runner.compact_greedy is manager
++
++
++@pytest.mark.parametrize(
++    "changes", [{"temperature": 0.8}, {"logprobs": 1}, {"repetition_penalty": 1.1}]
++)
++def test_unsupported_request_runs_original_head_exactly_once(compact, changes):
++    weight = torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
++    runner, events = selection_runner(weight)
++    runner.requests["a"].sampling_params = ordinary_greedy(**changes)
++    register_requests(compact, runner)
++    hidden = torch.tensor([[2.0, 0.0, 0.0]])
++    logits, ids = compact.select(runner, hidden, scheduled("a"), None)
++    assert ids is None
++    torch.testing.assert_close(logits, F.linear(hidden, weight))
++    assert events == dict(full=1, compact=0, fallback=["request_features"])
++
++
++def test_tensor_subclass_aborts_before_scoring(compact):
++    class CustomHidden(torch.Tensor):
++        pass
++
++    weight = torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
++    runner, events = selection_runner(weight)
++    hidden = torch.tensor([[2.0, 0.0, 0.0]]).as_subclass(CustomHidden)
++    with pytest.raises(RuntimeError, match="sample_tensor_type"):
++        compact.select(runner, hidden, scheduled("a"), None)
++    assert events == dict(full=0, compact=0, fallback=[])
++
++
++@pytest.mark.parametrize(
++    "drift", ["metadata", "layout", "missing", "cache", "replace", "scheduled_ids"]
++)
++def test_local_contract_drift_never_selects_a_different_head(compact, drift):
++    runner, events = selection_runner(torch.ones(2, 3))
++    hidden = torch.ones(1, 3)
++    output = scheduled("a")
++    if drift == "metadata":
++        runner.input_batch.sampling_metadata.no_penalties = False
++    elif drift == "layout":
++        hidden = torch.ones(2, 3)
++    elif drift == "missing":
++        runner.requests.clear()
++    elif drift == "cache":
++        runner.compact_greedy.admission.clear()
++    elif drift == "replace":
++        runner.requests["a"].sampling_params = ordinary_greedy()
++    else:
++        output = scheduled("b")
++    with pytest.raises(RuntimeError, match="compact.*contract"):
++        compact.select(runner, hidden, output, None)
++    assert events == dict(full=0, compact=0, fallback=[])
++
++
++def test_admission_only_recomputed_at_shared_lifecycle_events(compact, monkeypatch):
++    runner, events = selection_runner(torch.ones(2, 3))
++    evaluations = []
++    original = compact.compact_greedy_request_eligible
++
++    def eligible(params):
++        evaluations.append(params)
++        return original(params)
++
++    monkeypatch.setattr(
++        compact,
++        "compact_greedy_request_eligible",
++        eligible,
++    )
++    register_requests(compact, runner)
++    compact.update_requests(runner, scheduled())  # Pause: retain admission.
++    compact.update_requests(runner, scheduled("a"))  # Resume: same lifecycle.
++    for _ in range(3):
++        compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    assert len(evaluations) == 1
++    # Streaming replacement updates the same request state, then same-ID reuse
++    # removes the old admission before registering the new request.
++    runner.requests["a"].sampling_params = ordinary_greedy(logprobs=1)
++    register_requests(compact, runner)
++    compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    params = ordinary_greedy()
++    runner.requests["a"] = SimpleNamespace(sampling_params=params)
++    compact.update_requests(
++        runner,
++        scheduled(
++            "a",
++            finished=["a"],
++            new=[
++                SimpleNamespace(req_id="a", sampling_params=params, lora_request=None)
++            ],
++        ),
++    )
++    compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    compact.update_requests(runner, scheduled(finished=["a"]))
++    assert runner.compact_greedy.admission == {}
++    assert len(evaluations) == 3
++    assert events == dict(full=1, compact=4, fallback=["request_features"])
++
++
++def test_paused_prompt_logprobs_preserves_full_path_until_finished(compact):
++    runner, events = selection_runner(torch.ones(2, 3))
++    runner.requests["paused"] = SimpleNamespace(
++        sampling_params=ordinary_greedy(prompt_logprobs=1)
++    )
++    runner.num_prompt_logprobs["paused"] = 1
++    register_requests(compact, runner)
++    compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    # A streaming replacement may leave the upstream prompt-logprob map live.
++    # Keep the shared conservative barrier until the old request ID finishes.
++    runner.requests["paused"].sampling_params = ordinary_greedy()
++    register_requests(compact, runner)
++    compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    compact.update_requests(runner, scheduled("a", finished=["paused"]))
++    runner.num_prompt_logprobs.clear()
++    compact.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    assert events == dict(
++        full=2, compact=1, fallback=["prompt_logprobs", "prompt_logprobs"]
++    )
+diff --git a/tests/v1/worker/test_compact_greedy_tp.py b/tests/v1/worker/test_compact_greedy_tp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a79807c3210a5f7a1a1d83cd976eb310982958ad
+--- /dev/null
++++ b/tests/v1/worker/test_compact_greedy_tp.py
+@@ -0,0 +1,295 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Shared request admission, cold TP agreement and local contract failures."""
++
++import multiprocessing
++import sys
++from datetime import timedelta
++from types import ModuleType, SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from tests.v1.worker.test_compact_greedy import (
++    load_source,
++    ordinary_greedy,
++    register_requests,
++    scheduled,
++    selection_runner,
++)
++
++
++def builtins_module():
++    module = ModuleType("vllm.v1.sample.logits_processor.builtin")
++    for name in (
++        "LogitBiasLogitsProcessor",
++        "MinPLogitsProcessor",
++        "MinTokensLogitsProcessor",
++    ):
++        setattr(module, name, type(name, (), {}))
++    return module
++
++
++def make_runner(adapter, *, world=2, rank=0, group=None, supported=True):
++    runner, events = selection_runner(torch.tensor([[1.0, 0.0, 0.0]]))
++    binding = SimpleNamespace(
++        compute_fn=runner.compact_greedy.produce,
++        graph_input_fn=None,
++        graph_contract_json=None,
++    )
++    runner.compilation_config = SimpleNamespace(compact_greedy=True)
++    runner.parallel_config = SimpleNamespace(tensor_parallel_size=world)
++    runner.compact_greedy = adapter.Manager(
++        runner,
++        supported,
++        "",
++        [],
++        binding,
++        1,
++        tp_group=SimpleNamespace(world_size=world, rank_in_group=rank, cpu_group=group),
++    )
++    register_requests(adapter, runner)
++    return runner, events
++
++
++def tp_worker(rank, init_method, results):
++    try:
++        dist.init_process_group(
++            "gloo",
++            rank=rank,
++            world_size=2,
++            init_method=init_method,
++            timeout=timedelta(seconds=10),
++        )
++        builtin = builtins_module()
++        sys.modules[builtin.__name__] = builtin
++        parallel: Any = ModuleType("vllm.distributed.parallel_state")
++        parallel.in_the_same_node_as = lambda group: [False, False]
++        sys.modules[parallel.__name__] = parallel
++        adapter = load_source(
++            "real_tp_compact", "vllm/v1/worker/compact_greedy_backport.py"
++        )
++        rows = []
++        for case in ("admit", "grammar", "logprobs", "non_greedy", "unsupported"):
++            runner, events = make_runner(
++                adapter,
++                rank=rank,
++                group=dist.group.WORLD,
++                supported=case != "unsupported",
++            )
++            if case in ("logprobs", "non_greedy"):
++                runner.requests["a"].sampling_params = ordinary_greedy(
++                    **({"logprobs": 1} if case == "logprobs" else {"temperature": 0.5})
++                )
++                register_requests(adapter, runner)
++
++            def gather(kind, columns, events=events):
++                events[kind] += 1
++                local = torch.full((1, columns), float(rank))
++                shapes = [None, None]
++                dist.all_gather_object(shapes, tuple(local.shape))
++                assert shapes[0] == shapes[1], f"head collective mismatch: {shapes}"
++                parts = [torch.empty_like(local) for _ in range(2)]
++                dist.all_gather(parts, local)
++                return torch.cat(parts, dim=-1)
++
++            runner.model.compute_logits = lambda hidden: gather("full", 4)
++            runner.compact_greedy.compute_fn = lambda hidden: gather(
++                "compact", 2
++            ).argmax(-1)
++            for _ in range(2):
++                adapter.select(
++                    runner,
++                    torch.ones(1, 3),
++                    scheduled("a", grammar=case == "grammar"),
++                    None,
++                )
++            rows.append((case, events["full"], events["compact"]))
++        # Rank-local contract corruption must abort before its head collective.
++        # The worker/executor owns peer termination; this test synchronizes after
++        # the injected error instead of asking an uncorrupted peer to score.
++        runner, events = make_runner(adapter, rank=rank, group=dist.group.WORLD)
++        if rank == 1:
++            runner.input_batch.sampling_metadata.no_penalties = False
++            try:
++                adapter.select(runner, torch.ones(1, 3), scheduled("a"), None)
++            except RuntimeError:
++                pass
++            else:
++                raise AssertionError("rank-local corruption did not abort")
++        dist.barrier()
++        assert events["full"] == events["compact"] == 0
++        results.put((rank, rows))
++    except Exception as error:
++        results.put((rank, repr(error)))
++    finally:
++        if dist.is_initialized():
++            dist.destroy_process_group()
++
++
++@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
++def test_two_ranks_choose_the_same_scoring_collective(tmp_path):
++    context = multiprocessing.get_context("spawn")
++    results = context.Queue()
++    workers = [
++        context.Process(
++            target=tp_worker, args=(rank, (tmp_path / "rendezvous").as_uri(), results)
++        )
++        for rank in range(2)
++    ]
++    try:
++        for worker in workers:
++            worker.start()
++        for worker in workers:
++            worker.join(timeout=25)
++        assert [worker.exitcode for worker in workers] == [0, 0], (
++            "TP workers failed or hung"
++        )
++        expected = [
++            ("admit", 0, 2),
++            ("grammar", 2, 0),
++            ("logprobs", 2, 0),
++            ("non_greedy", 2, 0),
++            ("unsupported", 2, 0),
++        ]
++        assert sorted(results.get(timeout=5) for _ in workers) == [
++            (0, expected),
++            (1, expected),
++        ]
++    finally:
++        for worker in workers:
++            if worker.is_alive():
++                worker.terminate()
++                worker.join(timeout=5)
++        results.close()
++
++
++@pytest.fixture
++def runtime(monkeypatch):
++    builtin = builtins_module()
++    monkeypatch.setitem(sys.modules, builtin.__name__, builtin)
++    root: Any = ModuleType("vllm")
++    root.__path__ = []
++    root.envs = SimpleNamespace(VLLM_COMPUTE_NANS_IN_LOGITS=False)
++    monkeypatch.setitem(sys.modules, "vllm", root)
++    state: Any = ModuleType("vllm.v1.sample.logits_processor.state")
++
++    class LogitsProcessors:
++        def __init__(self):
++            self.argmax_invariant = []
++            self.non_argmax_invariant = []
++
++    state.LogitsProcessors = LogitsProcessors
++    monkeypatch.setitem(sys.modules, state.__name__, state)
++    # Any old queue setup or hot control communication is an error.
++    parallel: Any = ModuleType("vllm.distributed.parallel_state")
++    parallel.in_the_same_node_as = lambda group: pytest.fail("admission queue setup")
++    monkeypatch.setitem(sys.modules, parallel.__name__, parallel)
++    monkeypatch.setattr(
++        dist, "all_reduce", lambda *a, **k: pytest.fail("hot admission vote")
++    )
++    adapter = load_source(
++        "tp_admission_policy", "vllm/v1/worker/compact_greedy_backport.py"
++    )
++    return SimpleNamespace(
++        adapter=adapter, builtin=builtin, container=LogitsProcessors, root=root
++    )
++
++
++@pytest.mark.parametrize("world,supported", [(1, True), (4, True), (4, False)])
++def test_selection_has_no_admission_transport(runtime, world, supported):
++    runner, events = make_runner(
++        runtime.adapter, world=world, supported=supported, group=object()
++    )
++    for _ in range(3):
++        runtime.adapter.select(runner, torch.ones(1, 3), scheduled("a"), None)
++    assert events["compact"] == (3 if supported else 0)
++    assert events["full"] == (0 if supported else 3)
++
++
++@pytest.mark.parametrize(
++    "schema",
++    [
++        "supported",
++        "custom",
++        "subclass",
++        "missing_attribute",
++        "custom_container",
++        "missing_metadata",
++        "active_requests",
++        "thinking",
++        "peer_disagreement",
++    ],
++)
++def test_cold_processor_contract_participates_in_tp_agreement(
++    runtime, monkeypatch, schema
++):
++    runner, _ = make_runner(runtime.adapter, world=2, group=object())
++    runner.compact_greedy = None
++    if schema != "active_requests":
++        runner.requests.clear()
++    runner.input_batch.sampling_metadata.logitsprocs = processors = runtime.container()
++    proc = runtime.builtin.MinPLogitsProcessor()
++    proc.min_p_count = 0
++    processors.argmax_invariant = [proc]
++    if schema == "custom":
++        processors.argmax_invariant.append(SimpleNamespace(min_p_count=0))
++    elif schema == "subclass":
++        processors.argmax_invariant = [type("Custom", (type(proc),), {})()]
++    elif schema == "missing_attribute":
++        del proc.min_p_count
++    elif schema == "custom_container":
++        runner.input_batch.sampling_metadata.logitsprocs = SimpleNamespace(
++            argmax_invariant=[], non_argmax_invariant=[]
++        )
++    elif schema == "missing_metadata":
++        del runner.input_batch.sampling_metadata.logitsprocs
++    elif schema == "thinking":
++        runner.input_batch.sampling_metadata.thinking_budget_state_holder = object()
++    sampler: Any = ModuleType("vllm.v1.sample.sampler")
++    sampler.Sampler = type("Sampler", (), {})
++    monkeypatch.setitem(sys.modules, sampler.__name__, sampler)
++    runner.sampler = sampler.Sampler()
++    runner.speculative_config = runner.lora_config = None
++    runner.is_pooling_model = runner.broadcast_pp_output = False
++    runner.parallel_config.use_ubatching = False
++    runner.parallel_config.data_parallel_size = 1
++    runner.vllm_config = SimpleNamespace()
++    group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
++    distributed: Any = ModuleType("vllm.distributed")
++    distributed.get_tp_group = lambda: group
++    distributed.get_pp_group = lambda: SimpleNamespace(world_size=1)
++    monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
++    provider: Any = ModuleType("vllm.model_executor.layers.compact_greedy_provider")
++    binding = SimpleNamespace(
++        supported=True,
++        provider=object(),
++        contract_json="{}",
++        compute_fn=lambda h: h,
++        graph_input_fn=None,
++        graph_contract_json=None,
++        reason="",
++    )
++    provider.resolve_compact_greedy_provider = lambda model: binding
++    monkeypatch.setitem(sys.modules, provider.__name__, provider)
++    runner.get_model = lambda: runner.model
++    logger: Any = ModuleType("vllm.logger")
++    logger.init_logger = lambda name: SimpleNamespace(info=lambda *args: None)
++    monkeypatch.setitem(sys.modules, logger.__name__, logger)
++    records = []
++
++    def agree(peers, value, group):
++        records.append(value)
++        peer = dict(value, rank=1)
++        if schema == "peer_disagreement":
++            peer["common"] = dict(value["common"], processor_contract=("different",))
++        peers[:] = [value, peer]
++
++    monkeypatch.setattr(dist, "all_gather_object", agree)
++    runtime.adapter.initialize(runner)
++    assert runner.compact_greedy.supported == (schema == "supported")
++    assert len(records) == 1
++    if schema in ("supported", "peer_disagreement"):
++        assert "processor_contract" in records[0]["common"]
+diff --git a/tests/v1/worker/test_independent_head_graph.py b/tests/v1/worker/test_independent_head_graph.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0a08bbb221792c39dffb1086349ff5224e56d6e
+--- /dev/null
++++ b/tests/v1/worker/test_independent_head_graph.py
+@@ -0,0 +1,341 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Core graph replay and failure contracts using CPU capture seams."""
++
++import sys
++from contextlib import nullcontext
++from types import ModuleType, SimpleNamespace
++
++import pytest
++import torch
++
++from tests.v1.worker.test_compact_greedy import (
++    NonstandardHead,
++    NonstandardProvider,
++    load_source,
++    ordinary_greedy,
++    register_requests,
++    scheduled,
++)
++
++PREFIX = "phase_independent_sample_hidden_v1"
++
++
++class IndependentProvider(NonstandardProvider):
++    def compact_greedy_cudagraph_contract(self):
++        self.model.contract_reads += 1
++        return (PREFIX, self.output_head_contract())
++
++
++class IndependentHead(NonstandardHead):
++    def __init__(self, **kwargs):
++        super().__init__(**kwargs)
++        self.contract_reads = 0
++
++
++@pytest.fixture
++def runtime(monkeypatch):
++    discovery = "vllm.model_executor.layers.output_head_discovery"
++    monkeypatch.setitem(sys.modules, discovery, None)
++    load_source(discovery, "vllm/model_executor/layers/output_head_discovery.py")
++    name = "vllm.model_executor.layers.output_head"
++    monkeypatch.setitem(sys.modules, name, None)
++    public = load_source(name, "vllm/model_executor/layers/output_head.py")
++    public.register_output_head_adapter(IndependentHead, IndependentProvider)
++    public.register_output_head_adapter(NonstandardHead, NonstandardProvider)
++    provider = load_source(
++        "independent_provider", "vllm/model_executor/layers/compact_greedy_provider.py"
++    )
++    adapter = load_source(
++        "independent_adapter", "vllm/v1/worker/compact_greedy_backport.py"
++    )
++    policy = load_source("independent_policy", "vllm/v1/worker/compact_greedy_graph.py")
++    core = load_source("independent_core", "vllm/v1/worker/gpu/sample_logits_graph.py")
++
++    def module(name, **members):
++        result = ModuleType(name)
++        vars(result).update(members)
++        monkeypatch.setitem(sys.modules, name, result)
++        return result
++
++    for name in ("vllm", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu"):
++        module(name).__path__ = []
++    monkeypatch.setitem(sys.modules, "vllm.v1.worker.compact_greedy_graph", policy)
++    module(
++        "vllm.v1.worker.gpu.sample_logits_graph",
++        SampleLogitsGraph=core.SampleLogitsGraph,
++    )
++    module(
++        "vllm.v1.sample.logits_processor.builtin",
++        **{
++            name: type(name, (), {})
++            for name in (
++                "LogitBiasLogitsProcessor",
++                "MinPLogitsProcessor",
++                "MinTokensLogitsProcessor",
++            )
++        },
++    )
++    module("vllm.v1.outputs", SamplerOutput=SimpleNamespace)
++    group = SimpleNamespace(world_size=1, cpu_group=None)
++    module(
++        "vllm.distributed",
++        get_tp_group=lambda: group,
++        get_pp_group=lambda: SimpleNamespace(world_size=1),
++    )
++    module(
++        "vllm.distributed.parallel_state",
++        graph_capture=lambda device: nullcontext(SimpleNamespace(stream=None)),
++    )
++    module(
++        "vllm.config",
++        CUDAGraphMode=SimpleNamespace(NONE="none"),
++        set_current_vllm_config=lambda config: nullcontext(),
++    )
++    module(
++        "vllm.logger", init_logger=lambda name: SimpleNamespace(info=lambda *args: None)
++    )
++    monkeypatch.setattr(
++        torch.distributed,
++        "all_gather_object",
++        lambda peers, value, group: peers.__setitem__(0, value),
++    )
++    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: None)
++    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: object())
++    return SimpleNamespace(
++        provider=provider,
++        output_heads=public,
++        adapter=adapter,
++        policy=policy,
++        core=core,
++        group=group,
++    )
++
++
++def runner_for(runtime, *, scope="all_admitted", model=None):
++    model = model or IndependentHead(mapping=True)
++    metadata = SimpleNamespace(
++        all_greedy=True,
++        all_random=False,
++        max_num_logprobs=None,
++        logprob_token_ids=None,
++        no_penalties=True,
++        allowed_token_ids_mask=None,
++        bad_words_token_ids={},
++        logitsprocs=SimpleNamespace(non_argmax_invariant=[], argmax_invariant=[]),
++    )
++    runner = SimpleNamespace(
++        model=model,
++        device=torch.device("cuda"),
++        compilation_config=SimpleNamespace(
++            compact_greedy=True,
++            sample_logits_cudagraph=True,
++            sample_logits_cudagraph_scope=scope,
++            sample_logits_cudagraph_capture_sizes=[1, 2],
++            sample_logits_cudagraph_max_bytes=1,
++            cudagraph_capture_sizes=[1, 2],
++            cudagraph_mode="full",
++        ),
++        input_batch=SimpleNamespace(
++            num_reqs=2, req_ids=["a", "b"], sampling_metadata=metadata
++        ),
++        requests={
++            key: SimpleNamespace(sampling_params=ordinary_greedy())
++            for key in ("a", "b")
++        },
++        scheduler_config=SimpleNamespace(max_num_seqs=2),
++        num_prompt_logprobs={},
++        model_config=SimpleNamespace(enforce_eager=False),
++        parallel_config=SimpleNamespace(use_ubatching=False, data_parallel_size=1),
++        vllm_config=SimpleNamespace(),
++        speculative_config=None,
++        lora_config=None,
++        is_pooling_model=False,
++        _dummy_run=lambda *args, **kwargs: (None, torch.zeros(1, 3)),
++    )
++    binding = runtime.provider.resolve_compact_greedy_provider(model)
++    assert binding.supported
++    runner.compact_greedy = runtime.adapter.Manager(runner, True, "", [], binding, 7)
++    register_requests(runtime.adapter, runner)
++    return runner
++
++
++def attach_cpu_graph(runtime, runner):
++    manager = runtime.core.SampleLogitsGraph(
++        runner.compact_greedy.compute_fn, max_memory_bytes=4096, output_kind="token_ids"
++    )
++
++    def capture(call):
++        output = call()
++
++        class Replay:
++            def replay(self):
++                output.copy_(call())
++
++        return Replay(), output, output.numel() * output.element_size()
++
++    with torch.inference_mode():
++        manager.prepare(
++            torch.zeros(1, 3), [1, 2], agree=lambda value: [value], capture=capture
++        )
++    runner.compact_greedy.head_graph = manager
++    return manager
++
++
++@pytest.mark.parametrize("scope,expected_replays", [("decode", 1), ("all_admitted", 3)])
++def test_real_provider_tokens_replay_across_prefill_mixed_and_decode(
++    runtime, scope, expected_replays
++):
++    runner = runner_for(runtime, scope=scope)
++    graph = attach_cpu_graph(runtime, runner)
++    outputs = []
++    for mode, uniform, query, hidden in [
++        ("NONE", False, 128, [[0.1, 0.2, 0.3], [1.1, 0.2, -0.4]]),
++        ("NONE", False, 64, [[2.0, 0.3, -1.0], [0.2, 1.0, 2.0]]),
++        ("FULL", True, 1, [[1.0, -0.2, 0.4], [-0.8, 0.2, 1.0]]),
++    ]:
++        hidden = torch.tensor(hidden)
++        with torch.inference_mode():
++            logits, typed = runtime.adapter.select(
++                runner,
++                hidden,
++                scheduled("a", "b"),
++                SimpleNamespace(name=mode),
++                uniform_decode=uniform,
++                max_query_len=query,
++                speculative=False,
++            )
++            sampled = runtime.adapter.consume(runner, typed, logits, None)
++        assert torch.equal(
++            sampled.sampled_token_ids.flatten().long(),
++            runner.model.compute_logits(hidden).argmax(-1),
++        )
++        outputs.append((typed.sampled_token_ids, typed.sampled_token_ids.clone()))
++    assert graph.snapshot()["replays"] == expected_replays
++    assert runner.model.contract_reads == 1  # Optional contract is cold, not per-step.
++    assert len({value.data_ptr() for value, _ in outputs}) == 3
++    assert all(torch.equal(value, saved) for value, saved in outputs)
++    assert runner.compact_greedy.hits == runner.compact_greedy.consumed == 3
++
++
++@pytest.mark.parametrize(
++    "contract",
++    [None, ("unknown",)],
++)
++def test_optional_bad_graph_contract_keeps_compact_supported(runtime, contract):
++    class Provider(NonstandardProvider):
++        def compact_greedy_cudagraph_contract(self):
++            return contract
++
++    class Head(NonstandardHead):
++        pass
++
++    runtime.output_heads.register_output_head_adapter(Head, Provider)
++    runner = runner_for(runtime, model=Head())
++    assert runner.compact_greedy.provider_binding.graph_contract_json is None
++    runtime.policy.prepare(runner)
++    assert runner.compact_greedy.supported and runner.compact_greedy.head_graph is None
++    assert "contract" in runtime.policy.snapshot(runner)["reason"]
++    hidden = torch.ones(2, 3)
++    logits, output = runtime.adapter.select(runner, hidden, scheduled("a", "b"), None)
++    assert logits is None and torch.equal(
++        output.sampled_token_ids, runner.model.compute_logits(hidden).argmax(-1)
++    )
++
++
++def test_all_admitted_request_rejection_never_replays(runtime):
++    runner = runner_for(runtime)
++    graph = attach_cpu_graph(runtime, runner)
++    runner.requests["a"].sampling_params = ordinary_greedy(logprobs=1)
++    register_requests(runtime.adapter, runner)
++    hidden = torch.ones(2, 3)
++    logits, output = runtime.adapter.select(runner, hidden, scheduled("a", "b"), None)
++    assert output is None
++    torch.testing.assert_close(logits, runner.model.compute_logits(hidden))
++    assert graph.snapshot()["replays"] == 0
++
++
++def test_graph_rejects_input_drift_and_second_producer(runtime):
++    runner = runner_for(runtime)
++    graph = attach_cpu_graph(runtime, runner)
++    with torch.inference_mode():
++        for hidden in (torch.ones(2, 4), torch.ones(2, 3).double()):
++            with pytest.raises(RuntimeError, match="contract"):
++                graph.run(hidden, eligible=True)
++        graph._producer_id = lambda: (1, None)
++        graph.run(torch.ones(2, 3), eligible=True)
++        graph._producer_id = lambda: (2, None)
++        with pytest.raises(RuntimeError, match="producer"):
++            graph.run(torch.ones(2, 3), eligible=True)
++
++
++def test_invalidation_drops_replay_but_keeps_same_compact_callable(runtime):
++    runner = runner_for(runtime)
++    graph = attach_cpu_graph(runtime, runner)
++    graph.invalidate("weights_changed")
++    hidden = torch.ones(2, 3)
++    with torch.inference_mode():
++        ids = graph.run(hidden, eligible=True)
++    assert torch.equal(ids, runner.model.compute_logits(hidden).argmax(-1))
++    assert graph.snapshot()["keys"] == [] and graph.snapshot()["replays"] == 0
++
++
++def test_uncaptured_rows_execute_same_compact_callable(runtime):
++    runner = runner_for(runtime)
++    graph = attach_cpu_graph(runtime, runner)
++    hidden = torch.ones(3, 3)
++    with torch.inference_mode():
++        ids = graph.run(hidden, eligible=True)
++    assert torch.equal(ids, runner.model.compute_logits(hidden).argmax(-1))
++    assert graph.snapshot()["replays"] == 0
++
++
++def cpu_capture(call):
++    output = call()
++
++    class Replay:
++        def replay(self):
++            output.copy_(call())
++
++    return Replay(), output, output.numel() * output.element_size()
++
++
++def test_partial_capture_failure_keeps_storage_and_fails_closed(runtime):
++    graph = runtime.core.SampleLogitsGraph(
++        lambda hidden: hidden.argmax(-1), max_memory_bytes=4096, output_kind="token_ids"
++    )
++    retained: list[tuple] = []
++
++    def capture(call):
++        if retained:
++            raise RuntimeError("injected capture failure")
++        result = cpu_capture(call)
++        retained.append(result)
++        return result
++
++    with pytest.raises(RuntimeError, match="injected capture failure"):
++        graph.prepare(
++            torch.zeros(1, 3), [1, 2], agree=lambda plan: [plan], capture=capture
++        )
++    state = graph.snapshot()
++    assert state["status"] == "failed" and state["keys"] == []
++    assert graph._entries[2].output is retained[0][1]
++    with pytest.raises(RuntimeError, match="worker must exit"):
++        graph.run(torch.zeros(2, 3), eligible=True)
++
++
++def test_tp_ready_disagreement_never_publishes_partial_keys(runtime):
++    graph = runtime.core.SampleLogitsGraph(
++        lambda hidden: hidden.argmax(-1), max_memory_bytes=4096, output_kind="token_ids"
++    )
++
++    def agree(plan):
++        return [plan, dict(plan, keys=())] if plan["phase"] == "ready" else [plan]
++
++    with pytest.raises(RuntimeError, match="ready manifest differs"):
++        graph.prepare(torch.zeros(1, 3), [1, 2], agree=agree, capture=cpu_capture)
++    state = graph.snapshot()
++    assert state["status"] == "failed" and state["keys"] == []
++    assert state["replays"] == 0
++    with pytest.raises(RuntimeError, match="worker must exit"):
++        graph.run(torch.zeros(1, 3), eligible=True)
+diff --git a/tests/v1/worker/test_output_head.py b/tests/v1/worker/test_output_head.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2af52a412ab28ff9573df35b31513f523d5a6d3
+--- /dev/null
++++ b/tests/v1/worker/test_output_head.py
+@@ -0,0 +1,591 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Core complete-head equivalence, automatic admission and safe fallback."""
++
++import ast
++import importlib.util
++import json
++import sys
++from dataclasses import dataclass
++from pathlib import Path
++from types import FunctionType, ModuleType, SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++ROOT = Path(__file__).resolve().parents[3]
++PUBLIC = "vllm.model_executor.layers.output_head"
++
++
++def source(monkeypatch, name, relative):
++    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    monkeypatch.setitem(sys.modules, name, module)
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture
++def heads(monkeypatch):
++    path = "vllm/model_executor/layers/output_head.py"
++    if not (ROOT / path).exists():
++        yield None
++        return
++    discovery = "vllm.model_executor.layers.output_head_discovery"
++    discovery_path = "vllm/model_executor/layers/output_head_discovery.py"
++    if (ROOT / discovery_path).exists():
++        source(monkeypatch, discovery, discovery_path)
++    module = source(monkeypatch, PUBLIC, path)
++    yield module
++
++
++class PlainStandard:
++    logits_processor: Any
++    lm_head: Any
++
++    def compute_logits(self, hidden_states):
++        return self.logits_processor(self.lm_head, hidden_states)
++
++
++@pytest.fixture
++def standard(monkeypatch):
++    """Run the real public processor/GEMM without importing a device runtime."""
++
++    def stub(name, **members):
++        module = ModuleType(name)
++        vars(module).update(members)
++        monkeypatch.setitem(sys.modules, name, module)
++        return module
++
++    group = SimpleNamespace(world_size=1, rank_in_group=0)
++    stub(
++        "vllm.distributed",
++        get_tp_group=lambda: group,
++        get_tensor_model_parallel_world_size=lambda: group.world_size,
++        get_tensor_model_parallel_rank=lambda: group.rank_in_group,
++        tensor_model_parallel_all_gather=lambda value, **kw: value,
++        tensor_model_parallel_gather=lambda value: value,
++    )
++
++    class PluggableLayer(torch.nn.Module):
++        @classmethod
++        def register(cls, name):
++            return lambda layer: layer
++
++    stub("vllm.model_executor.custom_op", PluggableLayer=PluggableLayer)
++    platform = SimpleNamespace(
++        use_all_gather=lambda: True,
++        is_cuda_alike=lambda: True,
++        is_rocm=lambda: False,
++        is_cpu=lambda: False,
++        use_sync_weight_loader=lambda: False,
++    )
++    stub("vllm.platforms", current_platform=platform)
++    stub("vllm.logger", init_logger=lambda name: SimpleNamespace())
++    source(
++        monkeypatch,
++        "vllm.model_executor.parameter",
++        "vllm/model_executor/parameter.py",
++    )
++    utils_path = ROOT / "vllm/model_executor/layers/utils.py"
++    utils_tree = ast.parse(utils_path.read_text(encoding="utf-8"))
++    scope = dict(torch=torch, Callable=object, current_platform=platform)
++    # Bind the real default dispatch/leaf and apply, rather than granting graph
++    # capability to an arbitrary fixture that happens to call F.linear.
++    for name in (
++        "default_unquantized_gemm",
++        "cpu_unquantized_gemm",
++        "rocm_unquantized_gemm",
++        "dispatch_unquantized_gemm",
++    ):
++        fn = next(
++            n
++            for n in utils_tree.body
++            if isinstance(n, ast.FunctionDef) and n.name == name
++        )
++        fn.returns = None
++        exec(
++            compile(ast.Module(body=[fn], type_ignores=[]), str(utils_path), "exec"),
++            scope,
++        )
++    stub(
++        "vllm.model_executor.layers.utils",
++        default_unquantized_gemm=scope["default_unquantized_gemm"],
++        cpu_unquantized_gemm=scope["cpu_unquantized_gemm"],
++        rocm_unquantized_gemm=scope["rocm_unquantized_gemm"],
++        dispatch_unquantized_gemm=scope["dispatch_unquantized_gemm"],
++    )
++    quant_path = ROOT / "vllm/model_executor/layers/vocab_parallel_embedding.py"
++    quant_tree = ast.parse(quant_path.read_text(encoding="utf-8"))
++    owner = next(
++        n
++        for n in quant_tree.body
++        if isinstance(n, ast.ClassDef) and n.name == "UnquantizedEmbeddingMethod"
++    )
++    owner.bases = []
++    owner.body = [
++        n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "apply"
++    ]
++    scope["envs"] = SimpleNamespace(VLLM_BATCH_INVARIANT=False)
++    batch_path = ROOT / "vllm/model_executor/layers/batch_invariant.py"
++    batch_tree = ast.parse(batch_path.read_text(encoding="utf-8"))
++    batch_fn = next(
++        n
++        for n in batch_tree.body
++        if isinstance(n, ast.FunctionDef) and n.name == "linear_batch_invariant"
++    )
++    scope["matmul_batch_invariant"] = torch.matmul
++    exec(
++        compile(ast.Module(body=[batch_fn], type_ignores=[]), str(batch_path), "exec"),
++        scope,
++    )
++    stub(
++        "vllm.model_executor.layers.batch_invariant",
++        linear_batch_invariant=scope["linear_batch_invariant"],
++    )
++    exec(
++        compile(ast.Module(body=[owner], type_ignores=[]), str(quant_path), "exec"),
++        scope,
++    )
++    PlainMethod = scope["UnquantizedEmbeddingMethod"]
++    stub("vllm.model_executor.layers.linear", UnquantizedLinearMethod=PlainMethod)
++    embedding_module = stub(
++        "vllm.model_executor.layers.vocab_parallel_embedding",
++        VocabParallelEmbedding=object,
++        UnquantizedEmbeddingMethod=PlainMethod,
++        dataclass=dataclass,
++    )
++    shard_class = next(
++        node
++        for node in quant_tree.body
++        if isinstance(node, ast.ClassDef)
++        and node.name == "VocabParallelEmbeddingShardIndices"
++    )
++    exec(
++        compile(
++            ast.Module(body=[shard_class], type_ignores=[]), str(quant_path), "exec"
++        ),
++        vars(embedding_module),
++    )
++    shard_type = embedding_module.VocabParallelEmbeddingShardIndices
++    processor = source(
++        monkeypatch,
++        "vllm.model_executor.layers.logits_processor",
++        "vllm/model_executor/layers/logits_processor.py",
++    ).LogitsProcessor
++
++    def make():
++        model = PlainStandard()
++        model.logits_processor = processor(5, scale=1.3, soft_cap=2.0)
++        model.lm_head = SimpleNamespace(
++            weight=torch.tensor(
++                [
++                    [1.0, 0.0, 1.0],
++                    [0.0, 2.0, -1.0],
++                    [-1.0, 1.0, 0.0],
++                    [1.0, 1.0, 1.0],
++                    [0.0, -1.0, 2.0],
++                    [100.0, 100.0, 100.0],
++                    [100.0, 100.0, 100.0],
++                    [100.0, 100.0, 100.0],
++                ]
++            ),
++            quant_method=PlainMethod(),
++            org_vocab_size=5,
++            num_embeddings=5,
++            num_added_embeddings=0,
++            shard_indices=shard_type(
++                padded_org_vocab_start_index=0,
++                padded_org_vocab_end_index=8,
++                padded_added_vocab_start_index=5,
++                padded_added_vocab_end_index=5,
++                org_vocab_start_index=0,
++                org_vocab_end_index=5,
++                added_vocab_start_index=5,
++                added_vocab_end_index=5,
++            ),
++        )
++        return model
++
++    return make, {}, group
++
++
++class UnregisteredStandard:
++    processor: Any
++    projection: Any
++
++    def compute_logits(self, hidden_states):
++        return self.processor(self.projection, hidden_states)
++
++
++class RenamedStandard:
++    decoder: Any
++    backbone: Any
++
++    def compute_logits(self, hidden_states):
++        logits = self.decoder.processor(self.backbone.proj_out, hidden_states)
++        return logits
++
++
++class DelegatedStandard:
++    language_model: Any
++
++    def compute_logits(self, hidden_states):
++        return self.language_model.compute_logits(hidden_states)
++
++
++class BiasedStandard:
++    processor: Any
++    projection: Any
++    final_bias: torch.Tensor
++
++    def compute_logits(self, hidden_states):
++        return self.processor(
++            self.projection, hidden_states, embedding_bias=self.final_bias
++        )
++
++
++def new_standard(standard, kind=UnregisteredStandard):
++    make, _, _ = standard
++    base = make()
++    model = kind()
++    model.processor = base.logits_processor
++    model.projection = base.lm_head
++    model.decoder = SimpleNamespace(processor=model.processor)
++    model.backbone = SimpleNamespace(
++        proj_out=model.projection, embed_tokens=model.projection
++    )
++    model.language_model = base
++    model.final_bias = torch.tensor([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0])
++    return model
++
++
++@pytest.mark.parametrize(
++    "kind",
++    [
++        UnregisteredStandard,
++        RenamedStandard,
++        DelegatedStandard,
++    ],
++)
++def test_unregistered_standard_models_bind_proved_head_paths(heads, standard, kind):
++    model = new_standard(standard, kind)
++    binding = heads.resolve_output_head(model)
++    hidden = torch.tensor([[2.0, 0.3, -1.0], [0.2, 1.0, 2.0]])
++    assert binding.supported and binding.graph_contract_json is not None
++    assert not heads._ADAPTERS
++    assert binding.output_head._logits_fn.__self__ is model
++    torch.testing.assert_close(binding.logits_fn(hidden), model.compute_logits(hidden))
++    assert torch.equal(
++        binding.greedy_fn(hidden), model.compute_logits(hidden).argmax(-1)
++    )
++    assert "standard_logits_processor" in binding.contract_json
++    assert "0x" not in binding.contract_json
++    json.loads(binding.contract_json)
++
++
++def test_standard_tp_top_tokens_preserve_ties_and_exclude_padding(
++    heads, standard, monkeypatch
++):
++    assert heads is not None
++    make, _, group = standard
++    models = [make(), make()]
++    hidden = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
++    weights = [
++        torch.tensor(
++            [[0.0, 0.0, 0.0], [5.0, 1.0, 0.0], [5.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
++        ),
++        torch.tensor(
++            [[5.0, 4.0, 0.0], [3.0, 4.0, 0.0], [100.0, 100.0, 0.0], [100.0, 100.0, 0.0]]
++        ),
++    ]
++    group.world_size = 2
++    for rank, model in enumerate(models):
++        model.logits_processor.org_vocab_size = 6
++        model.lm_head.weight = weights[rank]
++        shard = model.lm_head.shard_indices
++        shard.org_vocab_start_index = shard.padded_org_vocab_start_index = rank * 4
++        shard.org_vocab_end_index = min((rank + 1) * 4, 6)
++        shard.padded_org_vocab_end_index = (rank + 1) * 4
++
++    # Simulate the collective only; GEMM, soft-cap, scale, padding and argmax
++    # all run through the real LogitsProcessor on both shards.
++    def scores(values):
++        return torch.tanh(torch.tensor(values) / 2.0) * 2.0 * 1.3
++
++    pairs = [
++        torch.stack((scores([5.0, 2.0]), torch.tensor([1.0, 3.0])), dim=-1),
++        torch.stack((scores([5.0, 4.0]), torch.tensor([4.0, 4.0])), dim=-1),
++    ]
++
++    def gather(local, dim=-1):
++        if local.shape[-1] == 2:
++            torch.testing.assert_close(local, pairs[group.rank_in_group])
++            return torch.cat(pairs, dim=dim)
++        torch.testing.assert_close(
++            local, F.linear(hidden, weights[group.rank_in_group])
++        )
++        return F.linear(hidden, torch.cat(weights))
++
++    module = sys.modules[models[0].logits_processor.__class__.__module__]
++    monkeypatch.setattr(module, "tensor_model_parallel_all_gather", gather)
++    for rank, model in enumerate(models):
++        group.rank_in_group = rank
++        expected = model.compute_logits(hidden).argmax(-1)
++        assert expected.tolist() == [1, 4]
++        actual = model.logits_processor.get_top_tokens(model.lm_head, hidden)
++        assert torch.equal(actual, expected)
++
++
++def test_bias_is_only_bound_when_the_complete_call_passes_it(heads, standard):
++    hidden = torch.tensor([[2.0, 0.3, -1.0]])
++    model = new_standard(standard, BiasedStandard)
++    model.projection.bias = torch.full((8,), -1000.0)
++    binding = heads.resolve_output_head(model)
++    assert binding.supported
++    assert torch.equal(
++        binding.greedy_fn(hidden), model.compute_logits(hidden).argmax(-1)
++    )
++    plain = new_standard(standard)
++    plain.projection.bias = model.final_bias
++    unbiased = heads.resolve_output_head(plain)
++    assert unbiased.supported
++    assert not unbiased.output_head._compute_fn.keywords
++    assert torch.equal(
++        unbiased.greedy_fn(hidden), plain.compute_logits(hidden).argmax(-1)
++    )
++    assert not torch.equal(binding.greedy_fn(hidden), unbiased.greedy_fn(hidden))
++
++
++def test_unknown_apply_is_rejected_without_execution(heads, standard):
++    make, _, _ = standard
++    model = make()
++
++    def unknown_apply(*args):
++        raise AssertionError("cold discovery executed an unknown GEMM")
++
++    model.lm_head.quant_method = SimpleNamespace(apply=unknown_apply)
++    assert not heads.resolve_output_head(model).supported
++
++
++@pytest.mark.parametrize(
++    "mutation",
++    ["forward", "hook"],
++)
++def test_standard_head_declines_processor_semantics_overrides(
++    heads, standard, mutation
++):
++    make, _, _ = standard
++    model = make()
++    processor = model.logits_processor
++    if mutation == "hook":
++        processor.register_forward_hook(lambda module, inputs, output: -output)
++    else:
++        setattr(processor, mutation, lambda *args: torch.zeros(1, 3))
++    assert not heads.resolve_output_head(model).supported
++
++
++def test_dynamic_head_metadata_is_rejected_without_running_getter(heads, standard):
++    model = new_standard(standard)
++    values = vars(model.projection)
++
++    class DynamicHead:
++        reads = 0
++
++        @property
++        def org_vocab_size(self):
++            self.reads += 1
++            return 5
++
++    head = DynamicHead()
++    head.__dict__.update(values)
++    model.projection = head
++    assert not heads.resolve_output_head(model).supported
++    assert head.reads == 0
++
++
++def test_batch_invariant_branch_keeps_compact_without_graph_claim(heads, standard):
++    model = new_standard(standard)
++    scope = type(model.projection.quant_method).apply.__globals__
++    scope["envs"].VLLM_BATCH_INVARIANT = True
++    binding = heads.resolve_output_head(model)
++    hidden = torch.ones(2, 3)
++    assert binding.supported
++    assert (
++        binding.graph_contract_json is None and binding.graph_input_fn(hidden) is None
++    )
++    assert torch.equal(
++        binding.greedy_fn(hidden), model.compute_logits(hidden).argmax(-1)
++    )
++
++
++class NonstandardModel:
++    def __init__(self):
++        self.calls = 0
++
++    def compute_logits(self, hidden):
++        self.calls += 1
++        logits = F.normalize(hidden) + torch.tensor([0.2, -0.3, 0.2])
++        logits[:, 1] = -float("inf")
++        return logits[:, [2, 0, 1]]
++
++
++class NonstandardAdapter:
++    def __init__(self, model):
++        self.model = model
++
++    def compute_logits(self, hidden):
++        return self.model.compute_logits(hidden)
++
++    def supports_compact_greedy(self):
++        return True
++
++    def output_head_contract(self):
++        return ("normalized-biased-masked-remapped-v1",)
++
++    def compute_greedy_token_ids(self, hidden):
++        return self.compute_logits(hidden).argmax(-1)
++
++    def get_compact_greedy_cudagraph_input(self, hidden):
++        return hidden[:1].contiguous()
++
++
++def test_public_explicit_adapter_owns_all_semantics_and_conflicts(heads):
++    assert heads is not None, "public OutputHead binding is missing"
++    model = NonstandardModel()
++    assert not heads.resolve_output_head(model).supported
++    heads.register_output_head_adapter(NonstandardModel, NonstandardAdapter)
++    binding = heads.resolve_output_head(model)
++    hidden = torch.tensor([[1.0, 3.0, -2.0], [1.0, 1.0, 1.0]])
++    assert binding.supported and binding.graph_contract_json is None
++    assert model.calls == 0
++    expected = model.compute_logits(hidden)
++    torch.testing.assert_close(binding.logits_fn(hidden), expected)
++    assert torch.equal(binding.greedy_fn(hidden), expected.argmax(-1))
++    assert binding.greedy_fn(hidden)[1].item() == 0  # Final ID wins the tie.
++    assert model.calls == 4
++    heads.register_output_head_adapter(NonstandardModel, NonstandardAdapter)
++    with pytest.raises(ValueError, match="already registered"):
++        heads.register_output_head_adapter(NonstandardModel, lambda model: None)
++
++
++def test_compact_uses_public_head_and_unsupported_calls_original_once(
++    heads, standard, monkeypatch
++):
++    assert heads is not None, "public OutputHead binding is missing"
++    make, _, _ = standard
++    compact = source(
++        monkeypatch,
++        "public_compact",
++        "vllm/model_executor/layers/compact_greedy_provider.py",
++    )
++    binding = compact.resolve_compact_greedy_provider(make())
++    assert binding.supported and binding.binding_verified
++    assert type(binding.provider) is heads.StandardOutputHeadAdapter
++    runner_adapter = source(
++        monkeypatch, "public_runner", "vllm/v1/worker/compact_greedy_backport.py"
++    )
++    model = NonstandardModel()
++    runner = SimpleNamespace(model=model, compact_greedy=None)
++    hidden = torch.tensor([[1.0, 2.0, 3.0]])
++    result, ids = runner_adapter.select(runner, hidden, None, None)
++    assert ids is None and result.shape == (1, 3) and model.calls == 1
++
++
++def test_registered_full_logits_none_and_original_fallback_execute_once(
++    heads, monkeypatch
++):
++    class NoneModel:
++        def __init__(self):
++            self.calls = 0
++
++        def compute_logits(self, hidden):
++            self.calls += 1
++            return None
++
++    runner_adapter = source(
++        monkeypatch, "none_runner", "vllm/v1/worker/compact_greedy_backport.py"
++    )
++    model = NoneModel()
++    runner = SimpleNamespace(model=model, compact_greedy=None)
++    assert not heads.resolve_output_head(model).supported and model.calls == 0
++    assert runner_adapter.select(runner, torch.ones(1, 3), None, None) == (None, None)
++    assert model.calls == 1
++    heads.register_output_head_adapter(NoneModel, NonstandardAdapter)
++    binding = heads.resolve_output_head(model)
++    assert binding.supported and model.calls == 1
++    assert binding.logits_fn(torch.ones(1, 3)) is None and model.calls == 2
++
++
++def test_public_adapter_failure_never_recomputes_original(heads):
++    assert heads is not None, "public OutputHead binding is missing"
++
++    class Broken(NonstandardAdapter):
++        def compute_greedy_token_ids(self, hidden):
++            self.model.calls += 1
++            raise RuntimeError("head failed after dispatch")
++
++    heads.register_output_head_adapter(NonstandardModel, Broken)
++    model = NonstandardModel()
++    binding = heads.resolve_output_head(model)
++    with pytest.raises(RuntimeError, match="after dispatch"):
++        binding.greedy_fn(torch.ones(1, 3))
++    assert model.calls == 1
++
++
++@pytest.mark.parametrize("transform", ["normalize", "mask", "remap"])
++def test_unproved_complete_head_keeps_original_semantics(heads, standard, transform):
++    class Normalize(PlainStandard):
++        def compute_logits(self, hidden):
++            return self.logits_processor(self.lm_head, F.normalize(hidden))
++
++    class Mask(PlainStandard):
++        def compute_logits(self, hidden):
++            logits = self.logits_processor(self.lm_head, hidden)
++            logits[:, 1] = -float("inf")
++            return logits
++
++    class Remap(PlainStandard):
++        def compute_logits(self, hidden):
++            logits = self.logits_processor(self.lm_head, hidden)
++            return logits[:, [2, 0, 1, 3, 4]]
++
++    make, _, _ = standard
++    model = {"normalize": Normalize, "mask": Mask, "remap": Remap}[transform]()
++    model.__dict__.update(vars(make()))
++    assert heads.discover_standard_head(model) is None
++    assert not heads.resolve_output_head(model).supported
++
++
++def test_dynamic_source_and_live_code_mismatch_fail_closed(heads, standard):
++    make, _, _ = standard
++    original = PlainStandard.compute_logits
++    names = tuple(
++        "other_processor" if x == "logits_processor" else x
++        for x in original.__code__.co_names
++    )
++    changed = FunctionType(
++        original.__code__.replace(co_names=names), original.__globals__
++    )
++    model_type = type("ChangedCode", (PlainStandard,), {"compute_logits": changed})
++    model = model_type()
++    model.__dict__.update(vars(make()))
++    assert not heads.resolve_output_head(model).supported
++
++    namespace: dict[str, Any] = {}
++    exec(
++        compile(
++            "def compute_logits(self, hidden):\n"
++            "    return self.logits_processor(self.lm_head, hidden)\n",
++            "<unavailable_head_source>",
++            "exec",
++        ),
++        namespace,
++    )
++    model_type = type("UnknownSource", (PlainStandard,), namespace)
++    model = model_type()
++    model.__dict__.update(vars(make()))
++    assert not heads.resolve_output_head(model).supported
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index a191aca4f514611f5f2a20402f7428bf94e6190a..10c702dcf8bc49981652c5b1d717c630d5e1cd84 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -641,6 +641,17 @@ class CompilationConfig:
+     """Sizes to capture cudagraph.
+     - None (default): capture sizes are inferred from vllm config.
+     - list[int]: capture sizes are specified as given."""
++    compact_greedy: bool = False
++    """Use admitted vocabulary-parallel greedy token output."""
++    sample_logits_cudagraph: bool = False
++    """Capture the compact greedy output head on supported CUDA backends."""
++    sample_logits_cudagraph_scope: Literal["decode", "all_admitted"] = "decode"
++    """Use decode-only replay, or all admitted phases with a provider contract."""
++    sample_logits_cudagraph_capture_sizes: list[int] | None = None
++    """Exact row counts; None inherits backbone capture sizes."""
++    sample_logits_cudagraph_max_bytes: int = 64 * 1024 * 1024
++    """Maximum retained output-head graph memory per rank."""
++
+     cudagraph_copy_inputs: bool = False
+     """Whether to copy input tensors for
+     cudagraph. If the caller can guarantee that the same input buffers
+@@ -793,6 +804,12 @@ class CompilationConfig:
+             "static_forward_context",
+             "pass_config",  # handled separately below
+             "dynamic_shapes_config",  # handled separately below
++            # These policies run after the final hidden states.
++            "compact_greedy",
++            "sample_logits_cudagraph",
++            "sample_logits_cudagraph_scope",
++            "sample_logits_cudagraph_capture_sizes",
++            "sample_logits_cudagraph_max_bytes",
+         }
+ 
+         from vllm.config.utils import get_hash_factors, hash_factors
+diff --git a/vllm/model_executor/layers/compact_greedy_provider.py b/vllm/model_executor/layers/compact_greedy_provider.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..137c805767c5bef8cbb1efb8f2d9e5ea881bad30
+--- /dev/null
++++ b/vllm/model_executor/layers/compact_greedy_provider.py
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Thin V1 compact-greedy bridge to the public output-head binding."""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++if TYPE_CHECKING:
++    from vllm.model_executor.layers.output_head import OutputHead
++
++
++@dataclass(frozen=True)
++class BoundCompactGreedyProvider:
++    provider: OutputHead | None = None
++    compute_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
++    graph_input_fn: Callable[[torch.Tensor], torch.Tensor | None] | None = None
++    contract_json: str | None = None
++    reason: str = "output_head_not_registered"
++    graph_contract_json: str | None = None
++
++    @property
++    def binding_verified(self) -> bool:
++        return (
++            self.provider is not None
++            and getattr(self.compute_fn, "__self__", None) is self.provider
++            and getattr(self.graph_input_fn, "__self__", None) is self.provider
++        )
++
++    @property
++    def supported(self) -> bool:
++        return (
++            not self.reason and self.contract_json is not None and self.binding_verified
++        )
++
++
++def resolve_compact_greedy_provider(model: Any) -> BoundCompactGreedyProvider:
++    """Adapt only a complete public output head; never invoke a model hook."""
++    from vllm.model_executor.layers.output_head import resolve_output_head
++
++    head = resolve_output_head(model)
++    return BoundCompactGreedyProvider(
++        head.output_head,
++        head.greedy_fn,
++        head.graph_input_fn,
++        head.contract_json,
++        head.reason,
++        head.graph_contract_json,
++    )
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 3541b97066862b544d6e85a0cacefb15dedd9dc2..4d5fd1ecf227f9ee893778af333db70c795df4f5 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """A layer that compute logits from hidden_stats."""
+ 
++import inspect
++
+ import torch
+ 
+ from vllm.distributed import (
+@@ -10,7 +12,21 @@ from vllm.distributed import (
+     tensor_model_parallel_gather,
+ )
+ from vllm.model_executor.custom_op import PluggableLayer
+-from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from vllm.model_executor.layers.batch_invariant import linear_batch_invariant
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++from vllm.model_executor.layers.output_head_discovery import _instance_members
++from vllm.model_executor.layers.utils import (
++    cpu_unquantized_gemm,
++    default_unquantized_gemm,
++    dispatch_unquantized_gemm,
++    rocm_unquantized_gemm,
++)
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    UnquantizedEmbeddingMethod,
++    VocabParallelEmbedding,
++    VocabParallelEmbeddingShardIndices,
++)
++from vllm.model_executor.parameter import BasevLLMParameter, ModelWeightParameter
+ from vllm.platforms import current_platform
+ 
+ 
+@@ -160,3 +176,103 @@ class LogitsProcessor(PluggableLayer):
+         s += f", org_vocab_size={self.org_vocab_size}"
+         s += f", scale={self.scale}, logits_as_input={self.logits_as_input}"
+         return s
++
++
++# Cold capability anchors: keeping both the function and its code rejects class
++# overrides and in-place code replacement before a standard head is rebound.
++# No capability checks or dispatch changes belong in the scoring hot path.
++# Importing the processor also freezes module lookup before model construction.
++_STANDARD_MODULE_LOOKUP = _instance_members
++_STANDARD_PROCESSOR_METHODS = tuple(
++    (name, getattr(LogitsProcessor, name), getattr(LogitsProcessor, name).__code__)
++    for name in (
++        "forward",
++        "_get_logits",
++        "_gather_logits",
++        "get_top_tokens",
++        "__call__",
++        "_call_impl",
++        "_wrapped_call_impl",
++    )
++)
++_STANDARD_QUANT_METHODS = tuple(
++    (owner, owner.apply, owner.apply.__code__)
++    for owner in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
++)
++_STANDARD_GEMM_METHODS = tuple(
++    (function, function.__code__)
++    for function in (
++        dispatch_unquantized_gemm,
++        default_unquantized_gemm,
++        cpu_unquantized_gemm,
++        rocm_unquantized_gemm,
++    )
++)
++_STANDARD_BATCH_INVARIANT = (linear_batch_invariant, linear_batch_invariant.__code__)
++_STANDARD_SHARD_METADATA = (
++    VocabParallelEmbeddingShardIndices,
++    tuple(
++        (
++            name,
++            descriptor := inspect.getattr_static(
++                VocabParallelEmbeddingShardIndices, name
++            ),
++            getter := getattr(descriptor, "fget", None),
++            getattr(getter, "__code__", None),
++        )
++        for name in (
++            "num_org_elements",
++            "num_added_elements",
++            "num_org_elements_padded",
++            "num_added_elements_padded",
++            "num_org_vocab_padding",
++            "num_added_vocab_padding",
++            "num_elements_padded",
++        )
++    ),
++)
++_STANDARD_TENSOR_METHODS = tuple(
++    (
++        owner,
++        tuple(
++            (
++                name,
++                descriptor := inspect.getattr_static(owner, name),
++                getattr(getattr(descriptor, "__func__", descriptor), "__code__", None),
++            )
++            for name in (
++                "__torch_function__",
++                "__torch_dispatch__",
++                "__getattribute__",
++                "__getitem__",
++                "__setitem__",
++                "shape",
++                "ndim",
++                "dtype",
++                "device",
++                "is_contiguous",
++            )
++        ),
++    )
++    for owner in (
++        torch.Tensor,
++        torch.nn.Parameter,
++        BasevLLMParameter,
++        ModelWeightParameter,
++    )
++)
++_STANDARD_FUNCTION_DEFAULTS = tuple(
++    (function, function.__defaults__, dict(function.__kwdefaults__ or {}))
++    for function in (
++        *(function for _, function, _ in _STANDARD_PROCESSOR_METHODS),
++        *(function for _, function, _ in _STANDARD_QUANT_METHODS),
++        *(function for function, _ in _STANDARD_GEMM_METHODS),
++        linear_batch_invariant,
++        *(
++            getattr(descriptor, "__func__", descriptor)
++            for _, methods in _STANDARD_TENSOR_METHODS
++            for _, descriptor, code in methods
++            if code is not None
++        ),
++    )
++)
+diff --git a/vllm/model_executor/layers/output_head.py b/vllm/model_executor/layers/output_head.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..62058dd3b57c18888d95101f1d740cf589aca214
+--- /dev/null
++++ b/vllm/model_executor/layers/output_head.py
+@@ -0,0 +1,655 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cold bindings for complete model output-head semantics.
++
++Automatic bindings prove the complete wrapper and then check public operator
++capabilities. Explicit adapters remain available for complete special heads.
++Bindings are resolved only at a safe cold initialization boundary and
++invalidated with model/TP/weight state.
++"""
++
++from __future__ import annotations
++
++import functools
++import hashlib
++import json
++import math
++from collections.abc import Callable
++from dataclasses import dataclass, replace
++from types import CodeType, FunctionType
++from typing import Any, Protocol
++
++import torch
++from torch.utils._python_dispatch import _get_current_dispatch_mode
++
++from vllm.model_executor.layers.output_head_discovery import (
++    _MISSING,
++    StandardHeadCall,
++    _attribute,
++    _class_member,
++    _instance_members,
++    discover_standard_head,
++)
++
++
++class OutputHead(Protocol):
++    """Complete hidden-to-final-score semantics and optional greedy capability.
++
++    compute_logits returns exactly the model's final Tensor or None. Greedy
++    must preserve the argmax of those final scores, including the final token
++    ID tie order. Its state contract covers frozen head/TP state. Graph input
++    preparation only describes the raw input: transforms belong in the captured
++    greedy callable. Cross-phase replay requires the optional explicit
++    compact_greedy_cudagraph_contract, never merely the presence of a method.
++    Standard automatic bindings admit ordinary torch.Tensor sample hidden;
++    tensor subclasses retain the original complete-head and sampler path.
++    """
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None: ...
++
++    def supports_compact_greedy(self) -> bool: ...
++
++    def output_head_contract(self) -> tuple[Any, ...] | None: ...
++
++    def compute_greedy_token_ids(self, hidden_states: torch.Tensor) -> torch.Tensor: ...
++
++    def get_compact_greedy_cudagraph_input(
++        self, hidden_states: torch.Tensor
++    ) -> torch.Tensor | None: ...
++
++
++def _serialize_contract(contract: tuple[Any, ...]) -> str:
++    def check(value, depth=0):
++        if depth > 16:
++            raise ValueError("provider contract nesting is too deep")
++        if value is None or type(value) in (bool, int, str):
++            return
++        if type(value) is float and math.isfinite(value):
++            return
++        if type(value) in (tuple, list):
++            for item in value:
++                check(item, depth + 1)
++            return
++        if type(value) is dict and all(type(key) is str for key in value):
++            for item in value.values():
++                check(item, depth + 1)
++            return
++        raise ValueError("provider contract must contain finite JSON metadata")
++
++    check(contract)
++    return json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
++
++
++@dataclass(frozen=True)
++class BoundOutputHead:
++    output_head: OutputHead | None = None
++    logits_fn: Callable[[torch.Tensor], torch.Tensor | None] | None = None
++    greedy_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
++    graph_input_fn: Callable[[torch.Tensor], torch.Tensor | None] | None = None
++    contract_json: str | None = None
++    reason: str = "output_head_not_registered"
++    graph_contract_json: str | None = None
++
++    @property
++    def binding_verified(self) -> bool:
++        return self.output_head is not None and all(
++            getattr(method, "__self__", None) is self.output_head
++            for method in (self.logits_fn, self.greedy_fn, self.graph_input_fn)
++        )
++
++    @property
++    def supported(self) -> bool:
++        return (
++            not self.reason and self.contract_json is not None and self.binding_verified
++        )
++
++
++@dataclass(frozen=True)
++class _Registration:
++    factory: Callable[[Any], OutputHead]
++    compute_logits: Callable
++
++
++_ADAPTERS: dict[type, _Registration] = {}
++_INVALID_FIELD = _MISSING
++
++
++def register_output_head_adapter(
++    model_type: type, factory: Callable[[Any], OutputHead]
++) -> None:
++    """Register a complete adapter for one exact class; reject conflicting owners.
++
++    Subclasses require separate reviewed registrations. Replacing compute_logits
++    invalidates the registration rather than silently transferring its contract.
++    Registration and mutation belong to the model's cold lifecycle.
++    """
++    compute = getattr(model_type, "compute_logits", None)
++    if (
++        not isinstance(model_type, type)
++        or not callable(factory)
++        or not callable(compute)
++    ):
++        raise ValueError(
++            "output head registration requires a class, factory and logits"
++        )
++    registration = _Registration(factory, compute)
++    previous = _ADAPTERS.get(model_type)
++    if previous is not None and previous != registration:
++        raise ValueError("output head adapter already registered for this exact class")
++    _ADAPTERS[model_type] = registration
++
++
++def _graph_contract(provider: OutputHead) -> str | None:
++    """Read optional cross-phase capability once without disabling compact."""
++    try:
++        method = getattr(provider, "compact_greedy_cudagraph_contract", None)
++        if not callable(method) or getattr(method, "__self__", None) is not provider:
++            return None
++        contract = method()
++        if (
++            type(contract) is not tuple
++            or not contract
++            or contract[0] != "phase_independent_sample_hidden_v1"
++        ):
++            return None
++        return _serialize_contract(contract)
++    except Exception:
++        # Optional metadata cannot disable the existing compact/decode paths.
++        return None
++
++
++def resolve_output_head(model: Any) -> BoundOutputHead:
++    """Prove and bind a full standard head, or a registered special adapter."""
++    automatic = BoundOutputHead(reason="standard_output_head_unproven")
++    call = discover_standard_head(model)
++    if call is not None:
++        try:
++            automatic = _bind_output_head(StandardOutputHeadAdapter(model, call))
++            if automatic.supported:
++                return automatic
++        except (AttributeError, TypeError, ValueError, NotImplementedError):
++            automatic = BoundOutputHead(reason="invalid_output_head_contract")
++    registration = _ADAPTERS.get(type(model))
++    if registration is None:
++        return automatic
++    original = getattr(model, "compute_logits", None)
++    if (
++        "compute_logits" in vars(model)
++        or getattr(original, "__self__", None) is not model
++        or getattr(original, "__func__", None) is not registration.compute_logits
++        or getattr(type(model), "compute_logits", None)
++        is not registration.compute_logits
++    ):
++        return BoundOutputHead(reason="model_compute_logits_changed")
++    try:
++        return _bind_output_head(registration.factory(model))
++    except (AttributeError, TypeError, ValueError, NotImplementedError):
++        return BoundOutputHead(reason="invalid_output_head_contract")
++
++
++def _bind_output_head(head: OutputHead) -> BoundOutputHead:
++    try:
++        logits = getattr(head, "compute_logits", None)
++        greedy = getattr(head, "compute_greedy_token_ids", None)
++        graph_input = getattr(head, "get_compact_greedy_cudagraph_input", None)
++        supports = getattr(head, "supports_compact_greedy", None)
++        contract_fn = getattr(head, "output_head_contract", None)
++        if (
++            not callable(logits)
++            or not callable(greedy)
++            or not callable(graph_input)
++            or not callable(supports)
++            or not callable(contract_fn)
++        ):
++            return BoundOutputHead(reason="invalid_output_head_interface")
++        if supports() is not True:
++            return BoundOutputHead(
++                head, logits, greedy, graph_input, reason="output_head_declined"
++            )
++        contract = contract_fn()
++        if type(contract) is not tuple or not contract:
++            return BoundOutputHead(reason="output_head_contract_missing")
++        bound = BoundOutputHead(
++            head, logits, greedy, graph_input, _serialize_contract(contract), ""
++        )
++        if not bound.binding_verified:
++            return BoundOutputHead(reason="output_head_methods_not_bound")
++        return replace(bound, graph_contract_json=_graph_contract(head))
++    except (AttributeError, TypeError, ValueError, NotImplementedError):
++        return BoundOutputHead(reason="invalid_output_head_contract")
++
++
++class StandardOutputHeadAdapter:
++    """Bind the existing standard logits processor after local shard validation."""
++
++    def __init__(self, model: Any, call: StandardHeadCall | None = None) -> None:
++        from vllm.distributed import get_tp_group
++        from vllm.model_executor.layers.logits_processor import (
++            _STANDARD_BATCH_INVARIANT,
++            _STANDARD_FUNCTION_DEFAULTS,
++            _STANDARD_GEMM_METHODS,
++            _STANDARD_MODULE_LOOKUP,
++            _STANDARD_PROCESSOR_METHODS,
++            _STANDARD_QUANT_METHODS,
++            _STANDARD_SHARD_METADATA,
++            _STANDARD_TENSOR_METHODS,
++            LogitsProcessor,
++        )
++
++        self._logits_fn = model.compute_logits
++        self._call = call if call is not None else discover_standard_head(model)
++        self._compute_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
++        self._contract: tuple[Any, ...] | None = None
++        self._graph_contract: tuple[Any, ...] | None = None
++        if self._call is None:
++            return
++        if _STANDARD_MODULE_LOOKUP is not _instance_members:
++            return
++        if (
++            torch._C._is_torch_function_mode_enabled()
++            or _get_current_dispatch_mode() is not None
++        ):
++            return
++        if not all(
++            _defaults_unchanged(function, defaults, kwdefaults)
++            for function, defaults, kwdefaults in _STANDARD_FUNCTION_DEFAULTS
++        ):
++            return
++        self._logits_fn = self._call.logits_fn
++        tp = get_tp_group()
++        head, processor, bias = self._call.head, self._call.processor, self._call.bias
++        quant = _plain_field(head, "quant_method")
++        quant_state = _instance_members(quant)
++        processor_state = _instance_members(processor)
++        if quant_state is None or processor_state is None:
++            return
++        known_apply = next(
++            (
++                function
++                for owner, function, code in _STANDARD_QUANT_METHODS
++                if type(quant) is owner
++                and "apply" not in quant_state
++                and _class_member(type(quant), "apply") is function
++                and function.__code__ is code
++            ),
++            None,
++        )
++        if not (
++            type(processor) is LogitsProcessor
++            and _ordinary_attributes(processor)
++            and _ordinary_attributes(head)
++            and known_apply is not None
++            and not any(
++                name in processor_state
++                or _class_member(type(processor), name) is not function
++                or function.__code__ is not code
++                for name, function, code in _STANDARD_PROCESSOR_METHODS
++            )
++            and _unhooked_module(processor)
++            and _unhooked_module(head)
++            and not torch.nn.modules.module._global_forward_hooks
++            and not torch.nn.modules.module._global_forward_pre_hooks
++            and _plain_field(processor, "logits_as_input") is False
++            and (
++                tp.world_size == 1 or _plain_field(processor, "use_all_gather") is True
++            )
++        ):
++            return
++        apply_capability = _standard_apply_capability(
++            known_apply, _STANDARD_GEMM_METHODS, _STANDARD_BATCH_INVARIANT
++        )
++        if apply_capability is None:
++            return
++        weight = _plain_field(head, "weight")
++        weight_capability = _standard_tensor_capability(
++            weight, _STANDARD_TENSOR_METHODS
++        )
++        if not (
++            weight_capability is not None
++            and weight.ndim == 2
++            and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
++            and weight.is_contiguous()
++        ):
++            return
++        bias_capability = (
++            None
++            if bias is None
++            else _standard_tensor_capability(bias, _STANDARD_TENSOR_METHODS)
++        )
++        if bias is not None and not (
++            bias_capability is not None
++            and bias.ndim == 1
++            and bias.shape[0] == weight.shape[0]
++            and bias.dtype == weight.dtype
++            and bias.device == weight.device
++            and bias.is_contiguous()
++        ):
++            return
++        vocab, partition = (
++            _plain_field(processor, "org_vocab_size"),
++            int(weight.shape[0]),
++        )
++        scale, soft_cap = (
++            _plain_field(processor, "scale"),
++            _plain_field(processor, "soft_cap"),
++        )
++        shard, rank, world = (
++            _plain_field(head, "shard_indices"),
++            tp.rank_in_group,
++            tp.world_size,
++        )
++        shard_metadata = _standard_shard_metadata(shard, _STANDARD_SHARD_METADATA)
++        if shard_metadata is None:
++            return
++        shard_state, shard_contract = shard_metadata
++        integer_state = (
++            vocab,
++            rank,
++            world,
++            *(
++                _plain_field(head, name)
++                for name in ("org_vocab_size", "num_embeddings", "num_added_embeddings")
++            ),
++            *(
++                shard_state[name]
++                for name in (
++                    "org_vocab_start_index",
++                    "org_vocab_end_index",
++                    "num_org_elements_padded",
++                    "num_added_elements_padded",
++                    "num_org_vocab_padding",
++                )
++            ),
++        )
++        if (
++            not all(type(value) is int for value in integer_state)
++            or type(scale) not in (int, float)
++            or soft_cap is not None
++            and type(soft_cap) not in (int, float)
++        ):
++            return
++        start, end = min(rank * partition, vocab), min((rank + 1) * partition, vocab)
++        if not (
++            0 <= rank < world
++            and 0 < vocab < 2**24
++            and partition * world >= vocab
++            and _plain_field(head, "org_vocab_size")
++            == _plain_field(head, "num_embeddings")
++            == vocab
++            and _plain_field(head, "num_added_embeddings") == 0
++            and shard_state["org_vocab_start_index"] == start
++            and shard_state["org_vocab_end_index"] == end
++            and end > start
++            and shard_state["padded_org_vocab_start_index"] == rank * partition
++            and shard_state["padded_org_vocab_end_index"] == (rank + 1) * partition
++            and shard_state["added_vocab_start_index"]
++            == shard_state["added_vocab_end_index"]
++            == shard_state["padded_added_vocab_start_index"]
++            == shard_state["padded_added_vocab_end_index"]
++            == vocab
++            and shard_state["num_org_elements_padded"] == partition
++            and shard_state["num_added_elements_padded"] == 0
++            and shard_state["num_org_vocab_padding"] == partition - (end - start)
++            and math.isfinite(scale)
++            and scale > 0
++            and (soft_cap is None or math.isfinite(soft_cap) and soft_cap > 0)
++        ):
++            return
++        self._compute_fn = (
++            functools.partial(processor.get_top_tokens, head)
++            if bias is None
++            else functools.partial(processor.get_top_tokens, head, embedding_bias=bias)
++        )
++        self._contract = (
++            "standard_logits_processor_v2",
++            self._call.contract,
++            tuple(
++                _implementation_contract(fn) for _, fn, _ in _STANDARD_PROCESSOR_METHODS
++            ),
++            apply_capability[0],
++            shard_contract,
++            weight_capability,
++            world,
++            vocab,
++            partition,
++            int(weight.shape[1]),
++            str(weight.dtype),
++            scale,
++            soft_cap,
++            None
++            if bias is None
++            else (tuple(bias.shape), str(bias.dtype), bias_capability),
++        )
++        graph = apply_capability[1]
++        if graph is not None:
++            self._graph_contract = (
++                "phase_independent_sample_hidden_v1",
++                self._contract,
++                graph,
++            )
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        """Preserve the complete model head's public full-logits behavior."""
++        return self._logits_fn(hidden_states)
++
++    def supports_compact_greedy(self) -> bool:
++        return self._contract is not None
++
++    def output_head_contract(self) -> tuple[Any, ...] | None:
++        return self._contract
++
++    def compute_greedy_token_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self._compute_fn is None:
++            raise RuntimeError("standard head did not satisfy compact greedy contract")
++        return self._compute_fn(hidden_states)
++
++    def compact_greedy_cudagraph_contract(self) -> tuple[Any, ...] | None:
++        """Only sample hidden and frozen standard-head/TP state affect tokens."""
++        return self._graph_contract
++
++    def get_compact_greedy_cudagraph_input(
++        self, hidden_states: torch.Tensor
++    ) -> torch.Tensor | None:
++        if (
++            self._graph_contract is not None
++            and type(hidden_states) is torch.Tensor
++            and hidden_states.ndim == 2
++        ):
++            return hidden_states[:1].contiguous()
++        return None
++
++
++def _ordinary_attributes(value: Any) -> bool:
++    return _instance_members(value) is not None
++
++
++def _plain_field(value: Any, name: str, default: Any = _INVALID_FIELD) -> Any:
++    """Read plain module state without evaluating a property or custom lookup."""
++    if _instance_members(value) is None:
++        return _INVALID_FIELD
++    descriptor = _class_member(type(value), name)
++    if (
++        descriptor is not _MISSING
++        and _class_member(type(descriptor), "__get__") is not _MISSING
++    ):
++        return _INVALID_FIELD
++    field = _attribute(value, name)
++    return default if field is _MISSING else field
++
++
++def _defaults_unchanged(function, defaults, kwdefaults) -> bool:
++    actual = function.__kwdefaults__ or {}
++    return (
++        function.__defaults__ is defaults
++        and actual.keys() == kwdefaults.keys()
++        and all(actual[key] is value for key, value in kwdefaults.items())
++    )
++
++
++def _unhooked_module(module: Any) -> bool:
++    return not any(
++        _plain_field(module, name, None)
++        for name in (
++            "_forward_hooks",
++            "_forward_pre_hooks",
++            "_backward_hooks",
++            "_backward_pre_hooks",
++            "_compiled_call_impl",
++        )
++    )
++
++
++def _implementation_contract(function: Callable) -> tuple[str, str, str]:
++    def normalize(value):
++        if isinstance(value, CodeType):
++            return (
++                value.co_code.hex(),
++                value.co_argcount,
++                value.co_posonlyargcount,
++                value.co_kwonlyargcount,
++                value.co_nlocals,
++                value.co_stacksize,
++                value.co_flags,
++                getattr(value, "co_exceptiontable", b"").hex(),
++                tuple(normalize(item) for item in value.co_consts),
++                value.co_names,
++                value.co_varnames,
++                value.co_freevars,
++                value.co_cellvars,
++            )
++        if isinstance(value, bytes):
++            return ("bytes", value.hex())
++        if isinstance(value, tuple):
++            return tuple(normalize(item) for item in value)
++        if value is Ellipsis:
++            return ("ellipsis",)
++        if isinstance(value, frozenset):
++            return ("frozenset", sorted(normalize(item) for item in value))
++        return value
++
++    serialized = json.dumps(normalize(function.__code__), separators=(",", ":"))
++    return (
++        function.__module__,
++        function.__qualname__,
++        hashlib.sha256(serialized.encode()).hexdigest(),
++    )
++
++
++def _standard_tensor_capability(value, anchors) -> tuple[Any, ...] | None:
++    for owner, methods in anchors:
++        if type(value) is not owner:
++            continue
++        implementations = []
++        for name, descriptor, code in methods:
++            if _class_member(owner, name) is not descriptor:
++                return None
++            function = getattr(descriptor, "__func__", descriptor)
++            if getattr(function, "__code__", None) is not code:
++                return None
++            if code is not None:
++                implementations.append(_implementation_contract(function))
++        return (
++            "standard_tensor_dispatch_v1",
++            str(torch.__version__),
++            owner.__module__,
++            owner.__qualname__,
++            tuple(implementations),
++        )
++    return None
++
++
++def _standard_shard_metadata(shard, anchor):
++    """Derive the public shard properties without executing a property getter."""
++    owner, properties = anchor
++    if type(shard) is not owner or _instance_members(shard) is None:
++        return None
++    implementations = []
++    for name, descriptor, getter, code in properties:
++        if (
++            type(descriptor) is not property
++            or _class_member(owner, name) is not descriptor
++            or type(getter) is not FunctionType
++            or descriptor.fget is not getter
++            or getter.__code__ is not code
++            or getter.__defaults__ is not None
++            or getter.__kwdefaults__ is not None
++        ):
++            return None
++        implementations.append(_implementation_contract(getter))
++    raw = {
++        name: _plain_field(shard, name)
++        for name in (
++            "padded_org_vocab_start_index",
++            "padded_org_vocab_end_index",
++            "padded_added_vocab_start_index",
++            "padded_added_vocab_end_index",
++            "org_vocab_start_index",
++            "org_vocab_end_index",
++            "added_vocab_start_index",
++            "added_vocab_end_index",
++        )
++    }
++    if not all(type(value) is int for value in raw.values()):
++        return None
++    raw["num_org_elements"] = raw["org_vocab_end_index"] - raw["org_vocab_start_index"]
++    raw["num_added_elements"] = (
++        raw["added_vocab_end_index"] - raw["added_vocab_start_index"]
++    )
++    raw["num_org_elements_padded"] = (
++        raw["padded_org_vocab_end_index"] - raw["padded_org_vocab_start_index"]
++    )
++    raw["num_added_elements_padded"] = (
++        raw["padded_added_vocab_end_index"] - raw["padded_added_vocab_start_index"]
++    )
++    raw["num_org_vocab_padding"] = (
++        raw["num_org_elements_padded"] - raw["num_org_elements"]
++    )
++    return raw, ("standard_vocab_shard_metadata_v1", tuple(implementations))
++
++
++def _standard_apply_capability(apply: Callable, anchors, batch_anchor):
++    """Check the active public implementation and separately declare replay."""
++    (dispatch, dispatch_code), (default, _) = anchors[:2]
++    scope = apply.__globals__
++    dispatch_fn = scope.get("dispatch_unquantized_gemm")
++    if (
++        not callable(dispatch_fn)
++        or dispatch_fn is not dispatch
++        or getattr(dispatch_fn, "__code__", None) is not dispatch_code
++    ):
++        return None
++    envs, platform = scope.get("envs"), scope.get("current_platform")
++    if envs is None or platform is None:
++        return None
++    batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
++    uses_batch_invariant = batch_invariant and platform.is_cuda_alike()
++    if uses_batch_invariant:
++        kernel, code = batch_anchor
++        if (
++            not callable(kernel)
++            or scope.get("linear_batch_invariant") is not kernel
++            or getattr(kernel, "__code__", None) is not code
++        ):
++            return None
++    else:
++        kernel = dispatch_fn()
++        if not any(kernel is fn and fn.__code__ is code for fn, code in anchors[1:]):
++            return None
++    contract = (
++        "standard_unquantized_apply_v1",
++        _implementation_contract(apply),
++        _implementation_contract(dispatch_fn),
++        _implementation_contract(kernel),
++        batch_invariant,
++        uses_batch_invariant,
++    )
++    if uses_batch_invariant or kernel is not default:
++        # These are distinct implementations without a cross-phase declaration.
++        return contract, None
++    graph = (
++        "standard_default_gemm_phase_independent_v1",
++        _implementation_contract(dispatch_fn),
++        _implementation_contract(default),
++        batch_invariant,
++    )
++    return contract, graph
+diff --git a/vllm/model_executor/layers/output_head_discovery.py b/vllm/model_executor/layers/output_head_discovery.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea75190de17f4240e3553bd98414caf7ed601a96
+--- /dev/null
++++ b/vllm/model_executor/layers/output_head_discovery.py
+@@ -0,0 +1,354 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cold proof of complete standard output-head calls, without model execution."""
++
++from __future__ import annotations
++import __future__
++
++import ast
++import hashlib
++import inspect
++import json
++import textwrap
++from collections.abc import Callable
++from dataclasses import dataclass
++from types import (
++    CodeType,
++    FunctionType,
++    GetSetDescriptorType,
++    MemberDescriptorType,
++    MethodType,
++    SimpleNamespace,
++)
++from typing import Any
++
++from torch.nn import Module
++from torch.nn.modules import module as torch_module
++
++_MISSING = object()
++_TYPE_MRO = type.__dict__["__mro__"]
++_TYPE_DICT = type.__dict__["__dict__"]
++
++
++@dataclass(frozen=True)
++class StandardHeadCall:
++    """Actual call operands and a portable proof of the complete model entry."""
++
++    processor: Any
++    head: Any
++    bias: Any
++    logits_fn: Callable
++    contract: tuple
++
++
++def _class_member(cls: type, name: str) -> Any:
++    # Direct built-in descriptors also handle Protocol/ABC metaclasses without
++    # consulting user-defined metaclass properties or attribute lookup hooks.
++    for base in _TYPE_MRO.__get__(cls, type(cls)):
++        members = _TYPE_DICT.__get__(base, type(base))
++        if name in members:
++            return members[name]
++    return _MISSING
++
++
++# SimpleNamespace's native slot belongs to SimpleNamespace on CPython 3.11 and
++# to object on 3.13. Its immutable builtin type is safe to inspect directly;
++# this capability does not extend to namespace subclasses or their descriptors.
++_NAMESPACE_GETATTRIBUTE = _class_member(SimpleNamespace, "__getattribute__")
++_NAMESPACE_DICT = _class_member(SimpleNamespace, "__dict__")
++
++
++def _module_lookup_origin(function: Any) -> bool:
++    """Decline an already replaced lookup when this cold module is imported."""
++    if type(function) is not FunctionType:
++        return False
++    code = function.__code__
++    module_members = vars(torch_module)
++    return (
++        function.__module__ == "torch.nn.modules.module"
++        and function.__qualname__ == "Module.__getattr__"
++        and function.__globals__ is module_members
++        and code.co_name == "__getattr__"
++        and getattr(code, "co_qualname", "Module.__getattr__") == "Module.__getattr__"
++        and code.co_filename == module_members.get("__file__")
++        and not code.co_freevars
++        and not function.__closure__
++    )
++
++
++# Import this module with the public LogitsProcessor's cold anchors, before
++# model construction. Keep both identities: replacing only __code__ otherwise
++# changes the behavior of the same function object. Origin checks also decline
++# ordinary pre-import replacements; this does not attest a modified Torch package.
++_MODULE_GETATTR = _class_member(Module, "__getattr__")
++_MODULE_LOOKUP_CANONICAL = _module_lookup_origin(_MODULE_GETATTR)
++_MODULE_GETATTR_CODE = (
++    _MODULE_GETATTR.__code__ if type(_MODULE_GETATTR) is FunctionType else None
++)
++
++
++def _instance_members(owner: Any) -> dict | None:
++    """Read only a normal instance dict, never a user descriptor or lookup hook."""
++    cls = type(owner)
++    lookup = _class_member(cls, "__getattribute__")
++    if cls is SimpleNamespace:
++        if lookup is not _NAMESPACE_GETATTRIBUTE:
++            return None
++    elif lookup is not object.__getattribute__ or any(
++        base is SimpleNamespace for base in _TYPE_MRO.__get__(cls, type(cls))
++    ):
++        return None
++    fallback = _class_member(cls, "__getattr__")
++    if fallback is not _MISSING and (
++        not _MODULE_LOOKUP_CANONICAL
++        or fallback is not _MODULE_GETATTR
++        or _class_member(Module, "__getattr__") is not _MODULE_GETATTR
++        or _MODULE_GETATTR.__code__ is not _MODULE_GETATTR_CODE
++    ):
++        return None
++    descriptor = _class_member(cls, "__dict__")
++    if cls is SimpleNamespace and descriptor is not _NAMESPACE_DICT:
++        return None
++    if type(descriptor) not in (GetSetDescriptorType, MemberDescriptorType):
++        return None
++    members = descriptor.__get__(owner, cls)
++    return members if type(members) is dict else None
++
++
++def _attribute(owner: Any, name: str) -> Any:
++    members = _instance_members(owner)
++    if members is None:
++        return _MISSING
++    declared = _class_member(type(owner), name)
++    if (
++        declared is not _MISSING
++        and _class_member(type(declared), "__get__") is not _MISSING
++    ):
++        return _MISSING
++    if name in members:
++        return members[name]
++    if declared is not _MISSING:
++        return declared
++    if isinstance(owner, Module):
++        for table_name in ("_parameters", "_buffers", "_modules"):
++            table = members.get(table_name)
++            if type(table) is dict and name in table:
++                return table[name]
++    return _MISSING
++
++
++def _path(node: ast.expr, receiver: str) -> tuple[str, ...] | None:
++    names = []
++    while isinstance(node, ast.Attribute):
++        names.append(node.attr)
++        node = node.value
++    if not isinstance(node, ast.Name) or node.id != receiver or not names:
++        return None
++    return tuple(reversed(names))
++
++
++def _resolve(owner: Any, path: tuple[str, ...]) -> Any:
++    for name in path:
++        owner = _attribute(owner, name)
++        if owner is _MISSING:
++            break
++    return owner
++
++
++def _code_fields(code: CodeType) -> tuple:
++    # Line tables/locations/qualname are metadata. CO_NESTED reflects where a
++    # function was defined, and does not change this closure-free function body.
++    # The restricted body only needs None, a docstring and keyword-name tuples.
++    # Reject altered code constants before equality could invoke user Python.
++    for value in code.co_consts:
++        if not (
++            value is None
++            or type(value) is str
++            or type(value) is tuple
++            and all(type(name) is str for name in value)
++        ):
++            raise ValueError("nonliteral output-head code constant")
++    return (
++        code.co_code.hex(),
++        code.co_consts,
++        code.co_names,
++        code.co_varnames,
++        code.co_argcount,
++        code.co_posonlyargcount,
++        code.co_kwonlyargcount,
++        code.co_nlocals,
++        code.co_stacksize,
++        code.co_flags & ~inspect.CO_NESTED,
++        code.co_freevars,
++        code.co_cellvars,
++        getattr(code, "co_exceptiontable", b"").hex(),
++    )
++
++
++def _proven_call(function: FunctionType) -> tuple[ast.Call, str, str, str] | None:
++    """Validate all syntax before compiling it; never execute even annotations."""
++    code = function.__code__
++    if function.__closure__ or code.co_freevars or code.co_cellvars:
++        return None
++    if (
++        function.__defaults__
++        or function.__kwdefaults__
++        or "__wrapped__" in vars(function)
++    ):
++        return None
++    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
++    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
++        return None
++    node = tree.body[0]
++    arguments = node.args.posonlyargs + node.args.args
++    if (
++        node.decorator_list
++        or getattr(node, "type_params", [])
++        or len(arguments) != 2
++        or node.args.vararg is not None
++        or node.args.kwarg is not None
++        or node.args.kwonlyargs
++        or node.args.defaults
++    ):
++        return None
++    receiver, hidden = (argument.arg for argument in arguments)
++    body = node.body
++    if (
++        body
++        and isinstance(body[0], ast.Expr)
++        and isinstance(body[0].value, ast.Constant)
++        and type(body[0].value.value) is str
++    ):
++        body = body[1:]
++    call = None
++    if (
++        len(body) == 1
++        and isinstance(body[0], ast.Return)
++        or (
++            len(body) == 2
++            and isinstance(body[0], ast.Assign)
++            and len(body[0].targets) == 1
++            and isinstance(body[0].targets[0], ast.Name)
++            and isinstance(body[1], ast.Return)
++            and isinstance(body[1].value, ast.Name)
++            and body[1].value.id == body[0].targets[0].id
++        )
++    ):
++        call = body[0].value
++    if not isinstance(call, ast.Call):
++        return None
++    callee = _path(call.func, receiver)
++    if callee is None:
++        return None
++    # Only the two allowed call signatures may reach compilation. This also
++    # excludes hidden global/default/closure inputs and arbitrary Python work.
++    delegation = (
++        len(callee) >= 2
++        and callee[-1] == "compute_logits"
++        and len(call.args) == 1
++        and not call.keywords
++        and isinstance(call.args[0], ast.Name)
++        and call.args[0].id == hidden
++    )
++    leaf = (
++        len(call.args) in (2, 3)
++        and _path(call.args[0], receiver) is not None
++        and isinstance(call.args[1], ast.Name)
++        and call.args[1].id == hidden
++        and (
++            not call.keywords
++            or len(call.args) == 2
++            and len(call.keywords) == 1
++            and call.keywords[0].arg == "embedding_bias"
++        )
++    )
++    if not delegation and not leaf:
++        return None
++    bias = call.args[2:] or [keyword.value for keyword in call.keywords]
++    if bias and not (
++        _path(bias[0], receiver) is not None
++        or isinstance(bias[0], ast.Constant)
++        and bias[0].value is None
++    ):
++        return None
++    for argument in arguments:
++        argument.annotation = None
++    node.returns = None
++    flags = 0
++    for feature in __future__.all_feature_names:
++        flags |= getattr(__future__, feature).compiler_flag
++    compiled = compile(
++        tree,
++        "<output-head-proof>",
++        "exec",
++        flags=code.co_flags & flags,
++        dont_inherit=True,
++    )
++    candidate = next(value for value in compiled.co_consts if type(value) is CodeType)
++    fields = _code_fields(code)
++    if fields != _code_fields(candidate):
++        return None
++    fingerprint = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
++    return call, receiver, "delegate" if delegation else "leaf", fingerprint
++
++
++def discover_standard_head(
++    model: Any, *, max_depth: int = 8
++) -> StandardHeadCall | None:
++    """Prove the complete active wrapper and statically bind its call operands.
++
++    Callee/head capability is deliberately left to the public output-head layer.
++    Unknown syntax, dynamic lookup or unavailable/mismatched source declines.
++    No model method, descriptor, tensor operation or device probe is executed.
++    """
++    if type(max_depth) is not int or max_depth <= 0:
++        return None
++    owner = model
++    root: Callable | None = None
++    chain: list[tuple] = []
++    seen: set[int] = set()
++    try:
++        for _ in range(max_depth):
++            if id(owner) in seen:
++                return None
++            seen.add(id(owner))
++            members = _instance_members(owner)
++            function = _class_member(type(owner), "compute_logits")
++            if (
++                members is None
++                or "compute_logits" in members
++                or type(function) is not FunctionType
++            ):
++                return None
++            method = MethodType(function, owner)
++            if root is None:
++                root = method
++            proof = _proven_call(function)
++            if proof is None:
++                return None
++            call, receiver, kind, fingerprint = proof
++            callee_path = _path(call.func, receiver)
++            assert callee_path is not None
++            if kind == "delegate":
++                child_path = callee_path[:-1]
++                chain.append((fingerprint, kind, child_path))
++                owner = _resolve(owner, child_path)
++                if owner is _MISSING:
++                    return None
++                continue
++            head_path = _path(call.args[0], receiver)
++            assert head_path is not None
++            processor = _resolve(owner, callee_path)
++            head = _resolve(owner, head_path)
++            bias_nodes = call.args[2:] or [keyword.value for keyword in call.keywords]
++            bias_path = _path(bias_nodes[0], receiver) if bias_nodes else None
++            bias = _resolve(owner, bias_path) if bias_path else None
++            if processor is _MISSING or head is _MISSING or bias is _MISSING:
++                return None
++            chain.append((fingerprint, kind, callee_path, head_path, bias_path))
++            return StandardHeadCall(
++                processor, head, bias, root, ("standard_head_call_v1", tuple(chain))
++            )
++    except (AttributeError, OSError, TypeError, ValueError, SyntaxError, StopIteration):
++        return None
++    return None
+diff --git a/vllm/v1/worker/compact_greedy_backport.py b/vllm/v1/worker/compact_greedy_backport.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1605eef86e5dfca2adfdde2cd976fb054273fc7c
+--- /dev/null
++++ b/vllm/v1/worker/compact_greedy_backport.py
+@@ -0,0 +1,543 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""V1 adapter for admitted ordinary greedy token output."""
++
++from __future__ import annotations
++
++import json
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++if TYPE_CHECKING:
++    from vllm.sampling_params import SamplingParams
++    from vllm.v1.worker.gpu.sample_logits_graph import SampleLogitsGraph
++
++_METADATA_FIELDS = (
++    "all_greedy",
++    "all_random",
++    "max_num_logprobs",
++    "logprob_token_ids",
++    "no_penalties",
++    "allowed_token_ids_mask",
++    "bad_words_token_ids",
++    "logitsprocs",
++)
++
++
++def compact_greedy_request_eligible(params: SamplingParams) -> bool:
++    """Retain the original conservative request gate before bypassing sampling."""
++    return (
++        params.temperature == 0.0
++        and params.logprobs is None
++        and params.prompt_logprobs is None
++        and getattr(params, "logprob_token_ids", None) is None
++        and getattr(params, "prompt_logprob_token_ids", None) is None
++        and params.presence_penalty == 0.0
++        and params.frequency_penalty == 0.0
++        and params.repetition_penalty == 1.0
++        and params.min_tokens == 0
++        and not params.logit_bias
++        and not params.allowed_token_ids
++        and not params.bad_words
++        and not params._bad_words_token_ids
++        and params.structured_outputs is None
++        and getattr(params, "thinking_token_budget", None) is None
++        and getattr(params, "trace_decode_token_ids", None) is None
++        and params.extra_args is None
++        and not getattr(params, "watermarking", False)
++        and getattr(params, "repetition_detection", None) is None
++        and not getattr(params, "logits_processors", None)
++        and params.top_k <= 0
++        and params.top_p == 1.0
++        and params.min_p == 0.0
++    )
++
++
++@dataclass(frozen=True)
++class GreedyTokenOutput:
++    sampled_token_ids: torch.Tensor
++
++    def __post_init__(self) -> None:
++        if (
++            self.sampled_token_ids.ndim != 1
++            or self.sampled_token_ids.dtype != torch.int64
++        ):
++            raise ValueError("greedy tokens must be a 1D int64 tensor")
++
++
++def metadata_reasons(metadata, builtins) -> list[str]:
++    """Recheck actual sampler state, including custom and live built-in processors."""
++    if any(not hasattr(metadata, name) for name in _METADATA_FIELDS):
++        return ["unknown_metadata_schema"]
++    reasons = []
++    checks = (
++        ("greedy", metadata.all_greedy is True and metadata.all_random is False),
++        (
++            "logprobs",
++            metadata.max_num_logprobs is None and not metadata.logprob_token_ids,
++        ),
++        ("penalties", metadata.no_penalties is True),
++        ("allowed_mask", metadata.allowed_token_ids_mask is None),
++        ("bad_words", not metadata.bad_words_token_ids),
++    )
++    for name, okay in checks:
++        if not okay:
++            reasons.append(name)
++    holder = getattr(metadata, "thinking_budget_state_holder", None)
++    if holder is not None and (
++        not hasattr(holder, "has_tracked_requests") or holder.has_tracked_requests()
++    ):
++        reasons.append("thinking_budget")
++    processors = metadata.logitsprocs
++    if any(
++        type(getattr(processors, name, None)) is not list
++        for name in ("non_argmax_invariant", "argmax_invariant")
++    ):
++        return reasons + ["unknown_processor_schema"]
++    for processor in list(processors.non_argmax_invariant) + list(
++        processors.argmax_invariant
++    ):
++        active = True
++        for kind, attribute in builtins:
++            if type(processor) is kind:
++                active = bool(getattr(processor, attribute, True))
++                break
++        if active:
++            reasons.append("active_or_custom_processor")
++    return reasons
++
++
++def processor_contract(metadata):
++    """Admit only built-ins whose activity follows shared request lifecycle data."""
++    from vllm.v1.sample.logits_processor.builtin import (
++        LogitBiasLogitsProcessor,
++        MinPLogitsProcessor,
++        MinTokensLogitsProcessor,
++    )
++    from vllm.v1.sample.logits_processor.state import LogitsProcessors
++
++    processors = getattr(metadata, "logitsprocs", None)
++    if (
++        any(not hasattr(metadata, name) for name in _METADATA_FIELDS)
++        or type(processors) is not LogitsProcessors
++        or getattr(metadata, "thinking_budget_state_holder", None) is not None
++    ):
++        return None
++    builtins = {
++        MinTokensLogitsProcessor: ("min_toks", dict),
++        LogitBiasLogitsProcessor: ("biases", dict),
++        MinPLogitsProcessor: ("min_p_count", int),
++    }
++    contract = []
++    for name in ("non_argmax_invariant", "argmax_invariant"):
++        members = getattr(processors, name, None)
++        if type(members) is not list:
++            return None
++        for processor in members:
++            schema = builtins.get(type(processor))
++            if schema is None:
++                return None
++            attribute, expected = schema
++            if type(getattr(processor, attribute, None)) is not expected:
++                return None
++            contract.append(
++                (
++                    name,
++                    type(processor).__module__,
++                    type(processor).__qualname__,
++                    attribute,
++                )
++            )
++    return tuple(contract)
++
++
++class Manager:
++    def __init__(
++        self,
++        runner,
++        supported,
++        reason,
++        static_records,
++        binding,
++        epoch,
++        *,
++        tp_group=None,
++    ):
++        from vllm.v1.sample.logits_processor.builtin import (
++            LogitBiasLogitsProcessor,
++            MinPLogitsProcessor,
++            MinTokensLogitsProcessor,
++        )
++
++        self.runner = runner
++        self.supported = supported
++        self.reason = reason
++        self.static_records = static_records
++        self.provider_binding = binding
++        self.compute_fn: Any = binding.compute_fn if supported else None
++        self.graph_input_fn = binding.graph_input_fn if supported else None
++        self.binding_epoch = epoch
++        self.graph_input_contract = None
++        self.head_graph_scope = getattr(
++            runner.compilation_config, "sample_logits_cudagraph_scope", "decode"
++        )
++        self.head_graph_contract_json = (
++            binding.graph_contract_json
++            if supported and self.head_graph_scope == "all_admitted"
++            else None
++        )
++        self.head_graph: SampleLogitsGraph | None = None
++        self.calls = self.hits = self.consumed = 0
++        self.fallback_reasons = {}
++        self.admission = {}
++        self.prompt_logprob_request_ids = set()
++        self.processors = getattr(
++            runner.input_batch.sampling_metadata, "logitsprocs", None
++        )
++        self.builtins = (
++            (MinTokensLogitsProcessor, "min_toks"),
++            (LogitBiasLogitsProcessor, "biases"),
++            (MinPLogitsProcessor, "min_p_count"),
++        )
++        self.tp_world_size = (
++            tp_group.world_size
++            if tp_group is not None
++            else getattr(
++                getattr(runner, "parallel_config", None), "tensor_parallel_size", 1
++            )
++        )
++
++    def fallback(self, reason):
++        self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
++
++    def produce(self, hidden, *, eligible=False):
++        ids = (
++            self.head_graph.run(hidden, eligible=eligible)
++            if self.head_graph is not None
++            else self.compute_fn(hidden)
++        )
++        self.hits += 1
++        return GreedyTokenOutput(ids)
++
++    def snapshot(self) -> dict:
++        return dict(
++            enabled=self.runner.compilation_config.compact_greedy,
++            supported=self.supported,
++            reason=self.reason,
++            calls=self.calls,
++            hits=self.hits,
++            consumed=self.consumed,
++            fallbacks=sum(self.fallback_reasons.values()),
++            fallback_reasons=dict(self.fallback_reasons),
++        )
++
++
++def initialize(runner) -> None:
++    # V2 borrows V1 weight methods but does not own this V1 state.
++    if not hasattr(runner, "compact_greedy"):
++        return
++    if (
++        not getattr(
++            getattr(runner, "compilation_config", None), "compact_greedy", False
++        )
++        or runner.compact_greedy is not None
++    ):
++        return
++    from vllm import envs
++    from vllm.distributed import get_pp_group, get_tp_group
++    from vllm.model_executor.layers.compact_greedy_provider import (
++        resolve_compact_greedy_provider,
++    )
++    from vllm.v1.sample.sampler import Sampler
++
++    tp = get_tp_group()
++    processors = processor_contract(runner.input_batch.sampling_metadata)
++    execution_supported = (
++        get_pp_group().world_size == 1
++        and runner.speculative_config is None
++        and runner.lora_config is None
++        and not runner.is_pooling_model
++        and not runner.broadcast_pp_output
++        and not runner.parallel_config.use_ubatching
++        and runner.parallel_config.data_parallel_size == 1
++        and getattr(runner.vllm_config, "weight_transfer_config", None) is None
++        and type(runner.sampler) is Sampler
++        and not envs.VLLM_COMPUTE_NANS_IN_LOGITS
++        and processors is not None
++        # Live requests predate this manager's shared lifecycle cache (reload).
++        # Keep their original path until a subsequent clean cold initialization.
++        and not runner.requests
++    )
++    binding: Any = (
++        resolve_compact_greedy_provider(runner.get_model())
++        if execution_supported
++        else None
++    )
++    supported = binding is not None and binding.supported
++    epoch = getattr(runner, "_compact_greedy_epoch", 0) + 1
++    runner._compact_greedy_epoch = epoch
++    common = None
++    if supported:
++        common = dict(
++            provider_module=type(binding.provider).__module__,
++            provider_type=type(binding.provider).__qualname__,
++            contract=binding.contract_json,
++            epoch=epoch,
++            processor_contract=processors,
++        )
++    local = dict(rank=tp.rank_in_group, supported=supported, common=common)
++    with torch.inference_mode(False):
++        peers: list[Any] = [None] * tp.world_size
++        torch.distributed.all_gather_object(peers, local, group=tp.cpu_group)
++    ready = bool(
++        supported
++        and len(peers) == tp.world_size
++        and all(type(record) is dict for record in peers)
++        and sorted(record.get("rank", -1) for record in peers)
++        == list(range(tp.world_size))
++        and all(
++            record.get("supported") and record.get("common") == common
++            for record in peers
++        )
++    )
++    runner.compact_greedy = Manager(
++        runner,
++        ready,
++        "" if ready else "provider_or_execution_or_tp_contract_unsupported",
++        peers,
++        binding,
++        epoch,
++        tp_group=tp,
++    )
++    if not ready:
++        from vllm.logger import init_logger
++
++        init_logger(__name__).info(
++            "Compact greedy disabled: %s; provider=%s",
++            runner.compact_greedy.reason,
++            binding.reason if binding is not None else "execution_unsupported",
++        )
++
++
++def update_requests(runner, scheduler_output) -> None:
++    """Cache admission from broadcast lifecycle events, including streaming reuse.
++
++    Pausing/resuming retains the same cached request. New request data replaces
++    the entry even when the request ID or local state object is reused.
++    """
++    manager = runner.compact_greedy
++    if manager is None or not manager.supported:
++        return
++    for request_id in scheduler_output.finished_req_ids:
++        manager.admission.pop(request_id, None)
++        manager.prompt_logprob_request_ids.discard(request_id)
++    for request in scheduler_output.scheduled_new_reqs:
++        params = request.sampling_params
++        try:
++            eligible = (
++                params is not None
++                and request.lora_request is None
++                and compact_greedy_request_eligible(params)
++            )
++        except AttributeError:
++            eligible = False
++        # The runner can retain prompt-logprob state while a request is paused,
++        # or across streaming replacement. Conservatively clear only on finish.
++        if params is not None and getattr(params, "prompt_logprobs", None) is not None:
++            manager.prompt_logprob_request_ids.add(request.req_id)
++        # Sampling parameters change only via these shared lifecycle events.
++        # Identity below is a local integrity check, never a TP request version.
++        manager.admission[request.req_id] = (params, eligible)
++
++
++def select(
++    runner,
++    hidden,
++    scheduler_output,
++    cudagraph_mode,
++    *,
++    uniform_decode=False,
++    max_query_len=0,
++    speculative=False,
++):
++    """Choose admitted compact output or exactly one original full-logits call.
++
++    Backbone Graph mode permits small-graph replay only after strict greedy
++    admission. Prefill and uncaptured sizes use the same compact callable.
++    """
++    manager = runner.compact_greedy
++    if manager is not None:
++        manager.calls += 1
++        reason = None
++        if not manager.supported:
++            reason = "model_or_execution_unsupported"
++        else:
++            # Every worker receives this same scheduler output. Only shared
++            # request facts choose between different head collective shapes.
++            scheduled_ids = scheduler_output.num_scheduled_tokens
++            request_rejected = False
++            for request_id in scheduled_ids:
++                state = runner.requests.get(request_id)
++                params = getattr(state, "sampling_params", None)
++                cached = manager.admission.get(request_id)
++                if state is None or cached is None or cached[0] is not params:
++                    raise RuntimeError("compact request lifecycle contract changed")
++                request_rejected |= not cached[1]
++            batch = runner.input_batch
++            batch_ids = batch.req_ids[: batch.num_reqs]
++            if len(batch_ids) != len(scheduled_ids) or set(batch_ids) != set(
++                scheduled_ids
++            ):
++                raise RuntimeError("compact scheduled request layout contract changed")
++            if scheduler_output.has_structured_output_requests:
++                reason = "grammar"
++            elif manager.prompt_logprob_request_ids:
++                reason = "prompt_logprobs"
++            elif request_rejected:
++                reason = "request_features"
++            else:
++                # A local violation must abort before scoring, never silently
++                # pick the full head while peers enter compact collectives.
++                if type(hidden) is not torch.Tensor:
++                    raise RuntimeError("compact sample_tensor_type contract changed")
++                if hidden.ndim != 2 or hidden.shape[0] != batch.num_reqs:
++                    raise RuntimeError("compact sample_layout contract changed")
++                if (
++                    runner.num_prompt_logprobs
++                    or metadata_reasons(batch.sampling_metadata, manager.builtins)
++                    or batch.sampling_metadata.logitsprocs is not manager.processors
++                ):
++                    raise RuntimeError("compact sampling metadata contract changed")
++        if reason is None:
++            eligible = False
++            if manager.head_graph is not None:
++                from vllm.v1.worker.compact_greedy_graph import scope_eligible
++
++                eligible = scope_eligible(
++                    manager.head_graph_scope,
++                    cudagraph_mode,
++                    uniform_decode=uniform_decode,
++                    max_query_len=max_query_len,
++                    speculative=speculative,
++                )
++            return None, manager.produce(hidden, eligible=eligible)
++        manager.fallback(reason)
++    return runner.model.compute_logits(hidden), None
++
++
++def consume(runner, output, logits, spec_decode_metadata):
++    from vllm.v1.outputs import SamplerOutput
++
++    if (
++        logits is not None
++        or spec_decode_metadata is not None
++        or metadata_reasons(
++            runner.input_batch.sampling_metadata, runner.compact_greedy.builtins
++        )
++    ):
++        raise RuntimeError(
++            "typed greedy result no longer matches the admitted sampler state"
++        )
++    ids = output.sampled_token_ids
++    if ids.shape != (runner.input_batch.num_reqs,):
++        raise RuntimeError("typed greedy result row contract changed")
++    runner.compact_greedy.consumed += 1
++    return SamplerOutput(
++        sampled_token_ids=ids.to(torch.int32).unsqueeze(-1), logprobs_tensors=None
++    )
++
++
++def invalidate(runner) -> None:
++    """Release the old binding before load/reload; initialize after that lifecycle."""
++    pending = getattr(runner, "execute_model_state", None)
++    if pending is not None and getattr(pending, "greedy_output", None) is not None:
++        raise RuntimeError("Consume pending compact tokens before changing weights")
++    manager = getattr(runner, "compact_greedy", None)
++    if manager is not None:
++        if manager.head_graph is not None:
++            from vllm.v1.worker import compact_greedy_graph
++
++            compact_greedy_graph.invalidate(runner)
++        runner._compact_greedy_history = snapshot(runner)
++        manager.admission.clear()
++        manager.prompt_logprob_request_ids.clear()
++        manager.compute_fn = None
++        manager.graph_input_fn = None
++        manager.provider_binding = None
++        manager.graph_input_contract = None
++        runner.compact_greedy = None
++        runner._compact_greedy_disabled_reason = "weights_changed_requires_prepare"
++        from vllm.logger import init_logger
++
++        init_logger(__name__).info(
++            "Compact greedy invalidated; safe cold initialization is required"
++        )
++
++
++def snapshot(runner) -> dict:
++    if runner.compact_greedy is not None:
++        value = runner.compact_greedy.snapshot()
++    else:
++        value = dict(
++            enabled=runner.compilation_config.compact_greedy,
++            supported=False,
++            reason=(
++                getattr(runner, "_compact_greedy_disabled_reason", "not_initialized")
++                if runner.compilation_config.compact_greedy
++                else "configuration_disabled"
++            ),
++            calls=0,
++            hits=0,
++            consumed=0,
++            fallbacks=0,
++            fallback_reasons={},
++        )
++    history = getattr(runner, "_compact_greedy_history", {})
++    for name in ("hits", "consumed", "calls", "fallbacks"):
++        value[name] += history.get(name, 0)
++    for reason, count in history.get("fallback_reasons", {}).items():
++        value["fallback_reasons"][reason] = (
++            value["fallback_reasons"].get(reason, 0) + count
++        )
++    return value
++
++
++def provider_snapshot(runner) -> dict:
++    """Read cached provider identity and typed-result counters without device reads."""
++    state = snapshot(runner)
++    manager = getattr(runner, "compact_greedy", None)
++    binding = manager.provider_binding if manager is not None else None
++    provider = binding.provider if binding is not None else None
++    compute = manager.compute_fn if manager is not None else None
++    graph_input = manager.graph_input_fn if manager is not None else None
++    verified = bool(
++        manager is not None
++        and manager.supported
++        and provider is not None
++        and getattr(compute, "__self__", None) is provider
++        and getattr(graph_input, "__self__", None) is provider
++        and manager.binding_epoch == getattr(runner, "_compact_greedy_epoch", 0)
++    )
++    return dict(
++        enabled=state["enabled"],
++        supported=state["supported"],
++        reason=state["reason"],
++        provider_module=type(provider).__module__ if provider is not None else None,
++        provider_type=type(provider).__qualname__ if provider is not None else None,
++        callable_module=getattr(compute, "__module__", None),
++        callable_qualname=getattr(compute, "__qualname__", None),
++        binding_verified=verified,
++        binding_epoch=getattr(runner, "_compact_greedy_epoch", 0),
++        contract=json.loads(binding.contract_json)
++        if binding is not None and binding.contract_json is not None
++        else None,
++        input_contract=(
++            json.loads(json.dumps(manager.graph_input_contract))
++            if manager is not None and manager.graph_input_contract is not None
++            else None
++        ),
++        issued=state["hits"],
++        consumed=state["consumed"],
++    )
+diff --git a/vllm/v1/worker/compact_greedy_graph.py b/vllm/v1/worker/compact_greedy_graph.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..704ee4a462d398122775ea8a2958152e0d0379ff
+--- /dev/null
++++ b/vllm/v1/worker/compact_greedy_graph.py
+@@ -0,0 +1,251 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cold lifecycle for the compact greedy token-output graph.
++
++No full-logits graph or sampler policy lives here. The greedy adapter admits
++requests; this adapter prepares the same callable at worker-group safe points.
++"""
++
++import json
++
++
++def scope_eligible(scope, mode, *, uniform_decode, max_query_len, speculative):
++    """Admission is unchanged; only the captured head's replay scope differs."""
++    if scope == "all_admitted":
++        return not speculative
++    return scope == "decode" and decode_eligible(
++        mode,
++        uniform_decode=uniform_decode,
++        max_query_len=max_query_len,
++        speculative=speculative,
++    )
++
++
++def decode_eligible(mode, *, uniform_decode, max_query_len, speculative):
++    return (
++        mode is not None
++        and getattr(mode, "name", str(mode).rsplit(".", 1)[-1]) != "NONE"
++        and uniform_decode
++        and max_query_len == 1
++        and not speculative
++    )
++
++
++def capture_device_supported(device):
++    return device.type == "cuda"
++
++
++def capture_size_plan(explicit, inherited, capacity):
++    sizes = (inherited if explicit is None else explicit) or []
++    if any(type(size) is not int or size <= 0 for size in sizes):
++        raise ValueError("compact graph sizes must be positive integers")
++    return sorted({size for size in sizes if size <= capacity})
++
++
++def provider_input_contract(template, reference):
++    """Validate a real input template using metadata, without device data reads."""
++    import torch
++
++    if not (
++        isinstance(template, torch.Tensor)
++        and isinstance(reference, torch.Tensor)
++        and template.ndim >= 2
++        and template.ndim == reference.ndim
++        and template.is_contiguous()
++        and tuple(template.shape[1:]) == tuple(reference.shape[1:])
++        and template.stride() == reference.stride()
++        and template.dtype == reference.dtype
++        and template.device == reference.device
++    ):
++        return None
++    return dict(
++        shape=list(template.shape),
++        stride=list(template.stride()),
++        dtype=str(template.dtype),
++        device_type=template.device.type,
++    )
++
++
++def snapshot(runner):
++    manager = runner.compact_greedy
++    graph = manager.head_graph if manager is not None else None
++    value = (
++        graph.snapshot()
++        if graph is not None
++        else dict(
++            output_kind="token_ids",
++            status="disabled",
++            prepared=False,
++            reason=getattr(runner, "_compact_graph_reason", "configuration_disabled"),
++            keys=[],
++            capture_keys=[],
++            capture_count=0,
++            replays=0,
++            replay_count=0,
++            fallback_count=0,
++            invalidations=0,
++            retained_bytes=0,
++            max_memory_bytes=runner.compilation_config.sample_logits_cudagraph_max_bytes,
++        )
++    )
++    value["enabled"] = runner.compilation_config.sample_logits_cudagraph
++    value["scope"] = getattr(
++        manager,
++        "head_graph_scope",
++        getattr(runner.compilation_config, "sample_logits_cudagraph_scope", "decode"),
++    )
++    contract = getattr(manager, "head_graph_contract_json", None)
++    value["provider_graph_contract"] = json.loads(contract) if contract else None
++    value["binding_epoch"] = getattr(manager, "binding_epoch", 0)
++    history = getattr(runner, "_compact_graph_history", {})
++    for key in (
++        "capture_count",
++        "replays",
++        "replay_count",
++        "fallback_count",
++        "invalidations",
++    ):
++        value[key] += history.get(key, 0)
++    return value
++
++
++def invalidate(runner):
++    """Drain only a live graph before replacing weights or callable storage."""
++    manager = runner.compact_greedy
++    if manager is not None and manager.head_graph is not None:
++        import torch
++
++        torch.accelerator.synchronize(runner.device)
++        manager.head_graph.invalidate("weights_changed_requires_prepare")
++        runner._compact_graph_history = snapshot(runner)
++        manager.head_graph = None
++    runner._compact_graph_reason = "weights_changed_requires_prepare"
++
++
++def prepare(runner):
++    import torch
++
++    from vllm.config import CUDAGraphMode, set_current_vllm_config
++    from vllm.distributed import get_pp_group, get_tp_group
++    from vllm.distributed.parallel_state import graph_capture
++    from vllm.logger import init_logger
++    from vllm.v1.worker.gpu.sample_logits_graph import SampleLogitsGraph
++
++    logger = init_logger(__name__)
++    config, manager = runner.compilation_config, runner.compact_greedy
++    if not config.sample_logits_cudagraph:
++        return
++    if manager is not None and manager.head_graph is not None:
++        raise RuntimeError("compact graph already prepared; invalidate first")
++    tp = get_tp_group()
++    scope = getattr(config, "sample_logits_cudagraph_scope", "decode")
++    contract = getattr(manager, "head_graph_contract_json", None)
++
++    def agree(value):
++        with torch.inference_mode(False):
++            peers = [None] * tp.world_size
++            torch.distributed.all_gather_object(peers, value, group=tp.cpu_group)
++        return peers
++
++    sizes = capture_size_plan(
++        config.sample_logits_cudagraph_capture_sizes,
++        config.cudagraph_capture_sizes,
++        runner.scheduler_config.max_num_seqs,
++    )
++    supported = (
++        (scope == "decode" or scope == "all_admitted" and contract is not None)
++        and capture_device_supported(runner.device)
++        and config.compact_greedy
++        and manager is not None
++        and manager.supported
++        and not runner.model_config.enforce_eager
++        and config.cudagraph_mode != CUDAGraphMode.NONE
++        and get_pp_group().world_size == 1
++        and runner.speculative_config is None
++        and runner.lora_config is None
++        and not runner.is_pooling_model
++        and not runner.parallel_config.use_ubatching
++        and runner.parallel_config.data_parallel_size == 1
++        and getattr(runner.vllm_config, "weight_transfer_config", None) is None
++        and not getattr(runner.vllm_config, "use_cumem_cudagraph_pool", False)
++        and not getattr(runner.model_config, "enable_sleep_mode", False)
++        and not getattr(runner.model_config, "enable_cumem_allocator", False)
++        and bool(sizes)
++    )
++    plan = dict(
++        supported=bool(supported),
++        sizes=sizes,
++        output_kind="token_ids",
++        budget=config.sample_logits_cudagraph_max_bytes,
++        scope=scope,
++        provider_graph_contract=contract,
++        binding_epoch=getattr(manager, "binding_epoch", 0),
++    )
++    peers = agree(plan)
++    if not supported or not peers or any(peer != plan for peer in peers):
++        runner._compact_graph_reason = (
++            "provider_phase_independent_graph_contract_unavailable"
++            if scope == "all_admitted" and contract is None
++            else "capability_or_rank_disagreement"
++        )
++        logger.info("Compact token graph disabled: %s", runner._compact_graph_reason)
++        return
++    with torch.inference_mode(), set_current_vllm_config(runner.vllm_config):
++        _, example = runner._dummy_run(
++            1,
++            cudagraph_runtime_mode=CUDAGraphMode.NONE,
++            uniform_decode=True,
++            allow_microbatching=False,
++            skip_eplb=True,
++            remove_lora=False,
++        )
++        if example is None:
++            raise RuntimeError("compact graph dummy run returned no sample hidden")
++        template = manager.graph_input_fn(example)
++        input_contract = provider_input_contract(template, example)
++        plan = dict(phase="provider_input", contract=input_contract)
++        inputs = agree(plan)
++        if input_contract is None or not inputs or any(peer != plan for peer in inputs):
++            runner._compact_graph_reason = (
++                "provider_graph_input_unsupported_or_rank_disagreement"
++            )
++            logger.info(
++                "Compact token graph disabled: %s", runner._compact_graph_reason
++            )
++            return
++        manager.graph_input_contract = input_contract
++        graph_manager = SampleLogitsGraph(
++            manager.compute_fn,
++            max_memory_bytes=config.sample_logits_cudagraph_max_bytes,
++            output_kind="token_ids",
++        )
++        pool = torch.cuda.graph_pool_handle()
++        with graph_capture(runner.device) as context:
++
++            def capture(call):
++                torch.accelerator.synchronize(runner.device)
++                reserved = torch.accelerator.memory_reserved(runner.device)
++                free = torch.cuda.mem_get_info(runner.device)[0]
++                graph = torch.cuda.CUDAGraph()
++                with torch.cuda.graph(graph, pool=pool, stream=context.stream):
++                    output = call()
++                torch.accelerator.synchronize(runner.device)
++                cost = max(
++                    torch.accelerator.memory_reserved(runner.device) - reserved,
++                    free - torch.cuda.mem_get_info(runner.device)[0],
++                    output.numel() * output.element_size(),
++                )
++                return graph, output, cost
++
++            graph_manager.prepare(template, sizes, agree=agree, capture=capture)
++        torch.accelerator.synchronize(runner.device)
++        manager.head_graph = graph_manager
++        status = graph_manager.snapshot()
++        logger.info(
++            "Compact token graph status=%s reason=%s keys=%s retained=%d budget=%d",
++            status["status"],
++            status["reason"],
++            status["keys"],
++            status["retained_bytes"],
++            status["max_memory_bytes"],
++        )
+diff --git a/vllm/v1/worker/gpu/sample_logits_graph.py b/vllm/v1/worker/gpu/sample_logits_graph.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1aee5e3b99edadbcf9b37193c990c4a5e0a51fe
+--- /dev/null
++++ b/vllm/v1/worker/gpu/sample_logits_graph.py
+@@ -0,0 +1,321 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Exact-shape CUDA graphs with explicit logits or greedy-token output.
++
++The runner owns capture contexts, pools and lifecycle. This module knows neither
++InputBatch nor sampling policy. ``agree`` is a cold all-gather over TP ranks;
++replay never adds a control collective or host/device synchronization.
++"""
++
++from collections.abc import Callable, Sequence
++from dataclasses import dataclass
++from threading import get_ident
++from typing import Any, Literal, Protocol
++
++import torch
++
++
++class ReplayGraph(Protocol):
++    def replay(self) -> None: ...
++
++
++@dataclass
++class _Entry:
++    graph: ReplayGraph
++    input: torch.Tensor
++    output: torch.Tensor
++
++
++# Capture must report retained graph/pool bytes including workspace, not just
++# the returned tensor. The stable input is allocated outside capture and counted
++# by the core. All captures of this instance use one isolated pool.
++Capture = Callable[[Callable[[], torch.Tensor]], tuple[ReplayGraph, torch.Tensor, int]]
++Agree = Callable[[Any], list[Any]]
++
++
++class SampleLogitsGraph:
++    """One model instance's optional, bounded sample-output graphs.
++
++    prepare/invalidate may only run at a worker-group safe lifecycle point with
++    no in-flight users. The owner must invalidate before weights, quantization
++    storage, adapters or callable state are replaced. A new prepare is explicit;
++    no lazy hot-path capture or recapture occurs.
++    """
++
++    def __init__(
++        self,
++        compute_logits: Callable[[torch.Tensor], torch.Tensor],
++        *,
++        max_memory_bytes: int,
++        output_kind: Literal["logits", "token_ids"] = "logits",
++    ) -> None:
++        if max_memory_bytes < 0:
++            raise ValueError("max_memory_bytes must be nonnegative")
++        self.compute_logits = compute_logits
++        if output_kind not in ("logits", "token_ids"):
++            raise ValueError("unknown sample graph output kind")
++        self.output_kind = output_kind
++        self.max_memory_bytes = max_memory_bytes
++        self._entries: dict[int, _Entry] = {}
++        self._keys: frozenset[int] = frozenset()
++        self._signature: tuple[Any, ...] | None = None
++        self._device: torch.device | None = None
++        self._status = "unprepared"
++        self._reason = ""
++        self._capture_count = 0
++        self._replays = 0
++        self._fallbacks = 0
++        self._invalidations = 0
++        self._retained_bytes = 0
++        self._producer: tuple[int, int | None] | None = None
++
++    def _producer_id(self) -> tuple[int, int | None]:
++        stream = (
++            torch.cuda.current_stream(self._device).cuda_stream
++            if self._device is not None and self._device.type == "cuda"
++            else None
++        )
++        return get_ident(), stream
++
++    @staticmethod
++    def _input_signature(x: torch.Tensor) -> tuple[Any, ...]:
++        # Device indices are local to each rank and must not be cold-compared.
++        # The actual local device is checked separately at replay.
++        return (tuple(x.shape[1:]), tuple(x.stride()), str(x.dtype), x.device.type)
++
++    @torch.inference_mode()
++    def prepare(
++        self,
++        input_example: torch.Tensor | None,
++        capture_sizes: Sequence[int],
++        *,
++        agree: Agree,
++        capture: Capture,
++    ) -> None:
++        if self._status == "failed":
++            raise RuntimeError("sample-logits capture failed; worker must exit")
++        if self._entries:
++            raise RuntimeError("invalidate sample-logits graphs before re-preparing")
++        sizes = tuple(sorted({n for n in capture_sizes if n > 0}, reverse=True))
++        supported = (
++            input_example is not None
++            and input_example.ndim >= 2
++            and input_example.is_contiguous()
++            and self.max_memory_bytes > 0
++            and bool(sizes)
++        )
++        signature = self._input_signature(input_example) if supported else None
++        plan = {
++            "phase": "plan",
++            "output_kind": self.output_kind,
++            "signature": signature,
++            "sizes": sizes,
++            "budget": self.max_memory_bytes,
++        }
++        peers = agree(plan)
++        if not supported or not peers or any(peer != plan for peer in peers):
++            self._disable("unsupported_or_rank_disagreement")
++            return
++        assert input_example is not None
++        self._signature = signature
++        self._device = input_example.device
++        self._status = "preparing"
++        try:
++            # Probe the real callable, rather than deriving activation precision
++            # or vocabulary width from an lm_head/checkpoint tensor. Choose the
++            # smaller configured exact sizes first. Reserve half the budget for
++            # graph workspaces/allocator overhead; measured capture costs below
++            # remain authoritative. This is admission, never batch padding.
++            probe_input = input_example.new_zeros((1, *input_example.shape[1:]))
++            probe_output = self.compute_logits(probe_input)
++            probe_valid = (
++                isinstance(probe_output, torch.Tensor)
++                and self._valid_output(probe_output)
++                and probe_output.shape[0] == 1
++            )
++            row_bytes = 0
++            output_contract = None
++            if probe_valid:
++                row_bytes = (
++                    probe_input.numel() * probe_input.element_size()
++                    + probe_output.numel() * probe_output.element_size()
++                )
++                output_contract = (
++                    tuple(probe_output.shape[1:]),
++                    str(probe_output.dtype),
++                )
++            probe = {
++                "phase": "probe",
++                "output": output_contract,
++                "row_bytes": row_bytes,
++            }
++            probes = agree(probe)
++            del probe_input, probe_output
++            if not probe_valid or not probes or any(peer != probe for peer in probes):
++                self._disable("unsupported_output_or_rank_disagreement")
++                return
++            selected = []
++            estimated_bytes = 0
++            for rows in reversed(sizes):
++                if estimated_bytes + rows * row_bytes <= self.max_memory_bytes // 2:
++                    selected.append(rows)
++                    estimated_bytes += rows * row_bytes
++            for rows in reversed(selected):
++                stable_input = input_example.new_zeros((rows, *input_example.shape[1:]))
++                # Warm up the ORIGINAL callable including its TP collectives.
++                warm_output = self.compute_logits(stable_input)
++                if not isinstance(warm_output, torch.Tensor) or not self._valid_output(
++                    warm_output
++                ):
++                    raise RuntimeError(
++                        "sample callable violated the declared output contract"
++                    )
++                if warm_output.shape[0] != rows:
++                    raise RuntimeError(
++                        "sample-logits callable changed the sample row count"
++                    )
++                input_bytes = stable_input.numel() * stable_input.element_size()
++                output_bytes = warm_output.numel() * warm_output.element_size()
++                output_signature = (tuple(warm_output.shape), str(warm_output.dtype))
++                decision = {
++                    "phase": "budget",
++                    "rows": rows,
++                    "output": output_signature,
++                    "fits": self._retained_bytes + input_bytes + output_bytes
++                    <= self.max_memory_bytes,
++                }
++                decisions = agree(decision)
++                del warm_output
++                if not decisions or any(d != decision for d in decisions):
++                    self._disable("output_or_budget_rank_disagreement")
++                    return
++                if not decision["fits"]:
++                    continue
++
++                # Bind each entry's stable input, never a loop variable that can
++                # later change. Capture errors propagate to worker-group teardown.
++                def capture_call(x: torch.Tensor = stable_input) -> torch.Tensor:
++                    return self.compute_logits(x)
++
++                graph, output, graph_bytes = capture(capture_call)
++                self._capture_count += 1
++                if graph_bytes < output_bytes:
++                    raise RuntimeError(
++                        "capture did not account for retained logits storage"
++                    )
++                if (
++                    tuple(output.shape) != output_signature[0]
++                    or str(output.dtype) != output_signature[1]
++                ):
++                    raise RuntimeError("captured sample-logits output contract changed")
++                self._retained_bytes += input_bytes + graph_bytes
++                self._entries[rows] = _Entry(graph, stable_input, output)
++                # Pool/workspace costs are opaque until capture. Bound retained
++                # state before readiness and before entering the next capture.
++                resident = {
++                    "phase": "resident",
++                    "fits": self._retained_bytes <= self.max_memory_bytes,
++                }
++                residents = agree(resident)
++                if not residents or not all(
++                    r == {"phase": "resident", "fits": True} for r in residents
++                ):
++                    self._disable("memory_budget")
++                    return
++
++            manifest = {"phase": "ready", "keys": tuple(sorted(self._entries))}
++            manifests = agree(manifest)
++            if not manifests or any(peer != manifest for peer in manifests):
++                raise RuntimeError(
++                    "sample-logits ready manifest differs across TP ranks"
++                )
++            self._keys = frozenset(self._entries)
++            if self._keys:
++                self._status = "ready"
++                self._reason = ""
++            else:
++                self._disable("empty_or_memory_budget")
++        except Exception:
++            # Never recover one rank after it may have entered a collective.
++            # Keep partial storage alive until the worker owner tears down.
++            self._status = "failed"
++            raise
++
++    def _disable(self, reason: str) -> None:
++        self._entries.clear()
++        self._keys = frozenset()
++        self._retained_bytes = 0
++        self._signature = None
++        self._device = None
++        self._producer = None
++        self._status = "disabled"
++        self._reason = reason
++
++    def _valid_output(self, output: torch.Tensor) -> bool:
++        if self.output_kind == "token_ids":
++            return output.ndim == 1 and output.dtype == torch.int64
++        return output.ndim == 2
++
++    @torch.inference_mode()
++    def run(self, hidden_states: torch.Tensor, *, eligible: bool) -> torch.Tensor:
++        if self._status == "failed":
++            raise RuntimeError("sample-logits capture failed; worker must exit")
++        rows = hidden_states.shape[0]
++        if not eligible or self._status != "ready" or rows not in self._keys:
++            self._fallbacks += 1
++            return self.compute_logits(hidden_states)
++        if (
++            hidden_states.device != self._device
++            or self._input_signature(hidden_states) != self._signature
++        ):
++            # A frozen key must have the negotiated contract on EVERY rank.
++            # Local eager fallback here could mismatch another rank's graph
++            # collective. Storage/layout changes require cold invalidation.
++            raise RuntimeError("sample-logits frozen input contract changed")
++        entry = self._entries.get(rows)
++        if entry is None:
++            raise RuntimeError("sample-logits frozen manifest entry is missing")
++        # This runner uses one producer stream/thread. Different producer
++        # streams can race on the shared static buffers even for different keys.
++        # Capture's stream is deliberately not the producer contract: the first
++        # actual replay establishes it after startup.
++        producer = self._producer_id()
++        if self._producer is None:
++            self._producer = producer
++        elif producer != self._producer:
++            raise RuntimeError(
++                "sample-logits replay requires one producer stream/thread"
++            )
++        entry.input.copy_(hidden_states)
++        entry.graph.replay()
++        self._replays += 1
++        # Sampler/async consumers may retain or mutate the result. Queue an
++        # owned snapshot on the current stream, including for small token IDs.
++        return entry.output.clone()
++
++    def invalidate(self, reason: str) -> None:
++        self._disable(reason)
++        self._signature = None
++        self._device = None
++        self._status = "invalidated"
++        self._invalidations += 1
++
++    def snapshot(self) -> dict[str, Any]:
++        """Cold diagnostics only; this performs no device reads or collectives."""
++        keys = sorted(self._keys)
++        return {
++            "output_kind": self.output_kind,
++            "status": self._status,
++            "reason": self._reason,
++            "prepared": self._status == "ready",
++            "keys": keys,
++            "capture_keys": keys,
++            "capture_count": self._capture_count,
++            "replays": self._replays,
++            "replay_count": self._replays,
++            "fallback_count": self._fallbacks,
++            "invalidations": self._invalidations,
++            "retained_bytes": self._retained_bytes,
++            "max_memory_bytes": self.max_memory_bytes,
++            "input_signature": self._signature,
++        }
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 67de3b70b259e6eab1cbba3cbb528561e4442876..40eb8c6b902728b6da3f9c51354c55b4e24504d3 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -193,7 +193,8 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+ from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
+ from vllm.v1.structured_output.utils import apply_grammar_bitmask
+ from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
+-from vllm.v1.worker import mamba_utils
++from vllm.v1.worker import compact_greedy_backport, compact_greedy_graph, mamba_utils
++from vllm.v1.worker.compact_greedy_backport import GreedyTokenOutput
+ from vllm.v1.worker.cp_utils import (
+     check_attention_cp_compatibility,
+     get_total_cp_world_size,
+@@ -405,7 +406,7 @@ class ExecuteModelState(NamedTuple):
+     sample_tokens(), after execute_model() returns None."""
+ 
+     scheduler_output: "SchedulerOutput"
+-    logits: torch.Tensor
++    logits: torch.Tensor | None
+     spec_decode_metadata: SpecDecodeMetadata | None
+     spec_decode_common_attn_metadata: CommonAttentionMetadata | None
+     hidden_states: torch.Tensor
+@@ -414,6 +415,8 @@ class ExecuteModelState(NamedTuple):
+     ec_connector_output: ECConnectorOutput | None
+     cudagraph_stats: CUDAGraphStat | None
+     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
++    greedy_output: GreedyTokenOutput | None = None
++    greedy_request_ids: tuple[str, ...] | None = None
+ 
+ 
+ class GPUModelRunner(
+@@ -894,6 +897,7 @@ class GPUModelRunner(
+         set_offloader(create_offloader(self.offload_config))
+ 
+         # Ephemeral state transferred between execute_model() and sample_tokens().
++        self.compact_greedy: compact_greedy_backport.Manager | None = None
+         self.execute_model_state: ExecuteModelState | None = None
+         self.kv_connector_output: KVConnectorOutput | None = None
+         self.mamba_state_idx: dict[str, int] = {}
+@@ -1137,6 +1141,8 @@ class GPUModelRunner(
+         The SamplingMetadata is updated and copied to the GPU if there is a
+         new/resumed/paused/finished request in the batch.
+         """
++        if self.compact_greedy is not None:
++            compact_greedy_backport.update_requests(self, scheduler_output)
+         # Remove finished requests from the cached states.
+         for req_id in scheduler_output.finished_req_ids:
+             self.requests.pop(req_id, None)
+@@ -3246,6 +3252,7 @@ class GPUModelRunner(
+ 
+     def apply_sparse_weight_patches(self, patches: Iterable[SparseWeightPatch]) -> None:
+         """Apply sparse flat-index patches directly to existing model params."""
++        compact_greedy_backport.invalidate(self)
+         model = self.get_model()
+         for patch in patches:
+             param = model.get_parameter(patch.name)
+@@ -3583,12 +3590,17 @@ class GPUModelRunner(
+         self,
+         logits: torch.Tensor | None,
+         spec_decode_metadata: SpecDecodeMetadata | None,
++        greedy_output: GreedyTokenOutput | None = None,
+     ) -> SamplerOutput:
+         # Sample the next token and get logprobs if needed.
+         sampling_metadata = self.input_batch.sampling_metadata
+         # Update output token ids with tokens sampled in last step
+         # if async scheduling and required by current sampling params.
+         self.input_batch.update_async_output_token_ids()
++        if greedy_output is not None:
++            return compact_greedy_backport.consume(
++                self, greedy_output, logits, spec_decode_metadata
++            )
+         if spec_decode_metadata is None:
+             return self.sampler(
+                 logits=logits,
+@@ -4366,6 +4378,8 @@ class GPUModelRunner(
+                 **model_kwargs,
+             )
+ 
++        greedy_output = None
++        greedy_request_ids = None
+         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
+             if self.use_aux_hidden_state_outputs:
+                 # True when EAGLE 3 is used.
+@@ -4393,7 +4407,27 @@ class GPUModelRunner(
+                     )
+ 
+                 sample_hidden_states = hidden_states[logits_indices]
+-                logits = self.model.compute_logits(sample_hidden_states)
++                if self.compact_greedy is None:
++                    logits = self.model.compute_logits(sample_hidden_states)
++                else:
++                    uniform_decode = self._is_uniform_decode(
++                        max_num_scheduled_tokens,
++                        self.uniform_decode_query_len,
++                        num_tokens_unpadded,
++                        num_reqs,
++                    )
++                    logits, greedy_output = compact_greedy_backport.select(
++                        self,
++                        sample_hidden_states,
++                        scheduler_output,
++                        cudagraph_mode,
++                        uniform_decode=uniform_decode,
++                        max_query_len=max_num_scheduled_tokens,
++                        speculative=self.speculative_config is not None
++                        or use_spec_decode,
++                    )
++                    if greedy_output is not None:
++                        greedy_request_ids = tuple(self.input_batch.req_ids[:num_reqs])
+             else:
+                 # Rare case.
+                 assert not self.is_pooling_model
+@@ -4435,6 +4469,8 @@ class GPUModelRunner(
+             ec_connector_output,
+             cudagraph_stats,
+             slot_mappings,
++            greedy_output,
++            greedy_request_ids,
+         )
+         self.kv_connector_output = kv_connector_output
+ 
+@@ -4474,6 +4510,16 @@ class GPUModelRunner(
+             # kv_connector_output
+             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+ 
++        if self.execute_model_state.greedy_output is not None:
++            if grammar_output is not None:
++                raise RuntimeError("grammar arrived after compact-greedy admission")
++            if self.execute_model_state.greedy_request_ids != tuple(
++                self.input_batch.req_ids[: self.input_batch.num_reqs]
++            ):
++                raise RuntimeError(
++                    "request order changed after compact-greedy admission"
++                )
++
+         # Unpack ephemeral state.
+         (
+             scheduler_output,
+@@ -4486,6 +4532,8 @@ class GPUModelRunner(
+             ec_connector_output,
+             cudagraph_stats,
+             slot_mappings,
++            greedy_output,
++            greedy_request_ids,
+         ) = self.execute_model_state
+         # Clear ephemeral state.
+         self.execute_model_state = None
+@@ -4497,7 +4545,12 @@ class GPUModelRunner(
+             )
+ 
+         with record_function_or_nullcontext("gpu_model_runner: sample"):
+-            sampler_output = self._sample(logits, spec_decode_metadata)
++            if greedy_output is None:
++                sampler_output = self._sample(logits, spec_decode_metadata)
++            else:
++                sampler_output = self._sample(
++                    logits, spec_decode_metadata, greedy_output
++                )
+ 
+         self._update_states_after_model_execute(
+             sampler_output.sampled_token_ids, scheduler_output
+@@ -5169,6 +5222,7 @@ class GPUModelRunner(
+         Args:
+             load_dummy_weights: load dummy weights instead of real weights.
+         """
++        compact_greedy_backport.invalidate(self)
+         logger.info_once(
+             "Starting to load model %s...",
+             self.model_config.model,
+@@ -5294,6 +5348,8 @@ class GPUModelRunner(
+         ):
+             self.eplb_state.start_async_loop()
+ 
++        compact_greedy_backport.initialize(self)
++
+         if (
+             self.vllm_config.compilation_config.mode
+             == CompilationMode.STOCK_TORCH_COMPILE
+@@ -5413,6 +5469,7 @@ class GPUModelRunner(
+             is_checkpoint_format: set to False if weights have already been
+                 processed into kernel format (repacking, renaming, etc.)
+         """
++        compact_greedy_backport.invalidate(self)
+         # TODO(@kylesayrs): generalize to all runners and loaders
+         # argument validation
+         if weights_iterator is None and not is_checkpoint_format:
+@@ -5476,6 +5533,8 @@ class GPUModelRunner(
+                     weights_not_loaded,
+                 )
+ 
++        compact_greedy_backport.initialize(self)
++
+     def _get_prompt_logprobs_dict(
+         self,
+         hidden_states: torch.Tensor,
+@@ -6601,9 +6660,20 @@ class GPUModelRunner(
+ 
+         return int(total_estimate)
+ 
++    def compact_greedy_snapshot(self) -> dict:
++        return compact_greedy_backport.snapshot(self)
++
++    def compact_greedy_provider_snapshot(self) -> dict:
++        return compact_greedy_backport.provider_snapshot(self)
++
++    def compact_greedy_graph_snapshot(self) -> dict:
++        return compact_greedy_graph.snapshot(self)
++
+     @instrument(span_name="Capture model")
+     def capture_model(self) -> int:
+         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
++            if self.compilation_config.sample_logits_cudagraph:
++                compact_greedy_graph.prepare(self)
+             logger.warning(
+                 "Skipping CUDA graph capture. To turn on CUDA graph capture, "
+                 "ensure `cudagraph_mode` was not manually set to `NONE`"
+@@ -6644,6 +6714,11 @@ class GPUModelRunner(
+             torch.accelerator.synchronize()
+             end_free_gpu_memory = torch.cuda.mem_get_info()[0]
+ 
++        if self.compilation_config.sample_logits_cudagraph:
++            compact_greedy_graph.prepare(self)
++            torch.accelerator.synchronize()
++            end_free_gpu_memory = torch.cuda.mem_get_info()[0]
++
+         # Disable cudagraph capturing globally, so any unexpected cudagraph
+         # capturing will be detected and raise an error after here.
+         # Note: We don't put it into graph_capture context manager because
