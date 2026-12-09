@@ -6,9 +6,9 @@
 
 | 顺序 | 补丁 | 内容 | 文档 |
 | --- | --- | --- | --- |
-| 1 | [0001](../../../patch/0001-vllm_0.23.0-optimize-host-paths.patch) | 输入准备、arena、positions、bookkeeping | [设计](host_opt_design.md) · [使用](host_opt_usage.md) |
-| 2 | [0002](../../../patch/0002-vllm_0.23.0-optimize-corex-ilu-metadata.patch) | CoreX ILU attention metadata | [设计与验证](ilu_metadata.md) · [构建、安装与回退](ilu_metadata_usage.md) |
-| 3 | [0003](../../../patch/0003-vllm_0.23.0-optimize-compact-greedy-head-graph.patch) | compact greedy、独立输出头小图 | [设计、配置与验证](compact_greedy_token_graph.md) |
+| 1 | [0001](../../../patch/0001-vllm_0.23.0-optimize-host-paths.patch) | 输入准备、arena、positions、bookkeeping | [主机侧优化设计](host_opt_design.md) · [主机侧优化使用说明](host_opt_usage.md) |
+| 2 | [0002](../../../patch/0002-vllm_0.23.0-optimize-corex-ilu-metadata.patch) | CoreX ILU Attention 元数据 | [ILU Attention 元数据主机侧快路径](ilu_metadata.md) · [CoreX 5.0.0 适配](ilu_metadata_usage.md) |
+| 3 | [0003](../../../patch/0003-vllm_0.23.0-optimize-compact-greedy-head-graph.patch) | compact greedy、独立输出头小图 | [Compact Greedy 与独立输出头小图](compact_greedy_token_graph.md) |
 
 ## 应用补丁
 
@@ -27,13 +27,19 @@ git apply --check "$PATCH_DIR/0003-vllm_0.23.0-optimize-compact-greedy-head-grap
 git apply         "$PATCH_DIR/0003-vllm_0.23.0-optimize-compact-greedy-head-graph.patch"
 ```
 
-按目标环境现有的源码构建流程构建 vLLM，确认运行环境可以导入 `vllm._host_opt_native`。第 2 份外层补丁会生成 `adaptations/CoreX-5.0.0/`。该目录内的补丁应用到带有 ILU 后端的 CoreX 安装环境，metadata 原生扩展也在该环境单独构建。具体命令见 [ILU metadata 使用说明](ilu_metadata_usage.md)。
+按目标环境现有的源码构建流程构建 vLLM，确认运行环境可以导入 `vllm._host_opt_native`。第 2 份外层补丁会生成 `adaptations/CoreX-5.0.0/`。该目录内的补丁应用到带有 ILU 后端的 CoreX 安装环境，元数据原生扩展也在该环境单独构建。具体命令见 [CoreX 5.0.0 适配](ilu_metadata_usage.md)。
 
 ## 配置与验证
 
-- 在现有服务配置中设置 `VLLM_HOST_OPT=on` 可开启四项 Host 路径优化。ILU metadata 未单独设置时也继承该值。单项开关和 `verify` 模式见 [Host 使用说明](host_opt_usage.md) 与 [ILU metadata 说明](ilu_metadata.md)。
+- 在现有服务配置中设置 `VLLM_HOST_OPT=on` 可开启四项 Host 路径优化。ILU 元数据 未单独设置时也继承该值。单项开关和 `verify` 模式见 [Host 使用说明](host_opt_usage.md) 与 [ILU 元数据 说明](ilu_metadata.md)。
 - 将 `"compact_greedy": true` 和 `"sample_logits_cudagraph": true` 合并进现有 `compilation-config`。scope、捕获行数和显存预算见 [采样配置](compact_greedy_token_graph.md#配置与代码位置)。
 - 启动后检查 Worker 日志中的 `Host opt modes`、`active` 和 `fallback reasons`。开启小图时，确认 `Compact token graph status` 及实际捕获的 `keys`。先按各文档执行功能验证，再关闭 `verify` 和诊断计数，用同一业务脚本做性能对照。
 - 停用时设置 `VLLM_HOST_OPT=off`，将已单独开启的子项设为 `off`，同时将两个采样布尔开关设为 `false`，然后重启服务。
 
 转测需求见 [Issue #12](https://gitcode.com/boostkit/vllm/issues/12)。
+
+## 修订记录
+
+| 日期 | 修订内容 |
+| --- | --- |
+| 2026-12-09 | 统一补丁索引与文档标题。 |

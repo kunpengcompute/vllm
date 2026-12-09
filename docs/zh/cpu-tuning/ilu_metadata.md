@@ -1,10 +1,10 @@
-# ILU attention metadata 主机侧快路径
+# ILU Attention 元数据主机侧快路径
 
 `IluFlashAttentionMetadataBuilder.build` 中的派生量改在主机侧计算，数据来自
 model runner 已经维护的 CPU 镜像。原实现用设备算子推导这些量，再用两次
 `.item()` 把两个最大值读回主机。
 
-默认关闭。构建、安装和卸载步骤见[目录 README](ilu_metadata_usage.md)。
+默认关闭。构建、安装和卸载步骤见[CoreX 5.0.0 适配](ilu_metadata_usage.md)。
 
 ## 适用基线
 
@@ -65,7 +65,7 @@ prefill 的 query 边界张量保持原 query 张量的 dtype。int64 的 query 
 | 变量 | 取值 | 默认值 |
 | --- | --- | --- |
 | `VLLM_HOST_OPT_METADATA` | `off` / `on` / `verify` | 继承 `VLLM_HOST_OPT`，后者默认 `off` |
-| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `1` | `0` |
+| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `off` 关闭，`1` / `on` 开启 | `0`（关闭） |
 
 开启：
 
@@ -73,8 +73,7 @@ prefill 的 query 边界张量保持原 query 张量的 dtype。int64 的 query 
 VLLM_HOST_OPT_METADATA=on vllm serve <model>
 ```
 
-非法值在导入时报错。`verify` 和 `DIAGNOSTICS=1` 会在 `COREX_METADATA_STATS`
-中维护逐次调用计数，计时运行须关闭这两项。
+元数据功能开关的非法值在导入时报错。显式开启诊断计数或进入 `verify` 模式时，`COREX_METADATA_STATS` 会记录逐次调用。性能测量使用 `on` 模式并关闭诊断计数。
 
 运行时 `verify` 核对三件事：布局握手、准入、快路径确实被执行。它没有逐次
 调用的数值比较，数值比较由 CPU 测试承担。
@@ -101,15 +100,15 @@ VLLM_HOST_OPT_METADATA=on vllm serve <model>
 | UMD | `UMD_MAXCOMMANDBUFFERNUMBER=256`，`UMD_MAXCOMMANDBUFFERSIZE=16384` |
 
 工作量：输入 `128` token，输出 `128` token，batch size `8`，`100` 个请求，
-`16` 个预热请求，并发 `8`。每次运行每个 rank 的正式窗口有 `1692` 步，其中
-`1664` 步 decode 走已捕获的 Graph，其余 `28` 步走非 Graph 路径。
+`16` 个预热请求，并发 `8`。每次运行每个 rank 的正式窗口有 1,692 步，其中
+1,664 步 decode 走已捕获的 Graph，其余 `28` 步走非 Graph 路径。
 
 P2P 和多流开关会改变测量条件。不同条件下的数字不可比。
 
 ### CPU 测试
 
 CPython 3.11.6 和 3.12.11 在 ARM64 上各自完成扩展的独立 CMake 构建、安装和
-导入，并通过全部 37 项 metadata CPU 测试（`tests/test_metadata.py`）。
+导入，并通过全部 37 项元数据 CPU 测试（`tests/test_metadata.py`）。
 
 测试把快路径的结果与补丁保留的原始 `build()` 逐字段比较，包括值和张量
 dtype。覆盖范围：decode、prefill 和混合形状，int32/int64 镜像，Graph 选择
@@ -130,7 +129,7 @@ CPU 测试没有覆盖加速卡上的 stream。
 ### 实卡命中计数（2026-11-05）
 
 用原 `vllmBench_lite.sh` 跑四 Worker，完成 100/100 请求。每个 rank 最后一个
-formal-cleanup 快照为 metadata 调用 2024 次、快路径命中 2024 次、回退 0 次。
+formal-cleanup 快照为 元数据构建调用 2,024 次、快路径命中 2,024 次、回退 0 次。
 计数包含预热和 Graph 准备。
 
 ### 性能（2026-11-11）
@@ -152,6 +151,12 @@ formal-cleanup 快照为 metadata 调用 2024 次、快路径命中 2024 次、�
 | 配置 | CPU 开销（s） | CPU 开销变化 | 输出吞吐（token/s） | 吞吐变化 | 平均 TPOT（ms） | 平均 TTFT（ms） |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 全关 | 4.067 | 0.00% | 330.28 | 0.00% | 21.835 | 214.946 |
-| 仅开启 ILU metadata | 3.888 | −4.40% | 331.18 | +0.27% | 21.767 | 215.610 |
+| 仅开启 ILU 元数据 | 3.888 | −4.40% | 331.18 | +0.27% | 21.767 | 215.610 |
 
 以上为单对观测，吞吐和时延变化的重复性尚待验证。
+
+## 修订记录
+
+| 日期 | 修订内容 |
+| --- | --- |
+| 2026-12-09 | 统一元数据术语、轮次数值格式和诊断开关说明。 |

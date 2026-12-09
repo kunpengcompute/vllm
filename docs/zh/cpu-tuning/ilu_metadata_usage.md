@@ -27,7 +27,7 @@ adaptations/CoreX-5.0.0/
 
 | 特性 | 开关 | 补丁 | 原生扩展 | 文档 |
 | --- | --- | --- | --- | --- |
-| ILU attention metadata 主机侧快路径 | `VLLM_HOST_OPT_METADATA` | `patches/0001-corex-host-opt-metadata-ilu.patch` | `vllm._host_opt_meta_native` | [docs/ilu_metadata.md](ilu_metadata.md) |
+| ILU attention 元数据主机侧快路径 | `VLLM_HOST_OPT_METADATA` | `patches/0001-corex-host-opt-metadata-ilu.patch` | `vllm._host_opt_meta_native` | [ILU Attention 元数据主机侧快路径](ilu_metadata.md) |
 
 ## 使用
 
@@ -59,8 +59,7 @@ patch -p1 -d <site-packages> < patches/0001-corex-host-opt-metadata-ilu.patch
 特性通过环境变量开启，取值为 `off`、`on` 或 `verify`。未设置时继承
 `VLLM_HOST_OPT`，后者默认 `off`。各特性的开关和生效条件见对应文档。
 
-`VLLM_HOST_OPT_DIAGNOSTICS=1` 打开逐次调用计数。`verify` 和诊断计数用于
-正确性检查，性能测量时需关闭。
+`VLLM_HOST_OPT_DIAGNOSTICS` 未设置时默认为 `0`。设为 `0` 或 `off` 关闭显式诊断计数，设为 `1` 或 `on` 开启。`verify` 模式独立记录核验计数。性能测量使用 `on` 模式并关闭诊断计数。
 
 ### 运行测试
 
@@ -78,3 +77,9 @@ patch -R -p1 -d <site-packages> < patches/0001-corex-host-opt-metadata-ilu.patch
 
 然后删除已安装的 `vllm/_host_opt_meta_native*.so`。把开关设为 `off` 可在保留
 文件的情况下停用特性。
+
+## 修订记录
+
+| 日期 | 修订内容 |
+| --- | --- |
+| 2026-12-09 | 修正文档链接标题并补全诊断开关说明。 |

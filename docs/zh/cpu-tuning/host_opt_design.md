@@ -1,4 +1,4 @@
-# Host 侧优化：设计
+# 主机侧优化设计
 
 
 `GPUModelRunner` 每一步都要在主机侧做一些工作，本文介绍针对这些工作的四项
@@ -49,7 +49,7 @@ runner 关闭。此后执行设备侧计算，`status()` 报告 `positions` 未�
 
 ## 四项功能
 
-### `inputs`：跳过结果未被使用的 gather
+### inputs：跳过结果未被使用的 gather
 
 `GPUModelRunner._prepare_inputs` 末尾有一段 CPU 代码：用 `np.repeat` 展开请求
 索引，推导累计边界和请求内位置，构造读取索引，再用 `torch.index_select` 把
@@ -78,7 +78,7 @@ Python 和 NumPy，不需要扩展。
 
 准入判断在这段 CPU 代码之前执行。未通过的步执行原代码。
 
-### `arena`：四次元数据上传合并为一次
+### arena：四次元数据上传合并为一次
 
 同一个方法分别上传四个逐请求的小数组：`query_start_loc`、
 `discard_request_mask`、`num_computed_tokens` 和 `num_scheduled_tokens`。每次
@@ -99,7 +99,7 @@ decoding 和 elastic expert parallelism 下本功能保持关闭。请求数超�
 节省固定为三次 API 调用。arena 未绑定时，四个调用点执行原来的上传。分配失败
 时它们的缓冲区保持不变。
 
-### `bookkeeping`：一次调用提交整个 batch
+### bookkeeping：一次调用提交整个 batch
 
 `GPUModelRunner._bookkeeping_sync` 逐请求循环。每个请求要选出待记录的 token，
 根据 `num_tokens_no_spec` 确定写入位置，检查模型长度上限，写 `token_ids_cpu`，
@@ -115,7 +115,7 @@ decoding 和 elastic expert parallelism 下本功能保持关闭。请求数超�
 
 同步结果中每个请求多于一个 token 时，执行原循环。
 
-### `positions`：用主机镜像计算输入布局
+### positions：用主机镜像计算输入布局
 
 上传完成后，`GPUModelRunner._prepare_inputs` 每一步都用几个小的设备算子构造
 三个设备缓冲区，这些算子在已捕获的 Graph 之外：
@@ -170,7 +170,7 @@ position 属于调度器不变量被破坏。`verify` 在执行原 kernel 之前
 没有扩展的构建可以正常使用。此时 `bookkeeping` 报告自己不可用并保持关闭。
 其余三项功能不需要扩展。
 
-## `verify` 模式
+## verify 模式
 
 `verify` 在运行时把快路径与原路径对照，发现差异即抛出异常。
 
@@ -195,7 +195,7 @@ position 属于调度器不变量被破坏。`verify` 在执行原 kernel 之前
 | Graph 模式 | 仅 decode 捕获 |
 | 工作量 | 输入 128 / 输出 128 token，100 个请求，并发 8 |
 
-一次运行中，每个 rank 的正式窗口有 1692 步，其中 1664 步是走已捕获 Graph 的
+一次运行中，每个 rank 的正式窗口有 1,692 步，其中 1,664 步是走已捕获 Graph 的
 decode 步。
 
 ### 正确性
@@ -242,3 +242,9 @@ profiler、诊断计数和 `verify` 关闭。每次运行均完成 100/100 请�
 四项全开时，Host CPU 开销减少 409.6 ms，降幅 10.04%。输出吞吐提高 0.24%。
 
 每个数字都是单次观测。吞吐和时延的变化需要重复运行确认。
+
+## 修订记录
+
+| 日期 | 修订内容 |
+| --- | --- |
+| 2026-12-09 | 统一主机侧术语与功能小节标题。 |

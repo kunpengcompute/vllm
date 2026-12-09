@@ -1,4 +1,4 @@
-# Host 侧优化：使用说明
+# 主机侧优化使用说明
 
 
 vLLM 可以减少 `GPUModelRunner` 在每个模型步前后的主机侧 Python 和 NumPy
@@ -50,7 +50,7 @@ VLLM_HOST_OPT_ARENA=on VLLM_HOST_OPT_POSITIONS=on vllm serve <model>
 | `VLLM_HOST_OPT_BOOKKEEPING` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
 | `VLLM_HOST_OPT_POSITIONS` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
 | `VLLM_HOST_OPT_ARENA_MAX_REQS` | 正整数 | `2048` |
-| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `1` | `0` |
+| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `off` 关闭，`1` / `on` 开启 | `0`（关闭） |
 
 单项开关优先于 `VLLM_HOST_OPT`。模式名不区分大小写。非法值或空值在 runner
 解析配置时报错。
@@ -61,7 +61,7 @@ VLLM_HOST_OPT_ARENA=on VLLM_HOST_OPT_POSITIONS=on vllm serve <model>
 以及每个未激活功能的原因。
 
 `runner.host_opt.status()` 返回该 runner 的同样信息。
-`VLLM_HOST_OPT_DIAGNOSTICS=1` 会在其中加入逐次调用计数。
+显式开启诊断计数后，状态中会加入逐次调用计数。`verify` 模式会独立记录对应功能的核验计数。
 
 ## 校验正确性
 
@@ -74,3 +74,9 @@ VLLM_HOST_OPT_ARENA=on VLLM_HOST_OPT_POSITIONS=on vllm serve <model>
 ## 限制
 
 目前的测量覆盖一种工作量、一个加速卡后端和 CPython 3.11.6。具体数字见[设计文档的验证一节](host_opt_design.md#验证)。
+
+## 修订记录
+
+| 日期 | 修订内容 |
+| --- | --- |
+| 2026-12-09 | 统一主机侧术语并补全诊断开关说明。 |
