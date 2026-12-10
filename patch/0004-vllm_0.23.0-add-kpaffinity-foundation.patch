@@ -1,0 +1,1879 @@
+From 603bfa6070e81f83a56de606d60ec4e20893af00 Mon Sep 17 00:00:00 2001
+From: a <a@b>
+Date: Thu, 10 Dec 2026 03:46:18 +0000
+Subject: [PATCH] feat(kpaffinity): add foundation infrastructure layer
+
+---
+ vllm/plugins/kpaffinity/__init__.py           |   5 +
+ vllm/plugins/kpaffinity/config.py             | 194 +++++++++
+ vllm/plugins/kpaffinity/core/__init__.py      |  31 ++
+ vllm/plugins/kpaffinity/core/errors.py        |  44 ++
+ vllm/plugins/kpaffinity/core/identity.py      |  48 +++
+ vllm/plugins/kpaffinity/core/models.py        | 106 +++++
+ vllm/plugins/kpaffinity/providers/__init__.py |  17 +
+ vllm/plugins/kpaffinity/providers/base.py     | 104 +++++
+ .../kpaffinity/providers/iluvatar_runtime.py  | 213 ++++++++++
+ vllm/plugins/kpaffinity/providers/registry.py |  75 ++++
+ .../kpaffinity/providers/vllm_platform.py     | 101 +++++
+ vllm/plugins/kpaffinity/topology/__init__.py  |   8 +
+ vllm/plugins/kpaffinity/topology/analyzer.py  | 387 ++++++++++++++++++
+ vllm/plugins/kpaffinity/topology/cli.py       | 100 +++++
+ vllm/plugins/kpaffinity/topology/cpulist.py   |  67 +++
+ .../kpaffinity/topology/environment.py        | 158 +++++++
+ vllm/plugins/kpaffinity/topology/models.py    |  77 ++++
+ 17 files changed, 1735 insertions(+)
+ create mode 100644 vllm/plugins/kpaffinity/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/config.py
+ create mode 100644 vllm/plugins/kpaffinity/core/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/core/errors.py
+ create mode 100644 vllm/plugins/kpaffinity/core/identity.py
+ create mode 100644 vllm/plugins/kpaffinity/core/models.py
+ create mode 100644 vllm/plugins/kpaffinity/providers/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/providers/base.py
+ create mode 100644 vllm/plugins/kpaffinity/providers/iluvatar_runtime.py
+ create mode 100644 vllm/plugins/kpaffinity/providers/registry.py
+ create mode 100644 vllm/plugins/kpaffinity/providers/vllm_platform.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/analyzer.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/cli.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/cpulist.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/environment.py
+ create mode 100644 vllm/plugins/kpaffinity/topology/models.py
+
+diff --git a/vllm/plugins/kpaffinity/__init__.py b/vllm/plugins/kpaffinity/__init__.py
+new file mode 100644
+index 0000000..2afe97a
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/__init__.py
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Kunpeng GPU affinity plugin experiments."""
++
++__version__ = "0.1.0.dev0"
+diff --git a/vllm/plugins/kpaffinity/config.py b/vllm/plugins/kpaffinity/config.py
+new file mode 100644
+index 0000000..f768e34
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/config.py
+@@ -0,0 +1,194 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Immutable plugin configuration with environment-over-file precedence."""
++
++from __future__ import annotations
++
++import json
++import os
++from collections.abc import Mapping
++from dataclasses import dataclass
++from enum import Enum
++from pathlib import Path
++from typing import Any, TypeVar
++
++import regex as re
++
++from vllm.plugins.kpaffinity.core.errors import PluginConfigError
++
++
++class PluginMode(str, Enum):
++    OFF = "off"
++    AUTO = "auto"
++    STRICT = "strict"
++
++
++class CpuPolicy(str, Enum):
++    NODE = "node"
++    EXACT = "exact"
++
++
++class DiagnosticLevel(str, Enum):
++    ERROR = "error"
++    SUMMARY = "summary"
++    DETAIL = "detail"
++
++
++@dataclass(frozen=True)
++class PluginConfig:
++    mode: PluginMode = PluginMode.AUTO
++    provider: str = "auto"
++    cpu_policy: CpuPolicy = CpuPolicy.NODE
++    diagnostic_level: DiagnosticLevel = DiagnosticLevel.SUMMARY
++    config_file: Path | None = None
++
++
++_CONFIG_FILE_ENV = "KPAFFINITY_CONFIG"
++_ENV_FIELDS = {
++    "mode": "KPAFFINITY_MODE",
++    "provider": "KPAFFINITY_PROVIDER",
++    "cpu_policy": "KPAFFINITY_CPU_POLICY",
++    "diagnostic_level": "KPAFFINITY_DIAGNOSTIC_LEVEL",
++}
++_ALLOWED_FILE_FIELDS = frozenset(_ENV_FIELDS)
++_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
++_EnumT = TypeVar("_EnumT", bound=Enum)
++
++
++def _pairs_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result: dict[str, Any] = {}
++    for key, value in pairs:
++        if key in result:
++            raise PluginConfigError(
++                f"duplicate configuration field {key!r}",
++                code="CONFIG_FIELD_DUPLICATE",
++            )
++        result[key] = value
++    return result
++
++
++def _config_path(environ: Mapping[str, str]) -> Path | None:
++    raw_path = environ.get(_CONFIG_FILE_ENV)
++    if raw_path is None or not raw_path.strip():
++        return None
++    try:
++        return Path(raw_path).expanduser()
++    except RuntimeError as exc:
++        raise PluginConfigError(
++            f"cannot resolve plugin configuration path {raw_path!r}: {exc}",
++            code="CONFIG_FILE_PATH_INVALID",
++        ) from exc
++
++
++def _read_config_file(path: Path | None) -> dict[str, Any]:
++    if path is None:
++        return {}
++    try:
++        raw = path.read_bytes()
++    except OSError as exc:
++        raise PluginConfigError(
++            f"cannot read plugin configuration file {path}: {exc}",
++            code="CONFIG_FILE_READ_FAILED",
++        ) from exc
++    try:
++        text = raw.decode("utf-8")
++    except UnicodeDecodeError as exc:
++        raise PluginConfigError(
++            f"plugin configuration file is not valid UTF-8: {path}",
++            code="CONFIG_FILE_ENCODING_INVALID",
++        ) from exc
++    try:
++        data = json.loads(text, object_pairs_hook=_pairs_without_duplicates)
++    except PluginConfigError:
++        raise
++    except json.JSONDecodeError as exc:
++        raise PluginConfigError(
++            f"plugin configuration file is not valid JSON: {exc}",
++            code="CONFIG_FILE_JSON_INVALID",
++        ) from exc
++    if not isinstance(data, dict):
++        raise PluginConfigError(
++            "plugin configuration root must be a JSON object",
++            code="CONFIG_FILE_ROOT_INVALID",
++        )
++    return data
++
++
++def _reject_unknown_fields(data: Mapping[str, Any]) -> None:
++    unknown = sorted(set(data) - _ALLOWED_FILE_FIELDS)
++    if unknown:
++        raise PluginConfigError(
++            "unknown plugin configuration fields: " + ", ".join(unknown),
++            code="CONFIG_FIELD_UNKNOWN",
++        )
++
++
++def _string_value(field: str, value: Any) -> str:
++    if not isinstance(value, str) or not value.strip():
++        raise PluginConfigError(
++            f"configuration field {field!r} must be a non-empty string",
++            code="CONFIG_VALUE_INVALID",
++        )
++    return value.strip()
++
++
++def _enum_value(field: str, value: Any, enum_type: type[_EnumT]) -> _EnumT:
++    normalized = _string_value(field, value).lower()
++    try:
++        return enum_type(normalized)
++    except ValueError as exc:
++        expected = ", ".join(item.value for item in enum_type)
++        raise PluginConfigError(
++            f"invalid {field}={normalized!r}; expected {expected}",
++            code="CONFIG_VALUE_INVALID",
++        ) from exc
++
++
++def _mode_value(value: Any) -> PluginMode:
++    return _enum_value("mode", value, PluginMode)
++
++
++def load_plugin_mode(environ: Mapping[str, str] | None = None) -> PluginMode:
++    """Resolve mode only, allowing an environment ``off`` to avoid file I/O."""
++    source = os.environ if environ is None else environ
++    if _ENV_FIELDS["mode"] in source:
++        return _mode_value(source[_ENV_FIELDS["mode"]])
++    data = _read_config_file(_config_path(source))
++    _reject_unknown_fields(data)
++    return _mode_value(data.get("mode", PluginMode.AUTO.value))
++
++
++def load_plugin_config(environ: Mapping[str, str] | None = None) -> PluginConfig:
++    """Load and validate one immutable configuration snapshot."""
++    source = os.environ if environ is None else environ
++    path = _config_path(source)
++    data = _read_config_file(path)
++    _reject_unknown_fields(data)
++
++    values: dict[str, Any] = {
++        "mode": PluginMode.AUTO.value,
++        "provider": "auto",
++        "cpu_policy": CpuPolicy.NODE.value,
++        "diagnostic_level": DiagnosticLevel.SUMMARY.value,
++    }
++    values.update(data)
++    for field, variable in _ENV_FIELDS.items():
++        if variable in source:
++            values[field] = source[variable]
++
++    provider = _string_value("provider", values["provider"])
++    if _PROVIDER_RE.fullmatch(provider) is None:
++        raise PluginConfigError(
++            f"invalid provider={provider!r}",
++            code="CONFIG_VALUE_INVALID",
++        )
++
++    return PluginConfig(
++        mode=_mode_value(values["mode"]),
++        provider=provider,
++        cpu_policy=_enum_value("cpu_policy", values["cpu_policy"], CpuPolicy),
++        diagnostic_level=_enum_value(
++            "diagnostic_level", values["diagnostic_level"], DiagnosticLevel
++        ),
++        config_file=path,
++    )
+diff --git a/vllm/plugins/kpaffinity/core/__init__.py b/vllm/plugins/kpaffinity/core/__init__.py
+new file mode 100644
+index 0000000..8e78633
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/core/__init__.py
+@@ -0,0 +1,31 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Framework-independent affinity domain models and errors."""
++
++from vllm.plugins.kpaffinity.core.identity import (
++    affinity_fingerprint,
++    mapping_fingerprint,
++)
++from vllm.plugins.kpaffinity.core.models import (
++    BatchAffinityResult,
++    BatchStatus,
++    DeviceContext,
++    DeviceMapping,
++    DeviceResolution,
++    NativeOutcome,
++    NativeStatus,
++    ProbeResult,
++)
++
++__all__ = [
++    "BatchAffinityResult",
++    "BatchStatus",
++    "DeviceContext",
++    "DeviceMapping",
++    "DeviceResolution",
++    "NativeOutcome",
++    "NativeStatus",
++    "mapping_fingerprint",
++    "affinity_fingerprint",
++    "ProbeResult",
++]
+diff --git a/vllm/plugins/kpaffinity/core/errors.py b/vllm/plugins/kpaffinity/core/errors.py
+new file mode 100644
+index 0000000..877585c
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/core/errors.py
+@@ -0,0 +1,44 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Stable errors for the provider and generic affinity layers."""
++
++from __future__ import annotations
++
++
++class AffinityError(RuntimeError):
++    """Base class for errors that are safe for an adapter to classify."""
++
++    code = "AFFINITY_ERROR"
++
++    def __init__(self, message: str, *, code: str | None = None) -> None:
++        super().__init__(message)
++        if code is not None:
++            self.code = code
++
++
++class PluginConfigError(AffinityError):
++    """Plugin configuration is invalid and cannot be interpreted safely."""
++
++
++class PluginContractError(AffinityError):
++    """An internal plugin protocol or value-object contract was violated."""
++
++
++class AffinityDiscoveryError(AffinityError):
++    """A device mapping or topology fact could not be established."""
++
++
++class DeviceMappingError(AffinityDiscoveryError):
++    """The logical-device to PCI-function mapping is invalid or incomplete."""
++
++
++class ProviderSelectionError(DeviceMappingError):
++    """No unique provider can map the requested devices."""
++
++
++class AffinityIntegrationError(AffinityError):
++    """A strict framework integration cannot continue safely."""
++
++
++class NativeContractError(AffinityError):
++    """A framework-native query violated its declared return contract."""
+diff --git a/vllm/plugins/kpaffinity/core/identity.py b/vllm/plugins/kpaffinity/core/identity.py
+new file mode 100644
+index 0000000..8707e4f
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/core/identity.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Stable identities for ordered framework-visible device mappings."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++from collections.abc import Sequence
++
++from vllm.plugins.kpaffinity.core.models import DeviceMapping, DeviceResolution
++
++
++def _digest(payload: object) -> str:
++    encoded = json.dumps(
++        payload,
++        ensure_ascii=True,
++        separators=(",", ":"),
++        sort_keys=True,
++    ).encode("utf-8")
++    return hashlib.sha256(encoded).hexdigest()
++
++
++def _mapping_payload(mapping: DeviceMapping) -> dict[str, object]:
++    return {
++        "logical_device_id": mapping.logical_device_id,
++        "pci_bdf": mapping.pci_bdf,
++        "physical_device_id": mapping.physical_device_id,
++    }
++
++
++def mapping_fingerprint(mappings: Sequence[DeviceMapping]) -> str:
++    """Return a stable digest for one ordered logical-device visibility view."""
++    return _digest([_mapping_payload(mapping) for mapping in mappings])
++
++
++def affinity_fingerprint(resolutions: Sequence[DeviceResolution]) -> str:
++    """Digest the ordered mapping plus the NUMA node and CPU set it produced."""
++    return _digest(
++        [
++            {
++                "mapping": _mapping_payload(item.mapping),
++                "numa_node": item.affinity.numa_node,
++                "target_cpus": sorted(item.affinity.target_cpus),
++            }
++            for item in resolutions
++        ]
++    )
+diff --git a/vllm/plugins/kpaffinity/core/models.py b/vllm/plugins/kpaffinity/core/models.py
+new file mode 100644
+index 0000000..fa76ca6
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/core/models.py
+@@ -0,0 +1,106 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Stable, framework-neutral models used by providers and adapters."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from enum import Enum
++
++from vllm.plugins.kpaffinity.topology.models import AffinityResult
++
++
++class NativeStatus(str, Enum):
++    """Classification of a framework-native NUMA query."""
++
++    VALID = "valid"
++    FALLBACK_ALLOWED = "fallback_allowed"
++    INVALID = "invalid"
++    ERROR = "error"
++
++
++@dataclass(frozen=True)
++class NativeOutcome:
++    """Immutable native-query result used by framework adapters."""
++
++    status: NativeStatus
++    nodes: tuple[int, ...] = ()
++    failure_code: str | None = None
++    original_error: Exception | None = None
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "nodes", tuple(self.nodes))
++
++
++class BatchStatus(str, Enum):
++    """Terminal status of one complete generic-affinity resolution."""
++
++    COMMITTABLE = "committable"
++    UNSUPPORTED_PROVIDER = "unsupported_provider"
++    PROVIDER_PROBE_FAILED = "provider_probe_failed"
++    MAPPING_FAILED = "mapping_failed"
++    TOPOLOGY_FAILED = "topology_failed"
++    CPUSET_FAILED = "cpuset_failed"
++
++
++@dataclass(frozen=True)
++class DeviceContext:
++    """Identity and process context for one framework-visible device."""
++
++    framework: str
++    logical_device_id: int
++    process_kind: str = "worker"
++    local_rank: int | None = None
++    dp_local_rank: int | None = None
++    allowed_cpus: frozenset[int] = field(default_factory=frozenset)
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "allowed_cpus", frozenset(self.allowed_cpus))
++
++
++@dataclass(frozen=True)
++class DeviceMapping:
++    """A provider-proven mapping from one logical device to one PCI function."""
++
++    logical_device_id: int
++    pci_bdf: str
++    source: str
++    physical_device_id: str | int | None = None
++    evidence: tuple[str, ...] = ()
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "evidence", tuple(self.evidence))
++
++
++@dataclass(frozen=True)
++class ProbeResult:
++    """Read-only provider capability probe result."""
++
++    provider: str
++    supported: bool
++    reason: str | None = None
++
++
++@dataclass(frozen=True)
++class DeviceResolution:
++    """The complete result for one input context."""
++
++    context: DeviceContext
++    mapping: DeviceMapping
++    affinity: AffinityResult
++
++
++@dataclass(frozen=True)
++class BatchAffinityResult:
++    """Ordered multi-device result with an explicit commit decision."""
++
++    ordered_results: tuple[DeviceResolution, ...]
++    expected_device_count: int
++    visibility_fingerprint: str | None
++    committable: bool
++    status: BatchStatus = BatchStatus.COMMITTABLE
++    failure_summary: tuple[str, ...] = field(default_factory=tuple)
++
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "ordered_results", tuple(self.ordered_results))
++        object.__setattr__(self, "failure_summary", tuple(self.failure_summary))
+diff --git a/vllm/plugins/kpaffinity/providers/__init__.py b/vllm/plugins/kpaffinity/providers/__init__.py
+new file mode 100644
+index 0000000..6543cb9
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/providers/__init__.py
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Logical-device to PCI-BDF provider interfaces and implementations."""
++
++from vllm.plugins.kpaffinity.providers.base import DeviceMapper
++from vllm.plugins.kpaffinity.providers.iluvatar_runtime import (
++    IluvatarRuntimeProvider,
++)
++from vllm.plugins.kpaffinity.providers.registry import ProviderRegistry
++from vllm.plugins.kpaffinity.providers.vllm_platform import VllmPlatformProvider
++
++__all__ = [
++    "DeviceMapper",
++    "IluvatarRuntimeProvider",
++    "ProviderRegistry",
++    "VllmPlatformProvider",
++]
+diff --git a/vllm/plugins/kpaffinity/providers/base.py b/vllm/plugins/kpaffinity/providers/base.py
+new file mode 100644
+index 0000000..eed7f29
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/providers/base.py
+@@ -0,0 +1,104 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Provider SPI for framework-visible device identity."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from typing import Any, Protocol
++
++from vllm.plugins.kpaffinity.core.errors import DeviceMappingError
++from vllm.plugins.kpaffinity.core.models import (
++    DeviceContext,
++    DeviceMapping,
++    ProbeResult,
++)
++from vllm.plugins.kpaffinity.topology.analyzer import normalize_bdf
++
++
++class MappingBatch:
++    """Collect one ordered, validated, duplicate-free BDF mapping per device."""
++
++    def __init__(self) -> None:
++        self._mappings: list[DeviceMapping] = []
++        self._seen_bdfs: set[str] = set()
++
++    def add(
++        self,
++        context: DeviceContext,
++        raw_bdf: str,
++        *,
++        source: str,
++        physical_device_id: Any = None,
++        evidence: tuple[str, ...] = (),
++    ) -> None:
++        try:
++            bdf = normalize_bdf(raw_bdf)
++        except (TypeError, ValueError) as exc:
++            raise DeviceMappingError(
++                f"invalid BDF for logical device {context.logical_device_id}: "
++                f"{raw_bdf!r}",
++                code="BDF_INVALID",
++            ) from exc
++        if bdf in self._seen_bdfs:
++            raise DeviceMappingError(
++                f"BDF {bdf} is mapped more than once",
++                code="DEVICE_MAPPING_CONFLICT",
++            )
++        self._seen_bdfs.add(bdf)
++        self._mappings.append(
++            DeviceMapping(
++                logical_device_id=context.logical_device_id,
++                pci_bdf=bdf,
++                source=source,
++                physical_device_id=physical_device_id,
++                evidence=evidence,
++            )
++        )
++
++    def finish(self) -> tuple[DeviceMapping, ...]:
++        return tuple(self._mappings)
++
++
++class DeviceMapper(Protocol):
++    """Map framework logical devices to verified PCI functions."""
++
++    name: str
++    supports_shared_bdf: bool
++
++    def probe(self, contexts: Sequence[DeviceContext]) -> ProbeResult:
++        """Report capability without modifying system state."""
++
++    def map_all(self, contexts: Sequence[DeviceContext]) -> Sequence[DeviceMapping]:
++        """Return one mapping per context, in exactly the input order."""
++
++
++class CachedDeviceMapper:
++    """Reuse the complete mapping produced by a successful capability probe."""
++
++    name: str
++    supports_shared_bdf: bool
++
++    def __init__(self) -> None:
++        self._probe_cache = None
++
++    def probe(self, contexts: Sequence[DeviceContext]) -> ProbeResult:
++        ordered_contexts = tuple(contexts)
++        cached = self._probe_cache
++        if cached is not None and cached[0] == ordered_contexts:
++            return ProbeResult(provider=self.name, supported=True)
++        try:
++            mappings = self._map_all(ordered_contexts)
++        except DeviceMappingError as exc:
++            self._probe_cache = None
++            return ProbeResult(provider=self.name, supported=False, reason=str(exc))
++        self._probe_cache = (ordered_contexts, mappings)
++        return ProbeResult(provider=self.name, supported=True)
++
++    def map_all(self, contexts: Sequence[DeviceContext]) -> tuple[DeviceMapping, ...]:
++        ordered_contexts = tuple(contexts)
++        cached = self._probe_cache
++        self._probe_cache = None
++        if cached is not None and cached[0] == ordered_contexts:
++            return cached[1]
++        return self._map_all(ordered_contexts)
+diff --git a/vllm/plugins/kpaffinity/providers/iluvatar_runtime.py b/vllm/plugins/kpaffinity/providers/iluvatar_runtime.py
+new file mode 100644
+index 0000000..a520b87
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/providers/iluvatar_runtime.py
+@@ -0,0 +1,213 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Iluvatar runtime provider for logical-device to PCI-BDF mapping."""
++
++from __future__ import annotations
++
++import csv
++import io
++import subprocess
++from collections.abc import Callable
++from typing import Any
++
++import regex as re
++
++from vllm.plugins.kpaffinity.core.errors import DeviceMappingError
++from vllm.plugins.kpaffinity.core.models import DeviceContext, DeviceMapping
++from vllm.plugins.kpaffinity.providers.base import (
++    CachedDeviceMapper,
++    MappingBatch,
++)
++from vllm.plugins.kpaffinity.topology.analyzer import normalize_bdf
++
++_IXSMI_QUERY = (
++    "--query-gpu=index,uuid,pci.bus_id",
++    "--format=csv,noheader,nounits",
++)
++
++_UUID_RE = re.compile(
++    r"^(?:GPU-)?(?P<value>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
++    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
++)
++
++
++def normalize_uuid(value: object) -> str:
++    """Normalize UUIDs returned by vLLM, torch-compatible runtimes or ixsmi."""
++    if not isinstance(value, str):
++        raise ValueError(f"GPU UUID must be a string, got {type(value).__name__}")
++    match = _UUID_RE.fullmatch(value.strip())
++    if match is None:
++        raise ValueError(f"invalid GPU UUID: {value!r}")
++    return match.group("value").lower()
++
++
++def parse_ixsmi_rows(output: str) -> tuple[tuple[int, str, str], ...]:
++    """Parse ixsmi CSV rows into physical index, UUID and normalized BDF."""
++    rows: list[tuple[int, str, str]] = []
++    seen_uuids: set[str] = set()
++    seen_bdfs: set[str] = set()
++    for fields in csv.reader(io.StringIO(output)):
++        values = [field.strip() for field in fields]
++        if not values:
++            continue
++        uuid_index = next(
++            (index for index, value in enumerate(values) if _UUID_RE.fullmatch(value)),
++            None,
++        )
++        bdf_index = next(
++            (index for index, value in enumerate(values) if _is_bdf(value)),
++            None,
++        )
++        if uuid_index is None or bdf_index is None:
++            continue
++        try:
++            gpu_uuid = normalize_uuid(values[uuid_index])
++            bdf = normalize_bdf(values[bdf_index])
++        except (TypeError, ValueError) as exc:
++            raise DeviceMappingError(
++                f"invalid ixsmi identity row: {values!r}",
++                code="RUNTIME_IDENTITY_INVALID",
++            ) from exc
++        index = _physical_index(values, uuid_index, bdf_index)
++        if gpu_uuid in seen_uuids or bdf in seen_bdfs:
++            raise DeviceMappingError(
++                "ixsmi returned duplicate GPU UUID or PCI BDF",
++                code="RUNTIME_IDENTITY_CONFLICT",
++            )
++        seen_uuids.add(gpu_uuid)
++        seen_bdfs.add(bdf)
++        rows.append((index, gpu_uuid, bdf))
++    if not rows:
++        raise DeviceMappingError(
++            "ixsmi returned no rows containing UUID and PCI BDF",
++            code="RUNTIME_IDENTITY_UNAVAILABLE",
++        )
++    return tuple(rows)
++
++
++def _is_bdf(value: str) -> bool:
++    return bool(
++        re.fullmatch(
++            r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
++            value,
++        )
++    )
++
++
++def _physical_index(values: list[str], uuid_index: int, bdf_index: int) -> int:
++    for value in values[: min(uuid_index, bdf_index)]:
++        if value.isdigit():
++            return int(value)
++    raise DeviceMappingError(
++        f"ixsmi row has no physical GPU index: {values!r}",
++        code="RUNTIME_IDENTITY_INVALID",
++    )
++
++
++CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
++
++
++class IluvatarRuntimeProvider(CachedDeviceMapper):
++    """Resolve vLLM logical devices through UUID and the Iluvatar utility.
++
++    vLLM supplies the current process's logical-device UUID, which follows
++    visibility remapping. ``ixsmi`` supplies the host-wide UUID-to-BDF table.
++    The provider never uses ixsmi's physical enumeration order as a logical
++    device mapping.
++    """
++
++    name = "iluvatar-runtime-pci"
++    supports_shared_bdf = False
++
++    def __init__(
++        self,
++        platform: Any,
++        *,
++        ixsmi: str = "ixsmi",
++        timeout: float = 10.0,
++        command_runner: CommandRunner | None = None,
++    ) -> None:
++        super().__init__()
++        self.platform = platform
++        self.ixsmi = ixsmi
++        self.timeout = timeout
++        self._command_runner = command_runner or subprocess.run
++
++    def _map_all(
++        self, contexts: tuple[DeviceContext, ...]
++    ) -> tuple[DeviceMapping, ...]:
++        # Query the host-wide inventory once, then join each visible device by UUID.
++        uuid_to_row = self._inventory()
++        batch = MappingBatch()
++        for context in contexts:
++            # Runtime UUID follows visibility remapping; physical index order does not.
++            gpu_uuid = self._device_uuid(context.logical_device_id)
++            try:
++                physical_id, normalized_uuid, bdf = uuid_to_row[gpu_uuid]
++            except KeyError as exc:
++                raise DeviceMappingError(
++                    f"ixsmi has no PCI BDF for vLLM device UUID {gpu_uuid}",
++                    code="DEVICE_MAPPING_MISSING",
++                ) from exc
++            batch.add(
++                context,
++                bdf,
++                source=self.name,
++                physical_device_id=physical_id,
++                evidence=(
++                    "vllm.platform.get_device_uuid",
++                    "ixsmi " + " ".join(_IXSMI_QUERY),
++                    f"uuid={normalized_uuid}",
++                ),
++            )
++        return batch.finish()
++
++    def _device_uuid(self, logical_device_id: int) -> str:
++        method = getattr(self.platform, "get_device_uuid", None)
++        if not callable(method):
++            raise DeviceMappingError(
++                "vLLM platform does not expose get_device_uuid",
++                code="PROVIDER_UNAVAILABLE",
++            )
++        try:
++            return normalize_uuid(method(logical_device_id))
++        except (
++            IndexError,
++            TypeError,
++            ValueError,
++            NotImplementedError,
++            RuntimeError,
++            OSError,
++        ) as exc:
++            raise DeviceMappingError(
++                f"vLLM GPU UUID query failed for logical device "
++                f"{logical_device_id}: {exc}",
++                code="RUNTIME_IDENTITY_UNAVAILABLE",
++            ) from exc
++
++    def _inventory(self) -> dict[str, tuple[int, str, str]]:
++        # ixsmi is used only as a read-only UUID-to-BDF inventory source.
++        try:
++            completed = self._command_runner(
++                [self.ixsmi, *_IXSMI_QUERY],
++                check=False,
++                capture_output=True,
++                text=True,
++                timeout=self.timeout,
++            )
++        except (FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
++            raise DeviceMappingError(
++                f"cannot execute Iluvatar utility {self.ixsmi!r}: {exc}",
++                code="RUNTIME_QUERY_UNAVAILABLE",
++            ) from exc
++        if completed.returncode != 0:
++            detail = (completed.stderr or completed.stdout or "").strip()
++            raise DeviceMappingError(
++                f"Iluvatar utility exited with status {completed.returncode}: {detail}",
++                code="RUNTIME_QUERY_FAILED",
++            )
++        rows = parse_ixsmi_rows(completed.stdout)
++        return {
++            gpu_uuid: (physical_id, gpu_uuid, bdf)
++            for physical_id, gpu_uuid, bdf in rows
++        }
+diff --git a/vllm/plugins/kpaffinity/providers/registry.py b/vllm/plugins/kpaffinity/providers/registry.py
+new file mode 100644
+index 0000000..87108fe
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/providers/registry.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Deterministic provider selection."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++
++from vllm.plugins.kpaffinity.core.errors import (
++    PluginContractError,
++    ProviderSelectionError,
++)
++from vllm.plugins.kpaffinity.core.models import DeviceContext, ProbeResult
++from vllm.plugins.kpaffinity.providers.base import DeviceMapper
++
++
++class ProviderRegistry:
++    """Select the mapper registered for the visible device batch."""
++
++    def __init__(self, providers: Sequence[DeviceMapper] = ()) -> None:
++        self._providers: dict[str, DeviceMapper] = {}
++        for provider in providers:
++            self.register(provider)
++
++    def register(self, provider: DeviceMapper) -> None:
++        if provider.name in self._providers:
++            raise ProviderSelectionError(
++                f"provider {provider.name!r} is registered more than once",
++                code="PROVIDER_AMBIGUOUS",
++            )
++        self._providers[provider.name] = provider
++
++    def select(
++        self,
++        contexts: Sequence[DeviceContext],
++        requested: str | None = None,
++    ) -> DeviceMapper:
++        if not contexts:
++            raise PluginContractError(
++                "provider selection requires a non-empty device batch",
++                code="EMPTY_DEVICE_BATCH",
++            )
++        if requested is not None:
++            provider = self._providers.get(requested)
++            if provider is None:
++                raise ProviderSelectionError(
++                    f"provider {requested!r} is not registered",
++                    code="PROVIDER_NOT_FOUND",
++                )
++        elif self._providers:
++            provider = next(iter(self._providers.values()))
++        else:
++            raise ProviderSelectionError(
++                "no provider is registered",
++                code="PROVIDER_NOT_FOUND",
++            )
++
++        try:
++            result = provider.probe(contexts)
++        except Exception as exc:
++            raise ProviderSelectionError(
++                f"provider {provider.name!r} probe failed: {exc}",
++                code="PROVIDER_PROBE_FAILED",
++            ) from exc
++        if not isinstance(result, ProbeResult):
++            raise PluginContractError(
++                f"provider {provider.name!r} returned an invalid probe result",
++                code="PROVIDER_CONTRACT_VIOLATION",
++            )
++        if not result.supported:
++            raise ProviderSelectionError(
++                result.reason or f"provider {provider.name!r} is not supported",
++                code="PROVIDER_NOT_FOUND",
++            )
++        return provider
+diff --git a/vllm/plugins/kpaffinity/providers/vllm_platform.py b/vllm/plugins/kpaffinity/providers/vllm_platform.py
+new file mode 100644
+index 0000000..132eea9
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/providers/vllm_platform.py
+@@ -0,0 +1,101 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""vLLM platform adapter for logical-device to PCI-BDF mapping."""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from typing import Any
++
++from vllm.plugins.kpaffinity.core.errors import DeviceMappingError
++from vllm.plugins.kpaffinity.core.models import DeviceContext, DeviceMapping
++from vllm.plugins.kpaffinity.providers.base import (
++    CachedDeviceMapper,
++    MappingBatch,
++)
++
++
++class VllmPlatformProvider(CachedDeviceMapper):
++    """Use vLLM's platform identity APIs without importing vLLM in core code.
++
++    vLLM 0.23 platforms expose ``get_all_gpu_pci_bus_ids`` for physical GPU
++    indices and ``device_id_to_physical_device_id`` for visible-device
++    translation. A platform that does not implement either contract is not
++    silently mapped by logical index.
++    """
++
++    name = "vllm-platform-pci"
++    supports_shared_bdf = False
++
++    def __init__(self, platform: Any) -> None:
++        super().__init__()
++        self.platform = platform
++
++    def _map_all(
++        self, contexts: tuple[DeviceContext, ...]
++    ) -> tuple[DeviceMapping, ...]:
++        bus_ids = self._bus_ids()
++        batch = MappingBatch()
++        for context in contexts:
++            physical_id = self._physical_id(context)
++            try:
++                raw_bdf = bus_ids[physical_id]
++            except (KeyError, TypeError) as exc:
++                raise DeviceMappingError(
++                    f"vLLM platform has no PCI BDF for physical device {physical_id}",
++                    code="DEVICE_MAPPING_MISSING",
++                ) from exc
++            batch.add(
++                context,
++                raw_bdf,
++                source=self.name,
++                physical_device_id=physical_id,
++                evidence=(
++                    "platform.get_all_gpu_pci_bus_ids",
++                    f"physical_device_id={physical_id}",
++                ),
++            )
++        return batch.finish()
++
++    def _bus_ids(self) -> Mapping[int, str]:
++        method = getattr(self.platform, "get_all_gpu_pci_bus_ids", None)
++        if not callable(method):
++            raise DeviceMappingError(
++                "vLLM platform does not expose get_all_gpu_pci_bus_ids",
++                code="PROVIDER_UNAVAILABLE",
++            )
++        try:
++            bus_ids = method()
++        except (NotImplementedError, RuntimeError, OSError) as exc:
++            raise DeviceMappingError(
++                f"vLLM platform PCI BDF query failed: {exc}",
++                code="PROVIDER_UNAVAILABLE",
++            ) from exc
++        if not isinstance(bus_ids, Mapping) or not bus_ids:
++            raise DeviceMappingError(
++                "vLLM platform returned no PCI BDF mapping",
++                code="DEVICE_MAPPING_MISSING",
++            )
++        return bus_ids
++
++    def _physical_id(self, context: DeviceContext) -> int:
++        method = getattr(self.platform, "device_id_to_physical_device_id", None)
++        if not callable(method):
++            raise DeviceMappingError(
++                "vLLM platform does not expose visible-to-physical device mapping",
++                code="PROVIDER_UNAVAILABLE",
++            )
++        try:
++            physical_id = method(context.logical_device_id)
++        except (IndexError, TypeError, ValueError, RuntimeError) as exc:
++            raise DeviceMappingError(
++                f"vLLM platform could not map logical device "
++                f"{context.logical_device_id} to a physical device: {exc}",
++                code="DEVICE_MAPPING_UNAVAILABLE",
++            ) from exc
++        if not isinstance(physical_id, int) or physical_id < 0:
++            raise DeviceMappingError(
++                f"vLLM platform returned invalid physical device ID {physical_id!r}",
++                code="DEVICE_MAPPING_INVALID",
++            )
++        return physical_id
+diff --git a/vllm/plugins/kpaffinity/topology/__init__.py b/vllm/plugins/kpaffinity/topology/__init__.py
+new file mode 100644
+index 0000000..78b1151
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/__init__.py
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Provider-neutral Linux PCIe and NUMA topology analysis."""
++
++from vllm.plugins.kpaffinity.topology.analyzer import analyze_bdf
++from vllm.plugins.kpaffinity.topology.models import AffinityResult, ResultStatus
++
++__all__ = ["AffinityResult", "ResultStatus", "analyze_bdf"]
+diff --git a/vllm/plugins/kpaffinity/topology/analyzer.py b/vllm/plugins/kpaffinity/topology/analyzer.py
+new file mode 100644
+index 0000000..f16dda5
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/analyzer.py
+@@ -0,0 +1,387 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Read-only Linux sysfs PCIe/NUMA topology analyzer."""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass
++from pathlib import Path
++
++import regex as re
++
++from vllm.plugins.kpaffinity.topology.cpulist import CpuListError, parse_cpulist
++from vllm.plugins.kpaffinity.topology.models import (
++    AffinityResult,
++    PciPathNode,
++    ResultStatus,
++)
++
++_BDF_RE = re.compile(
++    r"^(?:(?P<domain>[0-9a-fA-F]{4}|[0-9a-fA-F]{8}):)?"
++    r"(?P<bus>[0-9a-fA-F]{2}):(?P<slot>[0-9a-fA-F]{2})\."
++    r"(?P<function>[0-7])$"
++)
++_ROOT_BUS_RE = re.compile(r"^pci[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}$")
++
++
++class TopologyError(RuntimeError):
++    """A topology fact is invalid or contradictory."""
++
++
++@dataclass(frozen=True)
++class _PathData:
++    nodes: tuple[PciPathNode, ...]
++    root_bus_path: str
++    real_endpoint: Path
++
++
++def normalize_bdf(value: str) -> str:
++    """Normalize a PCI address to Linux ``dddd:bb:ss.f`` form."""
++    match = _BDF_RE.fullmatch(value.strip())
++    if match is None:
++        raise ValueError(f"invalid PCI BDF {value!r}")
++
++    raw_domain = match.group("domain") or "0000"
++    domain_number = int(raw_domain, 16)
++    if domain_number > 0xFFFF:
++        raise ValueError(
++            f"PCI domain {raw_domain!r} cannot be represented by Linux "
++            "dddd:bb:ss.f sysfs names"
++        )
++    bus = match.group("bus").lower()
++    slot = match.group("slot").lower()
++    function = match.group("function")
++    return f"{domain_number:04x}:{bus}:{slot}.{function}"
++
++
++def _read_optional(path: Path) -> str | None:
++    try:
++        return path.read_text(encoding="ascii").strip()
++    except FileNotFoundError:
++        return None
++    except OSError as exc:
++        raise TopologyError(f"cannot read {path}: {exc}") from exc
++
++
++def _read_numa_node(path: Path) -> int | None:
++    value = _read_optional(path)
++    if value is None or value == "-1":
++        return None
++    try:
++        node = int(value)
++    except ValueError as exc:
++        raise TopologyError(f"invalid NUMA node {value!r} in {path}") from exc
++    if node < 0:
++        raise TopologyError(f"invalid NUMA node {value!r} in {path}")
++    return node
++
++
++def _read_cpulist(path: Path, *, required: bool) -> frozenset[int] | None:
++    value = _read_optional(path)
++    if value is None:
++        if required:
++            raise TopologyError(f"required CPU list is missing: {path}")
++        return None
++    try:
++        return parse_cpulist(value)
++    except CpuListError as exc:
++        raise TopologyError(f"invalid CPU list in {path}: {exc}") from exc
++
++
++def _role(index: int, pci_class: str | None) -> str:
++    if index == 0:
++        return "endpoint"
++    if pci_class is not None and pci_class.lower().startswith("0x0604"):
++        return "pci-bridge"
++    return "pci-function"
++
++
++def _collect_path(sysfs_root: Path, bdf: str) -> _PathData:
++    # Follow the real sysfs links from the endpoint through every PCI ancestor.
++    # The traversal naturally covers direct connections and any switch depth.
++    device_link = sysfs_root / "bus/pci/devices" / bdf
++    try:
++        endpoint = device_link.resolve(strict=True)
++    except (FileNotFoundError, RuntimeError, OSError) as exc:
++        raise TopologyError(
++            f"PCI device {bdf} is not resolvable at {device_link}"
++        ) from exc
++
++    try:
++        devices_root = (sysfs_root / "devices").resolve(strict=True)
++    except (FileNotFoundError, RuntimeError, OSError) as exc:
++        raise TopologyError(
++            f"sysfs devices tree is not resolvable at {sysfs_root / 'devices'}"
++        ) from exc
++    try:
++        endpoint.relative_to(devices_root)
++    except ValueError as exc:
++        raise TopologyError(
++            f"PCI device {bdf} resolves outside {devices_root}: {endpoint}"
++        ) from exc
++    try:
++        endpoint_bdf = normalize_bdf(endpoint.name)
++    except ValueError as exc:
++        raise TopologyError(
++            f"PCI link target is not a function path: {endpoint}"
++        ) from exc
++    if endpoint_bdf != bdf:
++        raise TopologyError(
++            f"PCI link {device_link} resolves to mismatched function {endpoint_bdf}"
++        )
++
++    records: list[tuple[str, Path, str | None, int | None]] = []
++    current = endpoint
++    while True:
++        try:
++            current_bdf = normalize_bdf(current.name)
++        except ValueError as exc:
++            raise TopologyError(
++                f"PCI parent chain is incomplete before root bus: {current}"
++            ) from exc
++        records.append(
++            (
++                current_bdf,
++                current,
++                _read_optional(current / "class"),
++                _read_numa_node(current / "numa_node"),
++            )
++        )
++        parent = current.parent
++        if _ROOT_BUS_RE.fullmatch(parent.name):
++            root_bus = parent
++            break
++        try:
++            parent.relative_to(devices_root)
++        except ValueError as exc:
++            raise TopologyError(
++                f"PCI parent chain leaves sysfs devices tree at {parent}"
++            ) from exc
++        current = parent
++
++    nodes = tuple(
++        PciPathNode(
++            bdf=record_bdf,
++            sysfs_path=str(path),
++            pci_class=pci_class,
++            role=_role(index, pci_class),
++            numa_node=numa_node,
++        )
++        for index, (record_bdf, path, pci_class, numa_node) in enumerate(records)
++    )
++    return _PathData(nodes=nodes, root_bus_path=str(root_bus), real_endpoint=endpoint)
++
++
++def _node_inventory(sysfs_root: Path) -> dict[int, frozenset[int]]:
++    # Build the NUMA-node CPU inventory used by both evidence resolution and
++    # the final process-allowed CPU intersection.
++    node_root = sysfs_root / "devices/system/node"
++    inventory: dict[int, frozenset[int]] = {}
++    try:
++        paths = tuple(node_root.glob("node[0-9]*"))
++    except OSError as exc:
++        raise TopologyError(
++            f"cannot enumerate NUMA nodes at {node_root}: {exc}"
++        ) from exc
++    for path in paths:
++        suffix = path.name.removeprefix("node")
++        if not suffix.isdigit():
++            continue
++        cpus = _read_cpulist(path / "cpulist", required=True)
++        inventory[int(suffix)] = cpus
++    return inventory
++
++
++def _resolve_numa(
++    path_data: _PathData,
++    inventory: dict[int, frozenset[int]],
++) -> tuple[int | None, str | None, tuple[str, ...]]:
++    # Combine endpoint, PCI ancestor, and local_cpulist evidence. Conflicting
++    # evidence is rejected instead of being resolved by an arbitrary preference.
++    candidates: list[tuple[int, str]] = []
++    diagnostics: list[str] = []
++    for index, path_node in enumerate(path_data.nodes):
++        if path_node.numa_node is None:
++            continue
++        if path_node.numa_node not in inventory:
++            raise TopologyError(
++                f"{path_node.bdf} references NUMA node {path_node.numa_node}, "
++                "but that node is missing or has no CPUs"
++            )
++        source = "endpoint" if index == 0 else f"ancestor:{path_node.bdf}"
++        candidates.append((path_node.numa_node, source))
++
++    local_cpus = _read_cpulist(
++        path_data.real_endpoint / "local_cpulist", required=False
++    )
++    if local_cpus:
++        matching_nodes = [
++            node for node, node_cpus in inventory.items() if local_cpus <= node_cpus
++        ]
++        if len(matching_nodes) == 1:
++            candidates.append((matching_nodes[0], "endpoint:local_cpulist"))
++        elif not matching_nodes:
++            raise TopologyError(
++                "endpoint local_cpulist is not contained in any single NUMA node"
++            )
++        else:
++            diagnostics.append(
++                "endpoint local_cpulist matches multiple NUMA nodes and is "
++                "not used as unique evidence"
++            )
++
++    if not candidates:
++        return None, None, tuple(diagnostics)
++    candidate_nodes = {node for node, _ in candidates}
++    if len(candidate_nodes) != 1:
++        evidence = ", ".join(f"{source}={node}" for node, source in candidates)
++        raise TopologyError(f"conflicting NUMA evidence: {evidence}")
++
++    selected = candidates[0][0]
++    # Candidates are collected endpoint-first, so the first agreeing source
++    # already ranks endpoint over ancestors over local_cpulist evidence.
++    source = next(source for node, source in candidates if node == selected)
++    return selected, source, tuple(diagnostics)
++
++
++def _current_allowed_cpus() -> frozenset[int]:
++    try:
++        return frozenset(os.sched_getaffinity(0))
++    except (AttributeError, OSError) as exc:
++        raise TopologyError("current process CPU affinity is unavailable") from exc
++
++
++def _result(
++    *,
++    input_bdf: str,
++    normalized_bdf: str | None,
++    mapping_source: str,
++    status: ResultStatus,
++    failure_code: str | None = None,
++    path_data: _PathData | None = None,
++    diagnostics: tuple[str, ...] = (),
++    numa_node: int | None = None,
++    numa_source: str | None = None,
++    node_cpus: frozenset[int] = frozenset(),
++    online_cpus: frozenset[int] = frozenset(),
++    allowed_cpus: frozenset[int] = frozenset(),
++    target_cpus: frozenset[int] = frozenset(),
++    cpu_source: str | None = None,
++) -> AffinityResult:
++    return AffinityResult(
++        input_bdf=input_bdf,
++        normalized_bdf=normalized_bdf,
++        device_mapping_source=mapping_source,
++        status=status,
++        failure_code=failure_code,
++        pci_path=path_data.nodes if path_data else (),
++        root_bus_path=path_data.root_bus_path if path_data else None,
++        numa_node=numa_node,
++        numa_source=numa_source,
++        node_cpus=node_cpus,
++        online_cpus=online_cpus,
++        allowed_cpus=allowed_cpus,
++        target_cpus=target_cpus,
++        cpu_source=cpu_source if target_cpus else None,
++        diagnostics=diagnostics,
++    )
++
++
++def analyze_bdf(
++    bdf: str,
++    *,
++    sysfs_root: Path | str = Path("/sys"),
++    allowed_cpus: frozenset[int] | set[int] | None = None,
++    mapping_source: str = "explicit-bdf",
++) -> AffinityResult:
++    """Analyze one trusted PCI BDF without executing a binding operation."""
++    root = Path(sysfs_root)
++    normalized: str | None = None
++    path_data: _PathData | None = None
++    diagnostics: tuple[str, ...] = ()
++    numa_node: int | None = None
++    numa_source: str | None = None
++    node_cpus: frozenset[int] = frozenset()
++    online_cpus: frozenset[int] = frozenset()
++    effective_allowed: frozenset[int] = frozenset()
++    allowed_source = (
++        "caller-provided allowed CPU set"
++        if allowed_cpus is not None
++        else "current affinity"
++    )
++    failure_code = "TOPOLOGY_INVALID"
++    try:
++        # Resolve the PCI path and prove a unique NUMA node before reading CPU sets.
++        failure_code = "BDF_INVALID"
++        normalized = normalize_bdf(bdf)
++        failure_code = "INCOMPLETE_PCI_PATH"
++        path_data = _collect_path(root, normalized)
++        failure_code = "NUMA_INVENTORY_INVALID"
++        inventory = _node_inventory(root)
++        failure_code = "NUMA_EVIDENCE_INVALID"
++        numa_node, numa_source, diagnostics = _resolve_numa(path_data, inventory)
++        if numa_node is None:
++            return _result(
++                input_bdf=bdf,
++                normalized_bdf=normalized,
++                mapping_source=mapping_source,
++                status=ResultStatus.FAILED,
++                failure_code="NUMA_UNKNOWN",
++                path_data=path_data,
++                diagnostics=diagnostics
++                + ("NUMA node could not be proven from PCI sysfs",),
++            )
++
++        # Restrict the suggested CPUs to CPUs that are online and allowed here.
++        failure_code = "CPUSET_INVALID"
++        node_cpus = inventory[numa_node]
++        if not node_cpus:
++            raise TopologyError(f"NUMA node {numa_node} has an empty CPU list")
++        online_cpus = _read_cpulist(root / "devices/system/cpu/online", required=True)
++        if not online_cpus:
++            raise TopologyError("online CPU list is empty")
++        effective_allowed = (
++            frozenset(allowed_cpus)
++            if allowed_cpus is not None
++            else _current_allowed_cpus()
++        )
++        if not effective_allowed:
++            raise TopologyError("current process CPU affinity is empty")
++        target = node_cpus & online_cpus & effective_allowed
++        if not target:
++            raise TopologyError(
++                f"NUMA node {numa_node} has no CPUs in the online and allowed sets"
++            )
++        return _result(
++            input_bdf=bdf,
++            normalized_bdf=normalized,
++            mapping_source=mapping_source,
++            status=ResultStatus.SUCCESS,
++            path_data=path_data,
++            diagnostics=diagnostics,
++            numa_node=numa_node,
++            numa_source=numa_source,
++            node_cpus=node_cpus,
++            online_cpus=online_cpus,
++            allowed_cpus=effective_allowed,
++            target_cpus=target,
++            cpu_source=(
++                "node cpulist intersect online CPUs intersect " + allowed_source
++            ),
++        )
++    except (TopologyError, ValueError, OSError) as exc:
++        return _result(
++            input_bdf=bdf,
++            normalized_bdf=normalized,
++            mapping_source=mapping_source,
++            status=ResultStatus.FAILED,
++            failure_code=failure_code,
++            path_data=path_data,
++            diagnostics=diagnostics + (str(exc),),
++            numa_node=numa_node,
++            numa_source=numa_source,
++            node_cpus=node_cpus,
++            online_cpus=online_cpus,
++            allowed_cpus=effective_allowed,
++        )
+diff --git a/vllm/plugins/kpaffinity/topology/cli.py b/vllm/plugins/kpaffinity/topology/cli.py
+new file mode 100644
+index 0000000..d60a1c4
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/cli.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Command-line interface for read-only topology analysis."""
++
++from __future__ import annotations
++
++import argparse
++import json
++from collections.abc import Sequence
++from pathlib import Path
++
++from vllm.plugins.kpaffinity.topology.analyzer import analyze_bdf
++from vllm.plugins.kpaffinity.topology.cpulist import (
++    CpuListError,
++    format_cpulist,
++    parse_cpulist,
++)
++from vllm.plugins.kpaffinity.topology.models import AffinityResult, ResultStatus
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description=(
++            "Read Linux sysfs and suggest CPUs for trusted PCI BDFs. "
++            "This command never changes process affinity."
++        )
++    )
++    parser.add_argument(
++        "--bdf",
++        action="append",
++        required=True,
++        help="trusted PCI BDF; repeat for multiple devices",
++    )
++    parser.add_argument(
++        "--sysfs-root",
++        type=Path,
++        default=Path("/sys"),
++        help="sysfs mount or fixture root (default: /sys)",
++    )
++    parser.add_argument(
++        "--allowed-cpus",
++        help="override current sched_getaffinity CPU list for diagnostics/tests",
++    )
++    parser.add_argument("--json", action="store_true", help="emit JSON")
++    return parser
++
++
++def _print_result(result: AffinityResult) -> None:
++    print(f"status:        {result.status.value}")
++    print(f"bindable:      {'yes' if result.bindable else 'no'}")
++    print(f"input_bdf:     {result.input_bdf}")
++    print(f"bdf:           {result.normalized_bdf or '-'}")
++    print(f"mapping:       {result.device_mapping_source}")
++    print("pcie_path:")
++    for index, node in enumerate(result.pci_path):
++        print(
++            f"  [{index}] {node.bdf} role={node.role} "
++            f"class={node.pci_class or '-'} numa={node.numa_node}"
++        )
++    print(f"root_bus:      {result.root_bus_path or '-'}")
++    print(f"numa_node:     {result.numa_node if result.numa_node is not None else '-'}")
++    print(f"numa_source:   {result.numa_source or '-'}")
++    print(f"node_cpus:     {format_cpulist(result.node_cpus) or '-'}")
++    print(f"online_cpus:   {format_cpulist(result.online_cpus) or '-'}")
++    print(f"allowed_cpus:  {format_cpulist(result.allowed_cpus) or '-'}")
++    print(f"suggested:     {format_cpulist(result.target_cpus) or '-'}")
++    for diagnostic in result.diagnostics:
++        print(f"diagnostic:    {diagnostic}")
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    parser = _parser()
++    args = parser.parse_args(argv)
++    try:
++        allowed = (
++            parse_cpulist(args.allowed_cpus) if args.allowed_cpus is not None else None
++        )
++    except CpuListError as exc:
++        parser.error(str(exc))
++
++    results = [
++        analyze_bdf(
++            bdf,
++            sysfs_root=args.sysfs_root,
++            allowed_cpus=allowed,
++        )
++        for bdf in args.bdf
++    ]
++    if args.json:
++        print(json.dumps([result.to_dict() for result in results], indent=2))
++    else:
++        for index, result in enumerate(results):
++            if index:
++                print()
++            _print_result(result)
++    return 0 if all(result.status is ResultStatus.SUCCESS for result in results) else 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/vllm/plugins/kpaffinity/topology/cpulist.py b/vllm/plugins/kpaffinity/topology/cpulist.py
+new file mode 100644
+index 0000000..401d0a6
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/cpulist.py
+@@ -0,0 +1,67 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Linux CPU list parsing and formatting."""
++
++from __future__ import annotations
++
++_MAX_CPU_ID = 65535
++
++
++class CpuListError(ValueError):
++    """Raised when Linux CPU list syntax is invalid."""
++
++
++def parse_cpulist(value: str) -> frozenset[int]:
++    """Parse Linux list syntax such as ``0-3,8,10-11``."""
++    value = value.strip()
++    if not value:
++        return frozenset()
++
++    cpus: set[int] = set()
++    for item in value.split(","):
++        item = item.strip()
++        if not item:
++            raise CpuListError(f"empty CPU-list item in {value!r}")
++        if "-" not in item:
++            try:
++                cpu = int(item)
++            except ValueError as exc:
++                raise CpuListError(f"invalid CPU number {item!r}") from exc
++            if cpu < 0:
++                raise CpuListError(f"CPU number must be non-negative: {item!r}")
++            if cpu > _MAX_CPU_ID:
++                raise CpuListError(f"CPU number exceeds supported maximum: {item!r}")
++            cpus.add(cpu)
++            continue
++
++        bounds = item.split("-")
++        if len(bounds) != 2:
++            raise CpuListError(f"invalid CPU range {item!r}")
++        try:
++            start, end = (int(bound) for bound in bounds)
++        except ValueError as exc:
++            raise CpuListError(f"invalid CPU range {item!r}") from exc
++        if start < 0 or end < 0 or start > end:
++            raise CpuListError(f"invalid CPU range {item!r}")
++        if end > _MAX_CPU_ID:
++            raise CpuListError(f"CPU range exceeds supported maximum: {item!r}")
++        cpus.update(range(start, end + 1))
++    return frozenset(cpus)
++
++
++def format_cpulist(cpus: frozenset[int] | set[int] | tuple[int, ...]) -> str:
++    """Format CPUs using ascending Linux CPU-list syntax."""
++    values = sorted(cpus)
++    if not values:
++        return ""
++
++    ranges: list[str] = []
++    start = previous = values[0]
++    for value in values[1:]:
++        if value == previous + 1:
++            previous = value
++            continue
++        ranges.append(str(start) if start == previous else f"{start}-{previous}")
++        start = previous = value
++    ranges.append(str(start) if start == previous else f"{start}-{previous}")
++    return ",".join(ranges)
+diff --git a/vllm/plugins/kpaffinity/topology/environment.py b/vllm/plugins/kpaffinity/topology/environment.py
+new file mode 100644
+index 0000000..0dc6f20
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/environment.py
+@@ -0,0 +1,158 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CLI for validating the topology analyzer against the current Linux host."""
++
++from __future__ import annotations
++
++import argparse
++import os
++from collections.abc import Sequence
++from dataclasses import dataclass
++from pathlib import Path
++
++import regex as re
++
++from vllm.plugins.kpaffinity.topology.analyzer import analyze_bdf, normalize_bdf
++from vllm.plugins.kpaffinity.topology.cli import _print_result
++from vllm.plugins.kpaffinity.topology.cpulist import format_cpulist
++from vllm.plugins.kpaffinity.topology.models import ResultStatus
++
++_CANDIDATE_BASE_CLASSES = {"03", "12"}
++
++
++@dataclass(frozen=True)
++class PciCandidate:
++    bdf: str
++    pci_class: str
++    vendor: str
++    device: str
++    numa_node: str
++
++
++def _read(path: Path) -> str:
++    try:
++        return path.read_text(encoding="ascii").strip()
++    except (FileNotFoundError, OSError):
++        return "unknown"
++
++
++def discover_pci_candidates(sysfs_root: Path) -> tuple[PciCandidate, ...]:
++    """Find display controllers and processing accelerators in Linux PCI sysfs."""
++    devices_root = sysfs_root / "bus/pci/devices"
++    candidates: list[PciCandidate] = []
++    try:
++        entries = sorted(devices_root.iterdir(), key=lambda path: path.name)
++    except (FileNotFoundError, OSError):
++        return ()
++
++    for entry in entries:
++        pci_class = _read(entry / "class").lower()
++        class_code = pci_class.removeprefix("0x")
++        if len(class_code) < 2 or class_code[:2] not in _CANDIDATE_BASE_CLASSES:
++            continue
++        try:
++            bdf = normalize_bdf(entry.name)
++        except ValueError:
++            continue
++        candidates.append(
++            PciCandidate(
++                bdf=bdf,
++                pci_class=pci_class,
++                vendor=_read(entry / "vendor"),
++                device=_read(entry / "device"),
++                numa_node=_read(entry / "numa_node"),
++            )
++        )
++    return tuple(candidates)
++
++
++def _explicit_bdfs(value: str) -> tuple[str, ...]:
++    return tuple(item for item in re.split(r"[\s,]+", value.strip()) if item)
++
++
++def _print_host_inventory(sysfs_root: Path) -> None:
++    print(f"sysfs_root:    {sysfs_root}")
++    print(f"online_cpus:   {_read(sysfs_root / 'devices/system/cpu/online')}")
++    try:
++        allowed = format_cpulist(frozenset(os.sched_getaffinity(0)))
++    except (AttributeError, OSError):
++        allowed = "unavailable"
++    print(f"allowed_cpus:  {allowed}")
++
++    node_root = sysfs_root / "devices/system/node"
++    try:
++        nodes = sorted(node_root.glob("node[0-9]*"), key=lambda path: path.name)
++    except OSError:
++        nodes = []
++    if not nodes:
++        print("numa_nodes:    none")
++    for node in nodes:
++        print(f"numa_node:     {node.name} cpus={_read(node / 'cpulist')}")
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description="Run the read-only topology analyzer against this Linux host."
++    )
++    parser.add_argument(
++        "--sysfs-root", type=Path, default=Path("/sys"), help="default: /sys"
++    )
++    parser.add_argument(
++        "--bdf",
++        action="append",
++        help="trusted accelerator BDF; repeat for multiple devices",
++    )
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _parser().parse_args(argv)
++    env_bdfs = _explicit_bdfs(os.environ.get("AFFINITY_BDFS", ""))
++    requested_bdfs = tuple(args.bdf or ()) or env_bdfs
++
++    print("=== Live Linux topology inventory ===")
++    _print_host_inventory(args.sysfs_root)
++
++    if requested_bdfs:
++        source = "explicit-bdf"
++        bdfs = requested_bdfs
++        print("device_source: explicit --bdf/AFFINITY_BDFS")
++        for bdf in bdfs:
++            print(f"candidate:     bdf={bdf}")
++    else:
++        source = "pci-class-candidate"
++        candidates = discover_pci_candidates(args.sysfs_root)
++        bdfs = tuple(candidate.bdf for candidate in candidates)
++        print("device_source: PCI class candidate discovery (not logical GPU mapping)")
++        for candidate in candidates:
++            print(
++                f"candidate:     bdf={candidate.bdf} class={candidate.pci_class} "
++                f"vendor={candidate.vendor} device={candidate.device} "
++                f"numa={candidate.numa_node}"
++            )
++
++    if not bdfs:
++        print("probe_status:  failed")
++        print(
++            "diagnostic:    no display-controller or processing-accelerator "
++            "PCI candidate found"
++        )
++        print("diagnostic:    set AFFINITY_BDFS to trusted comma-separated PCI BDFs")
++        return 3
++
++    results = []
++    for index, bdf in enumerate(bdfs):
++        print(f"\n=== Topology analysis [{index}] ===")
++        result = analyze_bdf(bdf, sysfs_root=args.sysfs_root, mapping_source=source)
++        _print_result(result)
++        results.append(result)
++
++    if all(result.status is ResultStatus.SUCCESS for result in results):
++        print("\nprobe_status:  success")
++        return 0
++    print("\nprobe_status:  failed")
++    return 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/vllm/plugins/kpaffinity/topology/models.py b/vllm/plugins/kpaffinity/topology/models.py
+new file mode 100644
+index 0000000..6ef7dec
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/topology/models.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Stable result types returned by the topology analyzer."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from enum import Enum
++from typing import Any
++
++from vllm.plugins.kpaffinity.topology.cpulist import format_cpulist
++
++
++class ResultStatus(str, Enum):
++    SUCCESS = "success"
++    FAILED = "failed"
++
++
++@dataclass(frozen=True)
++class PciPathNode:
++    bdf: str
++    sysfs_path: str
++    pci_class: str | None
++    role: str
++    numa_node: int | None
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "bdf": self.bdf,
++            "sysfs_path": self.sysfs_path,
++            "pci_class": self.pci_class,
++            "role": self.role,
++            "numa_node": self.numa_node,
++        }
++
++
++@dataclass(frozen=True)
++class AffinityResult:
++    input_bdf: str
++    normalized_bdf: str | None
++    device_mapping_source: str
++    status: ResultStatus
++    failure_code: str | None = None
++    pci_path: tuple[PciPathNode, ...] = ()
++    root_bus_path: str | None = None
++    numa_node: int | None = None
++    numa_source: str | None = None
++    node_cpus: frozenset[int] = field(default_factory=frozenset)
++    online_cpus: frozenset[int] = field(default_factory=frozenset)
++    allowed_cpus: frozenset[int] = field(default_factory=frozenset)
++    target_cpus: frozenset[int] = field(default_factory=frozenset)
++    cpu_source: str | None = None
++    diagnostics: tuple[str, ...] = ()
++
++    @property
++    def bindable(self) -> bool:
++        return self.status is ResultStatus.SUCCESS and bool(self.target_cpus)
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "input_bdf": self.input_bdf,
++            "normalized_bdf": self.normalized_bdf,
++            "device_mapping_source": self.device_mapping_source,
++            "status": self.status.value,
++            "failure_code": self.failure_code,
++            "bindable": self.bindable,
++            "pci_path": [node.to_dict() for node in self.pci_path],
++            "root_bus_path": self.root_bus_path,
++            "numa_node": self.numa_node,
++            "numa_source": self.numa_source,
++            "node_cpus": format_cpulist(self.node_cpus),
++            "online_cpus": format_cpulist(self.online_cpus),
++            "allowed_cpus": format_cpulist(self.allowed_cpus),
++            "target_cpus": format_cpulist(self.target_cpus),
++            "cpu_source": self.cpu_source,
++            "diagnostics": list(self.diagnostics),
++        }
