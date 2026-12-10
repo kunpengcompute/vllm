@@ -1,0 +1,1094 @@
+diff --git a/adaptations/CoreX-5.0.0/README.md b/adaptations/CoreX-5.0.0/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8097a15a8f5e99637edd1464330eae7a1e55fb5
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/README.md
+@@ -0,0 +1,80 @@
++# CoreX 5.0.0 适配
++
++本目录存放面向 vLLM CoreX 5.0.0 分发版的适配改动。
++
++## 场景
++
++CoreX 5.0.0 以已安装的 Python 包形式提供 vLLM，版本为
++`vllm 0.23.0+corex.5.0.0`，配套 `torch 2.10.0+corex.5.0.0`。分发版中有厂商
++新增的文件，例如 ILU attention 后端 `ilu_flash_attn.py`，这些文件在上游源码树
++中不存在。
++
++针对这些文件的改动以补丁形式交付：补丁应用到已安装的包，需要原生代码的特性
++另带一个独立构建的扩展。所有特性默认关闭。
++
++## 目录结构
++
++```text
++adaptations/CoreX-5.0.0/
++├── README.md   本文件
++├── docs/       各特性的设计、使用方式和自测结果
++├── native/     原生扩展源码，独立 CMake 构建，只需要 CPython 头文件
++├── patches/    应用到已安装 vLLM 包的补丁
++└── tests/      CPU 回归测试
++```
++
++## 特性
++
++| 特性 | 开关 | 补丁 | 原生扩展 | 文档 |
++| --- | --- | --- | --- | --- |
++| ILU attention metadata 主机侧快路径 | `VLLM_HOST_OPT_METADATA` | `patches/0001-corex-host-opt-metadata-ilu.patch` | `vllm._host_opt_meta_native` | [docs/ilu_metadata.md](docs/ilu_metadata.md) |
++
++## 使用
++
++以下步骤在本目录下执行，使用实际运行 vLLM 的解释器。
++
++### 构建并安装扩展
++
++```bash
++cmake -S native -B native/build -DPython_EXECUTABLE="$(command -v python)"
++cmake --build native/build
++cmake --install native/build
++```
++
++扩展安装进该解释器的 vLLM 包。扩展使用完整的 CPython API，一次构建对应一个
++解释器次版本。支持 CPython 3.11 和 3.12，其他版本在 CMake 配置阶段被拒绝。
++
++### 应用补丁
++
++补丁路径相对于 vLLM 包所在的 `site-packages` 目录：
++
++```bash
++patch -p1 -d <site-packages> < patches/0001-corex-host-opt-metadata-ilu.patch
++```
++
++应用前后可用各特性文档中的 SHA256 核对目标文件。
++
++### 开启特性
++
++特性通过环境变量开启，取值为 `off`、`on` 或 `verify`。未设置时继承
++`VLLM_HOST_OPT`，后者默认 `off`。各特性的开关和生效条件见对应文档。
++
++`VLLM_HOST_OPT_DIAGNOSTICS=1` 打开逐次调用计数。`verify` 和诊断计数用于
++正确性检查，性能测量时需关闭。
++
++### 运行测试
++
++在已打补丁并安装扩展的 CoreX 环境中运行：
++
++```bash
++python -m pytest -q -c /dev/null --confcutdir=tests tests/
++```
++
++### 卸载
++
++```bash
++patch -R -p1 -d <site-packages> < patches/0001-corex-host-opt-metadata-ilu.patch
++```
++
++然后删除已安装的 `vllm/_host_opt_meta_native*.so`。把开关设为 `off` 可在保留
++文件的情况下停用特性。
+diff --git a/adaptations/CoreX-5.0.0/docs/ilu_metadata.md b/adaptations/CoreX-5.0.0/docs/ilu_metadata.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4d9ad566448d49e23e3fc36b1ba96de7325f1f9
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/docs/ilu_metadata.md
+@@ -0,0 +1,157 @@
++# ILU attention metadata 主机侧快路径
++
++`IluFlashAttentionMetadataBuilder.build` 中的派生量改在主机侧计算，数据来自
++model runner 已经维护的 CPU 镜像。原实现用设备算子推导这些量，再用两次
++`.item()` 把两个最大值读回主机。
++
++默认关闭。构建、安装和卸载步骤见[目录 README](../README.md)。
++
++## 适用基线
++
++| | |
++| --- | --- |
++| 分发版 | `vllm 0.23.0+corex.5.0.0` |
++| 目标文件 | `vllm/v1/attention/backends/ilu_flash_attn.py` |
++| 补丁前 SHA256 | `469e7198cfeb81135a7e043fa7ad885d8433571c7a629f30bd3057eff16e36cd` |
++| 补丁后 SHA256 | `04049f511f8b2f3d0986d3494f70f5d596a409edc0ad3329aa48acd6e1b6a945` |
++| 补丁 | `patches/0001-corex-host-opt-metadata-ilu.patch` |
++| 原生扩展 | `vllm._host_opt_meta_native`，源码在 `native/` |
++
++`ilu_flash_attn.py` 是厂商为该后端新增的文件，共 1399 行，上游没有对应
++commit，因此用文件摘要标识基线。
++
++## 设计
++
++### 修改
++
++原来的 `build()` 拿到 `CommonAttentionMetadata` 之后，在设备上推导累计 key
++边界、decode/prefill 切分、prefill 的零基 query/key 边界、decode 的累计长度
++和两个最大值。两个最大值各用一次 `.item()` 取回主机，这是阻塞的设备到主机
++读取，位于主机侧元数据组装的中间。
++
++快路径在准入时使用 runner 已有的精确镜像 `query_start_loc_cpu` 和
++`_seq_lens_cpu`：
++
++1. 保持原有的 decode/prefill 切分规则；
++2. 在 CPU 上算出累计 key 边界、prefill 相对边界、decode 累计长度和两个
++   最大值，去掉对 `.item()` 的数据依赖；
++3. 把设备需要的数组合并成一次主机到设备上传；
++4. 组装与原来语义相同的后端元数据，交回原执行流程。
++
++第 2、3 步的打包由 `native/native.c` 完成：对镜像做一次遍历，写入一个打包的
++`int32` 缓冲区。调用方用一次拷贝取代原来的十二次 kernel launch 和两次设备
++读取。该文件只用 CPython C API 和 buffer 协议，无 torch、NumPy 或厂商头文件
++依赖，无设备访问。
++
++prefill 的 query 边界张量保持原 query 张量的 dtype。int64 的 query 边界需要
++在设备侧对打包的 int32 视图做一次 cast，int32 路径无此步骤。
++
++### 准入
++
++出现下列任一情况时，`build()` 按原路径执行，额外开销为一次模块全局变量读取：
++
++- 功能关闭，或扩展缺失，或扩展与构建器的打包布局约定不一致（导入时检查
++  一次）；
++- 构建器是本改动未审阅过的子类；
++- 启用了 decode context parallelism 且并行度大于 1；
++- 存在 cascade attention 公共前缀；
++- runner 的 CPU 镜像缺失，或 dtype 不在接受的整数类型内；
++- 某个派生值超出 `int32` 范围。
++
++准入按步判断。某一步回退后，后续步骤条件满足时仍走快路径。
++
++## 使用方式
++
++| 变量 | 取值 | 默认值 |
++| --- | --- | --- |
++| `VLLM_HOST_OPT_METADATA` | `off` / `on` / `verify` | 继承 `VLLM_HOST_OPT`，后者默认 `off` |
++| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `1` | `0` |
++
++开启：
++
++```bash
++VLLM_HOST_OPT_METADATA=on vllm serve <model>
++```
++
++非法值在导入时报错。`verify` 和 `DIAGNOSTICS=1` 会在 `COREX_METADATA_STATS`
++中维护逐次调用计数，计时运行须关闭这两项。
++
++运行时 `verify` 核对三件事：布局握手、准入、快路径确实被执行。它没有逐次
++调用的数值比较，数值比较由 CPU 测试承担。
++
++本补丁自带开关、扩展句柄和计数器，可单独应用。
++
++## 自测结果
++
++### 环境
++
++| | |
++| --- | --- |
++| 分发版 | `vllm 0.23.0+corex.5.0.0`（已安装的包） |
++| torch | `2.10.0+corex.5.0.0` |
++| NumPy | `1.26.4` |
++| 解释器 | CPython 3.11.6 |
++| 主机 | ARM64，2 张物理加速卡，tensor parallel 4 |
++| 模型 | Qwen3-32B-W8A8 |
++| 后端 | `vllm.v1.attention.backends.ilu_flash_attn` |
++| 调度 | async 开启，prefix caching 关闭 |
++| Graph 模式 | 仅 decode 捕获 |
++| 设备间通信 | P2P 开启（`NCCL_P2P_DISABLE=0`） |
++| 驱动多流 | `itr_multi_compute_engine=1` |
++| UMD | `UMD_MAXCOMMANDBUFFERNUMBER=256`，`UMD_MAXCOMMANDBUFFERSIZE=16384` |
++
++工作量：输入 `128` token，输出 `128` token，batch size `8`，`100` 个请求，
++`16` 个预热请求，并发 `8`。每次运行每个 rank 的正式窗口有 `1692` 步，其中
++`1664` 步 decode 走已捕获的 Graph，其余 `28` 步走非 Graph 路径。
++
++P2P 和多流开关会改变测量条件。不同条件下的数字不可比。
++
++### CPU 测试
++
++CPython 3.11.6 和 3.12.11 在 ARM64 上各自完成扩展的独立 CMake 构建、安装和
++导入，并通过全部 37 项 metadata CPU 测试（`tests/test_metadata.py`）。
++
++测试把快路径的结果与补丁保留的原始 `build()` 逐字段比较，包括值和张量
++dtype。覆盖范围：decode、prefill 和混合形状，int32/int64 镜像，Graph 选择
++标志，打包布局，溢出拒绝，镜像准入，开关配置。int64 prefill 用例覆盖一个
++已修复的 dtype 回归：打包的 int32 query 边界须转换回原 query 的 dtype。
++
++CPU 测试没有覆盖加速卡上的 stream。
++
++### 实卡 verify
++
++与计时分开运行，使用 `VLLM_HOST_OPT_METADATA=verify`：
++
++- 四个 rank 结果一致，`calls=1536 fast=1535 fallback=0`；
++- 构建器与扩展的布局握手在导入时通过，握手用一个算例核对构建器的偏移量和
++  扩展的打包结果；
++- 请求全部完成（`100/100`）。
++
++### 实卡命中计数（2026-11-05）
++
++用原 `vllmBench_lite.sh` 跑四 Worker，完成 100/100 请求。每个 rank 最后一个
++formal-cleanup 快照为 metadata 调用 2024 次、快路径命中 2024 次、回退 0 次。
++计数包含预热和 Graph 准备。
++
++### 性能（2026-11-11）
++
++指标是 CPU 开销：正式测量窗口内主机侧代码的耗时，四个 rank 取均值，同步等待
++的时间不计入。
++
++测量方法：
++
++- 业务入口为原 `vllmBench_lite.sh`，沿用脚本默认工作量。
++- 全关与候选各一臂，每臂独立重启服务并运行一轮。
++- 候选臂只设置 `VLLM_HOST_OPT_METADATA=on`，其余优化开关均关闭。
++- 计时期间 profiler、诊断计数和 `verify` 均关闭。
++- 本次为单对观测，无重复运行，无置信区间。
++
++两臂均完成 100/100 请求，四个 rank 各有 1,664 个 Graph 轮次、1,692 个正式
++轮次。
++
++| 配置 | CPU 开销（s） | CPU 开销变化 | 输出吞吐（token/s） | 吞吐变化 | 平均 TPOT（ms） | 平均 TTFT（ms） |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: |
++| 全关 | 4.067 | 0.00% | 330.28 | 0.00% | 21.835 | 214.946 |
++| 仅开启 ILU metadata | 3.888 | −4.40% | 331.18 | +0.27% | 21.767 | 215.610 |
++
++以上为单对观测，吞吐和时延变化的重复性尚待验证。
+diff --git a/adaptations/CoreX-5.0.0/native/CMakeLists.txt b/adaptations/CoreX-5.0.0/native/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b93b4eb16ad096bf0a9627a6f538f08a26d667e0
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/native/CMakeLists.txt
+@@ -0,0 +1,70 @@
++# Standalone build for the ILU attention metadata helper.
++#
++# It is standalone because the target environment ships vLLM as an installed
++# distribution: there is no vLLM source tree to build against, and no vLLM
++# build system to hook into. This file needs nothing but CPython's headers --
++# no torch, no NumPy, no vendor headers, and no device toolchain.
++#
++# The module is installed INTO the installed vLLM package, under the name the
++# patched backend imports. That is deliberate: the Python side then reads
++#
++#     from vllm import _host_opt_meta_native
++#
++# and resolves it exactly as it would had the module been built together with
++# vLLM, so the patched distribution behaves like a source build of the same
++# change rather than like something bolted on beside it.
++#
++#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
++#   cmake --build build
++#   cmake --install build
++#
++# Pass -DPython_EXECUTABLE=/path/to/python to build for a specific
++# interpreter; it must be the interpreter that will run vLLM. This extension
++# uses the full CPython API, so one build serves exactly one interpreter minor
++# version, and the build refuses an interpreter it was not reviewed for.
++
++cmake_minimum_required(VERSION 3.22)
++project(host_opt_meta_native LANGUAGES C)
++
++set(CMAKE_C_STANDARD 11)
++set(CMAKE_C_STANDARD_REQUIRED ON)
++if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
++  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
++endif()
++
++find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
++
++# The buffer protocol members this helper relies on, and the interpreter
++# versions the delivery covers.
++if(Python_VERSION VERSION_LESS 3.11 OR Python_VERSION VERSION_GREATER_EQUAL 3.13)
++  message(FATAL_ERROR
++    "host_opt_meta_native supports CPython 3.11 and 3.12; found ${Python_VERSION}. "
++    "Point -DPython_EXECUTABLE at the interpreter that runs vLLM.")
++endif()
++
++Python_add_library(_host_opt_meta_native MODULE WITH_SOABI native.c)
++
++target_compile_options(_host_opt_meta_native PRIVATE
++  $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wno-unused-parameter>)
++
++# Where the module has to land. Resolved with the same interpreter that will
++# import it, so a venv, a conda prefix and a system install all work without
++# the caller spelling the path out. Override with -DVLLM_PACKAGE_DIR=... when
++# installing into a tree other than the one this interpreter imports.
++if(NOT DEFINED VLLM_PACKAGE_DIR)
++  execute_process(
++    COMMAND "${Python_EXECUTABLE}" -c
++      "import importlib.util as u, sys; s = u.find_spec('vllm'); \
++print(next(iter(s.submodule_search_locations)) if s and s.submodule_search_locations else '')"
++    OUTPUT_VARIABLE VLLM_PACKAGE_DIR
++    OUTPUT_STRIP_TRAILING_WHITESPACE
++    ERROR_QUIET)
++endif()
++if(VLLM_PACKAGE_DIR STREQUAL "")
++  message(FATAL_ERROR
++    "Could not locate the installed vLLM package with ${Python_EXECUTABLE}. "
++    "Pass -DVLLM_PACKAGE_DIR=/path/to/site-packages/vllm explicitly.")
++endif()
++message(STATUS "vLLM package directory: ${VLLM_PACKAGE_DIR}")
++
++install(TARGETS _host_opt_meta_native LIBRARY DESTINATION "${VLLM_PACKAGE_DIR}")
+diff --git a/adaptations/CoreX-5.0.0/native/native.c b/adaptations/CoreX-5.0.0/native/native.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3047274be9dffe0a130fd20f7d1e641d201e6d3a
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/native/native.c
+@@ -0,0 +1,272 @@
++/* vllm._host_opt_meta_native: host-side packing for the ILU attention
++ * metadata build.
++ *
++ * Built on its own by the CMakeLists.txt next to this file, and installed
++ * into the vLLM package, so that the patched backend's
++ * `from vllm import _host_opt_meta_native` resolves exactly as it would
++ * had the module been built with vLLM itself.
++ *
++ * Computes, from the exact CPU mirrors the runner already has, every integer
++ * array the original build() derives with device ops, plus the two scalars it
++ * reads back with .item(). One pass, one packed int32 output buffer, so the
++ * caller needs a single host->device copy instead of 12 kernel launches and
++ * 2 device->host reads.
++ *
++ * Only CPython's C API and the buffer protocol: no torch, NumPy or vendor
++ * headers, and nothing here touches the device.
++ *
++ * Packed layout (all int32), for n = num_reqs, nd = num_decodes, np = n - nd:
++ *   [0]              key_start_loc           n + 1
++ *   [off_cq]         decode_cu_seqlens_q     nd + 1
++ *   [off_ck]         decode_cu_seqlens_k     nd + 1
++ *   [off_pq]         prefill_query_start_loc np + 1
++ *   [off_pk]         prefill_key_start_loc   np + 1
++ * Segments whose consumer is absent (nd == 0, or np == 0) are still written and
++ * simply unused; a conditional layout would be one more thing to keep in sync.
++ *
++ * Arithmetic is done in int64 and the result is refused (None) if any value
++ * would not fit in int32. The original torch path would silently wrap there, so
++ * refusing is a deliberate difference: the caller falls back to it rather than
++ * reproducing a wrap.
++ */
++#define PY_SSIZE_T_CLEAN
++#include <Python.h>
++
++#include <stdint.h>
++#include <string.h>
++
++typedef struct {
++    Py_ssize_t total, off_ksl, off_cq, off_ck, off_pq, off_pk;
++} layout_t;
++
++static void
++compute_layout(Py_ssize_t n, Py_ssize_t nd, layout_t *out)
++{
++    Py_ssize_t np = n - nd;
++    out->off_ksl = 0;
++    out->off_cq = out->off_ksl + n + 1;
++    out->off_ck = out->off_cq + nd + 1;
++    out->off_pq = out->off_ck + nd + 1;
++    out->off_pk = out->off_pq + np + 1;
++    out->total = out->off_pk + np + 1;
++}
++
++/* Accept a 1-D C-contiguous signed integer buffer of 4 or 8 bytes per item. */
++static int
++get_int_buffer(PyObject *obj, Py_buffer *view, int writable, int *is64,
++               const char *name)
++{
++    int flags = PyBUF_C_CONTIGUOUS | PyBUF_FORMAT;
++    if (writable) {
++        flags |= PyBUF_WRITABLE;
++    }
++    if (PyObject_GetBuffer(obj, view, flags) < 0) {
++        return -1;
++    }
++    if (view->ndim != 1) {
++        PyErr_Format(PyExc_TypeError, "%s must be 1-D, got %d dims", name,
++                     view->ndim);
++        goto fail;
++    }
++    const char *fmt = view->format;
++    /* Signed integer only. On LP64 NumPy reports int32 as 'i' and int64 as 'l'
++     * or 'q'; itemsize is what actually decides the width. */
++    if (fmt == NULL || (strcmp(fmt, "i") != 0 && strcmp(fmt, "l") != 0 &&
++                        strcmp(fmt, "q") != 0)) {
++        PyErr_Format(PyExc_TypeError, "%s must be a signed int array, format %s",
++                     name, fmt ? fmt : "(null)");
++        goto fail;
++    }
++    if (view->itemsize == 4) {
++        *is64 = 0;
++    }
++    else if (view->itemsize == 8) {
++        *is64 = 1;
++    }
++    else {
++        PyErr_Format(PyExc_TypeError, "%s itemsize must be 4 or 8, got %zd",
++                     name, view->itemsize);
++        goto fail;
++    }
++    return 0;
++fail:
++    PyBuffer_Release(view);
++    return -1;
++}
++
++static inline int64_t
++load_at(const void *base, int is64, Py_ssize_t i)
++{
++    return is64 ? ((const int64_t *)base)[i] : (int64_t)((const int32_t *)base)[i];
++}
++
++PyDoc_STRVAR(layout_doc,
++"layout(num_reqs, num_decodes) -> (total, off_ksl, off_cq, off_ck, off_pq, off_pk)\n"
++"\n"
++"Element offsets of the packed output buffer. The caller allocates `total`\n"
++"int32 elements and slices the segments out at these offsets.");
++
++static PyObject *
++fastpath_layout(PyObject *Py_UNUSED(module), PyObject *args)
++{
++    Py_ssize_t n, nd;
++    if (!PyArg_ParseTuple(args, "nn", &n, &nd)) {
++        return NULL;
++    }
++    if (n < 0 || nd < 0 || nd > n) {
++        PyErr_SetString(PyExc_ValueError, "need 0 <= num_decodes <= num_reqs");
++        return NULL;
++    }
++    layout_t lay;
++    compute_layout(n, nd, &lay);
++    return Py_BuildValue("nnnnnn", lay.total, lay.off_ksl, lay.off_cq, lay.off_ck,
++                         lay.off_pq, lay.off_pk);
++}
++
++PyDoc_STRVAR(ilu_meta_pack_doc,
++"ilu_meta_pack(query_start_loc, seq_lens, num_reqs, num_decodes,\n"
++"              num_decode_tokens, out) -> (max_decode_query_len,\n"
++"                                          max_decode_seq_len) or None\n"
++"\n"
++"Fill `out` (int32, exactly layout()[0] elements) from the CPU mirrors.\n"
++"Returns the two decode scalars, or None if any value would overflow int32,\n"
++"in which case the caller must run the original build().\n"
++"When num_decodes == 0 the scalars are returned as -1 and are meaningless.");
++
++static PyObject *
++fastpath_ilu_meta_pack(PyObject *Py_UNUSED(module), PyObject *args)
++{
++    PyObject *qsl_obj, *seq_obj, *out_obj;
++    Py_ssize_t n, nd;
++    long long ndt;
++
++    if (!PyArg_ParseTuple(args, "OOnnLO", &qsl_obj, &seq_obj, &n, &nd, &ndt,
++                          &out_obj)) {
++        return NULL;
++    }
++    if (n < 0 || nd < 0 || nd > n) {
++        PyErr_SetString(PyExc_ValueError, "need 0 <= num_decodes <= num_reqs");
++        return NULL;
++    }
++
++    Py_buffer qsl, seq, out;
++    int qsl64 = 0, seq64 = 0, out64 = 0;
++    if (get_int_buffer(qsl_obj, &qsl, 0, &qsl64, "query_start_loc") < 0) {
++        return NULL;
++    }
++    if (get_int_buffer(seq_obj, &seq, 0, &seq64, "seq_lens") < 0) {
++        PyBuffer_Release(&qsl);
++        return NULL;
++    }
++    if (get_int_buffer(out_obj, &out, 1, &out64, "out") < 0) {
++        PyBuffer_Release(&qsl);
++        PyBuffer_Release(&seq);
++        return NULL;
++    }
++
++    PyObject *result = NULL;
++    layout_t lay;
++    compute_layout(n, nd, &lay);
++
++    if (out64 || out.shape[0] != lay.total) {
++        PyErr_Format(PyExc_ValueError,
++                     "out must be int32 with %zd elements, got %zd of %zd bytes",
++                     lay.total, out.shape[0], out.itemsize);
++        goto done;
++    }
++    if (qsl.shape[0] < n + 1) {
++        PyErr_Format(PyExc_ValueError, "query_start_loc needs >= %zd elements, got %zd",
++                     n + 1, qsl.shape[0]);
++        goto done;
++    }
++    if (seq.shape[0] < n) {
++        PyErr_Format(PyExc_ValueError, "seq_lens needs >= %zd elements, got %zd", n,
++                     seq.shape[0]);
++        goto done;
++    }
++
++    int32_t *o = (int32_t *)out.buf;
++    const void *q = qsl.buf;
++    const void *s = seq.buf;
++
++    /* key_start_loc = [0, cumsum(seq_lens[:n])], and decode_cu_seqlens_k is its
++     * first nd+1 entries (the original computes that prefix a second time). */
++    int64_t acc = 0;
++    o[lay.off_ksl] = 0;
++    o[lay.off_ck] = 0;
++    for (Py_ssize_t i = 0; i < n; i++) {
++        acc += load_at(s, seq64, i);
++        if (acc > INT32_MAX || acc < INT32_MIN) {
++            result = Py_NewRef(Py_None);
++            goto done;
++        }
++        o[lay.off_ksl + 1 + i] = (int32_t)acc;
++        if (i < nd) {
++            o[lay.off_ck + 1 + i] = (int32_t)acc;
++        }
++    }
++
++    /* decode_cu_seqlens_q = arange(0, nd + 1) */
++    for (Py_ssize_t i = 0; i <= nd; i++) {
++        o[lay.off_cq + i] = (int32_t)i;
++    }
++
++    /* The two scalars the original reads back with .item(). */
++    int64_t max_qlen = -1, max_slen = -1;
++    for (Py_ssize_t i = 0; i < nd; i++) {
++        int64_t qlen = load_at(q, qsl64, i + 1) - load_at(q, qsl64, i);
++        if (qlen > max_qlen) {
++            max_qlen = qlen;
++        }
++        int64_t slen = load_at(s, seq64, i);
++        if (slen > max_slen) {
++            max_slen = slen;
++        }
++    }
++
++    /* prefill_query_start_loc = query_start_loc[nd:] - num_decode_tokens
++     * prefill_key_start_loc   = key_start_loc[nd:]   - key_start_loc[nd]   */
++    int64_t ksl_nd = (nd == 0) ? 0 : (int64_t)o[lay.off_ksl + nd];
++    for (Py_ssize_t j = 0; j + nd <= n; j++) {
++        int64_t pq = load_at(q, qsl64, nd + j) - (int64_t)ndt;
++        int64_t pk = (int64_t)o[lay.off_ksl + nd + j] - ksl_nd;
++        if (pq > INT32_MAX || pq < INT32_MIN || pk > INT32_MAX || pk < INT32_MIN) {
++            result = Py_NewRef(Py_None);
++            goto done;
++        }
++        o[lay.off_pq + j] = (int32_t)pq;
++        o[lay.off_pk + j] = (int32_t)pk;
++    }
++
++    result = Py_BuildValue("LL", (long long)max_qlen, (long long)max_slen);
++
++done:
++    PyBuffer_Release(&qsl);
++    PyBuffer_Release(&seq);
++    PyBuffer_Release(&out);
++    return result;
++}
++
++static PyMethodDef fastpath_methods[] = {
++    {"layout", fastpath_layout, METH_VARARGS, layout_doc},
++    {"ilu_meta_pack", fastpath_ilu_meta_pack, METH_VARARGS, ilu_meta_pack_doc},
++    {NULL, NULL, 0, NULL},
++};
++
++static struct PyModuleDef fastpath_module = {
++    PyModuleDef_HEAD_INIT,
++    "vllm._host_opt_meta_native",
++    "Host-side metadata packing for the Ilu attention metadata fast path.",
++    0,
++    fastpath_methods,
++    NULL,
++    NULL,
++    NULL,
++    NULL,
++};
++
++PyMODINIT_FUNC
++PyInit__host_opt_meta_native(void)
++{
++    return PyModule_Create(&fastpath_module);
++}
+diff --git a/adaptations/CoreX-5.0.0/patches/0001-corex-host-opt-metadata-ilu.patch b/adaptations/CoreX-5.0.0/patches/0001-corex-host-opt-metadata-ilu.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..ced9dc10f791e469d0ade6f9fdad293f91941127
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/patches/0001-corex-host-opt-metadata-ilu.patch
+@@ -0,0 +1,329 @@
++Subject: [PATCH] corex_host_opt: derive the ILU attention metadata on the host
++
++Build IluFlashAttentionMetadataBuilder.build's derived values from the
++runner's existing CPU mirrors instead of reading two maxima back from
++the device, removing the data dependency on those .item() calls, and
++merge the arrays the device needs into one upload.
++
++Default off. Selected by VLLM_HOST_OPT_METADATA (falling back to
++VLLM_HOST_OPT); off / on / verify. Self-contained: it carries its
++own switch, its own extension handle and its own counters, so it does
++not require the upstream host fast path series.
++
++Needs the vllm._host_opt_meta_native extension, built from
++native/ in this directory. Without it the feature reports itself off
++and build() runs unchanged.
++---
++--- a/vllm/v1/attention/backends/ilu_flash_attn.py
+++++ b/vllm/v1/attention/backends/ilu_flash_attn.py
++@@ -60,6 +60,82 @@
++ logger = init_logger(__name__)
++ from enum import Enum
++ 
+++
+++# -- host-side attention metadata --------------------------------------------
+++#
+++# Optional and default off. Selected by VLLM_HOST_OPT_METADATA, which
+++# falls back to VLLM_HOST_OPT; values off / on / verify. An invalid value
+++# raises here rather than silently leaving the original path in place.
+++#
+++# Everything below is deliberately self-contained: this change ships as a patch
+++# against a CoreX distribution, separately from the upstream host fast path, so
+++# it must not depend on that series having been applied.
+++#
+++# Resolved once, at import. _corex_native is None unless the feature is on and
+++# the extension is both importable and in agreement about the packed layout.
+++# None means build() below is the only path, with one module-global read added
+++# to it.
+++import os  # noqa: E402 - kept with the block it belongs to
+++
+++_COREX_MODES = ("off", "on", "verify")
+++
+++
+++def _corex_setting():
+++    value = os.environ.get("VLLM_HOST_OPT_METADATA")
+++    if value is None:
+++        value = os.environ.get("VLLM_HOST_OPT", "off")
+++    value = value.strip().lower() or "off"
+++    if value not in _COREX_MODES:
+++        raise ValueError("VLLM_HOST_OPT_METADATA must be one of "
+++                         + ", ".join(_COREX_MODES))
+++    return value
+++
+++
+++_COREX_MODE = _corex_setting()
+++#: Per-call counters. Kept only under verify or VLLM_HOST_OPT_DIAGNOSTICS,
+++#: never during a timed run.
+++COREX_METADATA_STATS = {"calls": 0, "fast": 0, "fallback": 0, "reasons": {}}
+++_COREX_TRACK = _COREX_MODE == "verify" or (
+++    os.environ.get("VLLM_HOST_OPT_DIAGNOSTICS", "0").strip().lower()
+++    in ("1", "on"))
+++
+++
+++def _corex_fell_back(reason):
+++    stats = COREX_METADATA_STATS
+++    stats["fallback"] += 1
+++    stats["reasons"][reason] = stats["reasons"].get(reason, 0) + 1
+++
+++
+++if _COREX_MODE != "off":
+++    try:
+++        from vllm import _host_opt_meta_native as _corex_native
+++        if not (callable(getattr(_corex_native, "layout", None))
+++                and callable(getattr(_corex_native, "ilu_meta_pack", None))):
+++            raise RuntimeError("missing native entry point")
+++    except Exception as _corex_error:  # noqa: BLE001 - any failure means off
+++        logger.info("host attention metadata off: %s: %s",
+++                    type(_corex_error).__name__, _corex_error)
+++        _corex_native = None
+++    if _corex_native is not None:
+++        # Handshake with the extension before any step runs: the layout the
+++        # builder indexes into must be the layout the extension packs.
+++        from array import array as _corex_array
+++
+++        _corex_packed = _corex_array("i", [0] * 11)
+++        if (_corex_native.layout(2, 1) != (11, 0, 3, 5, 7, 9)
+++                or _corex_native.ilu_meta_pack(_corex_array("i", [0, 1, 4]),
+++                                               _corex_array("i", [5, 9]),
+++                                               2, 1, 1, _corex_packed) != (1, 5)
+++                or _corex_packed.tolist() != [0, 5, 14, 0, 1, 0, 5, 0, 3, 0, 9]):
+++            _corex_native = None
+++            _corex_fell_back("native_layout_handshake")
+++        del _corex_packed
+++else:
+++    _corex_native = None
+++
+++# Integer dtypes the host path accepts for the runner's CPU mirrors.
+++_COREX_INT_DTYPES = (torch.int32, torch.int64)
+++
++ class QueryLenSupport(Enum):
++     """Defines the level of query length support for an attention backend's
++     decode pipeline.
++@@ -363,12 +439,227 @@
++ 
++         self.aot_sliding_window: tuple[int, int] | None = None
++ 
+++    def _corex_cpu_mirrors(self, common_attn_metadata, num_reqs):
+++        """The exact CPU mirrors, or None and the reason they cannot be used."""
+++        query_cpu = common_attn_metadata.query_start_loc_cpu
+++        seq_cpu = common_attn_metadata._seq_lens_cpu
+++        if seq_cpu is None:
+++            # Set to None by the runner under async speculative decode, where
+++            # the CPU copy is optimistic rather than exact.
+++            return None, "no_exact_seq_mirror"
+++        if query_cpu is None:
+++            return None, "no_query_mirror"
+++        if (query_cpu.dtype not in _COREX_INT_DTYPES
+++                or seq_cpu.dtype not in _COREX_INT_DTYPES):
+++            return None, "mirror_dtype"
+++        if query_cpu.device.type != "cpu" or seq_cpu.device.type != "cpu":
+++            return None, "mirror_device"
+++        if query_cpu.dim() != 1 or seq_cpu.dim() != 1:
+++            return None, "mirror_ndim"
+++        if query_cpu.numel() < num_reqs + 1 or seq_cpu.numel() < num_reqs:
+++            return None, "mirror_too_short"
+++        if not query_cpu.is_contiguous() or not seq_cpu.is_contiguous():
+++            return None, "mirror_strided"
+++        return (query_cpu, seq_cpu), None
+++
+++    def _corex_fast_build(
+++        self,
+++        common_prefix_len: int,
+++        common_attn_metadata: CommonAttentionMetadata,
+++        fast_build: bool = False,
+++    ) -> IluFlashAttentionMetadata | None:
+++        """Derive this step's metadata on the host, or None to run build().
+++
+++        The outputs are build()'s outputs, computed from the exact CPU mirrors
+++        the runner already maintains, so the step no longer issues the kernel
+++        launches and the two device-to-host reads build() needs to derive them.
+++        Everything build() takes straight from the caller is reproduced as the
+++        same view, so the runner's persistent buffers keep their identity.
+++
+++        What is deliberately NOT changed: build() waits for the device inside
+++        itself, at its first ``.item()``. Dropping that wait does not remove it,
+++        it moves it to whatever runs next -- a Python polling loop, or a
+++        blocking launch -- so this keeps one explicit stream synchronise at the
+++        position the first ``.item()`` had.
+++
+++        Any condition this code is not sure about returns None; nothing here is
+++        best-effort.
+++        """
+++        track = _COREX_TRACK
+++        if track:
+++            COREX_METADATA_STATS["calls"] += 1
+++        cam = common_attn_metadata
+++
+++        # The shape of the call. Anything outside the audited shape runs build().
+++        if type(self) is not IluFlashAttentionMetadataBuilder:
+++            if track:
+++                _corex_fell_back("builder_subclass")
+++            return None
+++        if self.dcp_world_size > 1:
+++            if track:
+++                _corex_fell_back("dcp")
+++            return None
+++        if common_prefix_len > 0:
+++            if track:
+++                _corex_fell_back("cascade")
+++            return None
+++
+++        num_reqs = cam.num_reqs
+++        mirrors, reason = self._corex_cpu_mirrors(cam, num_reqs)
+++        if mirrors is None:
+++            if track:
+++                _corex_fell_back(reason)
+++            return None
+++        query_start_loc_cpu, seq_lens_cpu = mirrors
+++
+++        num_actual_tokens = cam.num_actual_tokens
+++        max_query_len = cam.max_query_len
+++        max_seq_len = cam.max_seq_len
+++        query_start_loc = cam.query_start_loc
+++        seq_lens = cam.seq_lens
+++        block_table_tensor = cam.block_table_tensor
+++        slot_mapping = cam.slot_mapping
+++        causal = cam.causal
+++        device = self.device
+++
+++        # The same helper build() calls, on the same CPU mirror.
+++        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = \
+++            split_decodes_and_prefills(
+++                cam,
+++                decode_threshold=self.reorder_batch_threshold,
+++                require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
+++            )
+++        assert num_decodes + num_prefills == num_reqs
+++        assert num_decode_tokens + num_prefill_tokens == num_actual_tokens
+++
+++        total, off_ksl, off_cq, off_ck, off_pq, off_pk = _corex_native.layout(
+++            num_reqs, num_decodes
+++        )
+++        pin = device.type == "cuda"
+++        try:
+++            host = torch.empty(total, dtype=torch.int32, pin_memory=pin)
+++        except RuntimeError:
+++            host = torch.empty(total, dtype=torch.int32)
+++            pin = False
+++        packed = _corex_native.ilu_meta_pack(
+++            query_start_loc_cpu.numpy(),
+++            seq_lens_cpu.numpy(),
+++            num_reqs,
+++            num_decodes,
+++            num_decode_tokens,
+++            host.numpy(),
+++        )
+++        if packed is None:
+++            # A value would not fit in int32. build() wraps there, so let it.
+++            if track:
+++                _corex_fell_back("int32_overflow")
+++            return None
+++        decode_max_query_len, decode_max_seq_len = packed
+++
+++        # One host-to-device copy for every derived array. With no decode there
+++        # is no synchronise below, so the copy must finish before `host` is
+++        # dropped.
+++        dev = host.to(device, non_blocking=(pin and num_decodes > 0))
+++        key_start_loc = dev[off_ksl : off_ksl + num_reqs + 1]
+++
+++        max_num_splits = 0
+++        use_cascade = common_prefix_len > 0
+++        max_dcp_context_kv_len = 0
+++        dcp_context_kv_lens = None
+++        dcp_cu_seqlens_k = None
+++        cu_prefix_query_lens = None
+++        prefix_kv_lens = None
+++        suffix_kv_lens = None
+++        prefix_scheduler_metadata = None
+++        cu_prefix_kv_lens = None
+++        cu_suffix_kv_lens = None
+++        scheduler_metadata = None
+++
+++        prefill_metadata = None
+++        decode_metadata = None
+++
+++        if num_prefills > 0:
+++            num_prefill_reqs = num_reqs - num_decodes
+++            prefill_query_start_loc = dev[off_pq : off_pq + num_prefill_reqs + 1]
+++            if query_start_loc.dtype != torch.int32:
+++                prefill_query_start_loc = prefill_query_start_loc.to(
+++                    query_start_loc.dtype
+++                )
+++            prefill_metadata = IluFlashAttentionPrefillMetadata(
+++                block_table=block_table_tensor[num_decodes:],
+++                query_start_loc=prefill_query_start_loc,
+++                key_start_loc=dev[off_pk : off_pk + num_prefill_reqs + 1],
+++                max_query_len=max_query_len,
+++            )
+++
+++        if num_decodes > 0:
+++            # build() waits for the device here, at
+++            # `decode_query_lens.max().item()`. Keep the wait at this point and
+++            # on an intercepted API. A CPU device has nothing to wait for and no
+++            # stream to wait on.
+++            if device.type == "cuda":
+++                torch.cuda.current_stream(device).synchronize()
+++            decode_metadata = IluFlashAttentionDecodeMetadata(
+++                block_table=block_table_tensor[:num_decodes],
+++                query_start_loc=query_start_loc[: num_decodes + 1],
+++                seq_lens=seq_lens[:num_decodes],
+++                max_query_len=decode_max_query_len,
+++                max_decode_seq_len=decode_max_seq_len,
+++                use_graph=(
+++                    self.use_full_cuda_graph
+++                    and self.max_cudagraph_size is not None
+++                    and num_actual_tokens <= self.max_cudagraph_size
+++                ),
+++                cu_seqlens_q=dev[off_cq : off_cq + num_decodes + 1],
+++                cu_seqlens_k=dev[off_ck : off_ck + num_decodes + 1],
+++            )
+++
+++        attn_metadata = IluFlashAttentionMetadata(
+++            num_actual_tokens=num_actual_tokens,
+++            max_query_len=max_query_len,
+++            query_start_loc=query_start_loc,
+++            key_start_loc=key_start_loc,
+++            max_seq_len=max_seq_len,
+++            seq_lens=seq_lens,
+++            block_table=block_table_tensor,
+++            slot_mapping=slot_mapping,
+++            num_decodes=num_decodes,
+++            num_decode_tokens=num_decode_tokens,
+++            num_prefills=num_prefills,
+++            max_dcp_context_kv_len=max_dcp_context_kv_len,
+++            dcp_context_kv_lens=dcp_context_kv_lens,
+++            dcp_cu_seqlens_k=dcp_cu_seqlens_k,
+++            use_cascade=use_cascade,
+++            common_prefix_len=common_prefix_len,
+++            scheduler_metadata=scheduler_metadata,
+++            cu_prefix_query_lens=cu_prefix_query_lens,
+++            prefix_kv_lens=prefix_kv_lens,
+++            suffix_kv_lens=suffix_kv_lens,
+++            cu_prefix_kv_lens=cu_prefix_kv_lens,
+++            cu_suffix_kv_lens=cu_suffix_kv_lens,
+++            prefix_scheduler_metadata=prefix_scheduler_metadata,
+++            max_num_splits=max_num_splits,
+++            prefill=prefill_metadata,
+++            decode=decode_metadata,
+++            causal=causal,
+++        )
+++        if track:
+++            COREX_METADATA_STATS["fast"] += 1
+++        return attn_metadata
+++
++     def build(
++         self,
++         common_prefix_len: int,
++         common_attn_metadata: CommonAttentionMetadata,
++         fast_build: bool = False,
++     ) -> IluFlashAttentionMetadata:
+++        if _corex_native is not None:
+++            attn_metadata = self._corex_fast_build(
+++                common_prefix_len, common_attn_metadata, fast_build
+++            )
+++            if attn_metadata is not None:
+++                return attn_metadata
+++
++         num_reqs = common_attn_metadata.num_reqs
++         num_actual_tokens = common_attn_metadata.num_actual_tokens
++         max_query_len = common_attn_metadata.max_query_len
+diff --git a/adaptations/CoreX-5.0.0/tests/test_metadata.py b/adaptations/CoreX-5.0.0/tests/test_metadata.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2cfd92eec6ed1f7e12d64e21fd37818ea1255d9
+--- /dev/null
++++ b/adaptations/CoreX-5.0.0/tests/test_metadata.py
+@@ -0,0 +1,150 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compare the patched builder with its retained original path on CPU.
++
++Run in a CoreX environment with the patch and native extension installed.
++These tests validate metadata values and fallback, not accelerator execution.
++"""
++
++from dataclasses import fields, is_dataclass
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from vllm import _host_opt_meta_native as native
++from vllm.v1.attention.backends import ilu_flash_attn as backend
++
++
++@pytest.mark.parametrize(
++    "master,metadata,expected",
++    [
++        (None, None, "off"),
++        ("on", None, "on"),
++        ("verify", None, "verify"),
++        ("on", "off", "off"),
++        ("off", "verify", "verify"),
++    ],
++)
++def test_host_opt_settings(monkeypatch, master, metadata, expected):
++    for name, value in (
++        ("VLLM_HOST_OPT", master),
++        ("VLLM_HOST_OPT_METADATA", metadata),
++    ):
++        if value is None:
++            monkeypatch.delenv(name, raising=False)
++        else:
++            monkeypatch.setenv(name, value)
++    assert backend._corex_setting() == expected
++
++
++def test_invalid_host_opt_metadata_setting(monkeypatch):
++    monkeypatch.setenv("VLLM_HOST_OPT_METADATA", "enabled")
++    with pytest.raises(ValueError, match="VLLM_HOST_OPT_METADATA"):
++        backend._corex_setting()
++
++
++def assert_same(left, right):
++    assert type(left) is type(right)
++    if isinstance(left, torch.Tensor):
++        assert left.dtype == right.dtype
++        assert left.shape == right.shape
++        assert torch.equal(left, right)
++    elif is_dataclass(left):
++        for field in fields(left):
++            assert_same(getattr(left, field.name), getattr(right, field.name))
++    else:
++        assert left == right
++
++
++@pytest.mark.parametrize("query_lengths", [[1], [1, 1, 1], [4, 7], [1, 1, 4, 7]])
++@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
++@pytest.mark.parametrize("graph", [False, True])
++def test_builder_matches_original_cpu_path(monkeypatch, query_lengths, dtype, graph):
++    n = len(query_lengths)
++    query = torch.tensor([0] + np.cumsum(query_lengths).tolist(), dtype=dtype)
++    lengths = torch.tensor([50 + i * 3 for i in range(n)], dtype=dtype)
++    common = SimpleNamespace(
++        num_reqs=n,
++        num_actual_tokens=sum(query_lengths),
++        max_query_len=max(query_lengths),
++        max_seq_len=int(lengths.max()),
++        query_start_loc=query,
++        query_start_loc_cpu=query,
++        seq_lens=lengths,
++        _seq_lens_cpu=lengths,
++        block_table_tensor=torch.arange(n * 4, dtype=torch.int32).reshape(n, 4),
++        slot_mapping=torch.arange(sum(query_lengths), dtype=torch.int64),
++        causal=True,
++    )
++    builder = object.__new__(backend.IluFlashAttentionMetadataBuilder)
++    builder.device = torch.device("cpu")
++    builder.dcp_world_size = 1
++    builder.reorder_batch_threshold = 1
++    builder.query_len_support = backend.QueryLenSupport.SINGLE_ONLY
++    builder.use_full_cuda_graph = graph
++    builder.max_cudagraph_size = 32
++    monkeypatch.setattr(backend, "_corex_native", None)
++    expected = builder.build(0, common)
++    monkeypatch.setattr(backend, "_corex_native", native)
++    actual = builder._corex_fast_build(0, common)
++    assert actual is not None
++    assert_same(expected, actual)
++    assert_same(expected, builder.build(0, common))
++    # The caller-owned tensors must remain views of the same storage.
++    assert actual.query_start_loc is common.query_start_loc
++    assert actual.block_table is common.block_table_tensor
++    assert actual.seq_lens is common.seq_lens
++
++
++@pytest.mark.parametrize("n,nd", [(0, 0), (1, 0), (1, 1), (4, 2), (8, 8)])
++@pytest.mark.parametrize("dtype", [np.int32, np.int64])
++def test_native_layout_and_packing(n, nd, dtype):
++    query = np.array([0] + np.cumsum([1] * nd + [4] * (n - nd)).tolist(), dtype=dtype)
++    lengths = np.arange(9, 9 + n, dtype=dtype)
++    total, k, cq, ck, pq, pk = native.layout(n, nd)
++    output = np.full(total, -99, dtype=np.int32)
++    scalars = native.ilu_meta_pack(query, lengths, n, nd, nd, output)
++    keys = np.array([0] + np.cumsum(lengths, dtype=np.int64).tolist())
++    np.testing.assert_array_equal(output[k : k + n + 1], keys)
++    np.testing.assert_array_equal(output[cq : cq + nd + 1], np.arange(nd + 1))
++    np.testing.assert_array_equal(output[ck : ck + nd + 1], keys[: nd + 1])
++    np.testing.assert_array_equal(output[pq : pq + n - nd + 1], query[nd:] - nd)
++    np.testing.assert_array_equal(output[pk : pk + n - nd + 1], keys[nd:] - keys[nd])
++    assert scalars == ((1, int(lengths[:nd].max())) if nd else (-1, -1))
++
++
++def test_native_refuses_int32_overflow():
++    output = np.zeros(native.layout(2, 1)[0], dtype=np.int32)
++    assert (
++        native.ilu_meta_pack(
++            np.array([0, 1, 2], dtype=np.int64),
++            np.array([2**31 - 1, 1], dtype=np.int64),
++            2,
++            1,
++            1,
++            output,
++        )
++        is None
++    )
++
++
++@pytest.mark.parametrize("problem", ["missing_seq", "missing_query", "dtype", "shape"])
++def test_mirror_admission_declines_unsupported_inputs(problem):
++    common = SimpleNamespace(
++        query_start_loc_cpu=torch.tensor([0, 1], dtype=torch.int32),
++        _seq_lens_cpu=torch.tensor([7], dtype=torch.int32),
++    )
++    if problem == "missing_seq":
++        common._seq_lens_cpu = None
++    elif problem == "missing_query":
++        common.query_start_loc_cpu = None
++    elif problem == "dtype":
++        common._seq_lens_cpu = common._seq_lens_cpu.float()
++    elif problem == "shape":
++        common.query_start_loc_cpu = common.query_start_loc_cpu.reshape(1, 2)
++    builder = object.__new__(backend.IluFlashAttentionMetadataBuilder)
++    mirrors, reason = builder._corex_cpu_mirrors(common, 1)
++    assert mirrors is None
++    assert reason

@@ -1,0 +1,3506 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d956e29e3990c6b0e6fd1596434d440c8fa041af..4e2a187e6f4b7be009c8eabc3546d0b44d6c9078 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -129,6 +129,25 @@ define_extension_target(
+   USE_SABI 3.11
+   WITH_SOABI)
+ 
++#
++# host_opt_native extension (pure CXX; kept next to spinloop and above the
++# non-CUDA device branch so CPU builds define the target before the early
++# return). Backs the optional bookkeeping host fast path in
++# vllm/v1/worker/host_opt.py; the feature is off by default and reports
++# itself unavailable when the module is absent, so the extension is not
++# required for a working build. Requires SABI 3.11 for the same reason
++# spinloop does: it takes its arrays through the buffer protocol.
++#
++set(VLLM_HOST_OPT_EXT_SRC "csrc/host_opt_native.cpp")
++define_extension_target(
++  _host_opt_native
++  DESTINATION vllm
++  LANGUAGE CXX
++  SOURCES ${VLLM_HOST_OPT_EXT_SRC}
++  USE_SABI 3.11
++  NO_TORCH
++  WITH_SOABI)
++
+ #
+ # Forward the non-CUDA device extensions to external CMake scripts.
+ #
+diff --git a/cmake/utils.cmake b/cmake/utils.cmake
+index dd2034c1c5ee75ecaa055f2cba705f347c6277ce..84980e0dea01641b47615d41955ef97d4a7caabb 100644
+--- a/cmake/utils.cmake
++++ b/cmake/utils.cmake
+@@ -561,13 +561,15 @@ endmacro()
+ # LIBRARIES <libraries>      - Extra link libraries.
+ # WITH_SOABI                 - Generate library with python SOABI suffix name.
+ # USE_SABI <version>         - Use python stable api <version>
++# NO_TORCH                   - Omit implicit Torch compile definitions and link
++#                              libraries for a standalone Python extension.
+ #
+ # Note: optimization level/debug info is set via cmake build type.
+ #
+ function (define_extension_target MOD_NAME)
+   cmake_parse_arguments(PARSE_ARGV 1
+     ARG
+-    "WITH_SOABI"
++    "WITH_SOABI;NO_TORCH"
+     "DESTINATION;LANGUAGE;USE_SABI"
+     "SOURCES;ARCHITECTURES;COMPILE_FLAGS;INCLUDE_DIRECTORIES;LIBRARIES")
+ 
+@@ -613,17 +615,25 @@ function (define_extension_target MOD_NAME)
+   target_compile_options(${MOD_NAME} PRIVATE
+     $<$<COMPILE_LANGUAGE:${ARG_LANGUAGE}>:${ARG_COMPILE_FLAGS}>)
+ 
+-  target_compile_definitions(${MOD_NAME} PRIVATE
+-    "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
++  if (ARG_NO_TORCH)
++    # Python_add_library already supplies the appropriate Python module target.
++    # Keep explicitly requested libraries without inheriting Torch's interface.
++    if (ARG_LIBRARIES)
++      target_link_libraries(${MOD_NAME} PRIVATE ${ARG_LIBRARIES})
++    endif()
++  else()
++    target_compile_definitions(${MOD_NAME} PRIVATE
++      "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
+ 
+-  target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
++    target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
+ 
+-  # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
+-  # dependencies that are not necessary and may not be installed.
+-  if (ARG_LANGUAGE STREQUAL "CUDA")
+-    target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
+-  else()
+-    target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
++    # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
++    # dependencies that are not necessary and may not be installed.
++    if (ARG_LANGUAGE STREQUAL "CUDA")
++      target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
++    else()
++      target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
++    endif()
+   endif()
+ 
+   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
+diff --git a/csrc/host_opt_native.cpp b/csrc/host_opt_native.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..609d4eff5abc7f9fd5fd37ab70361d271f151a2d
+--- /dev/null
++++ b/csrc/host_opt_native.cpp
+@@ -0,0 +1,257 @@
++/*
++ * Host-side bookkeeping helper for GPUModelRunner._bookkeeping_sync.
++ *
++ * The per-request commit loop in that method writes three CPU arrays and
++ * appends one token to each request's output list. This helper takes over the
++ * array writes for a whole batch in one call and reports which token the
++ * caller must append; the appends stay in Python. The feature is off unless
++ * VLLM_HOST_OPT_BOOKKEEPING (or VLLM_HOST_OPT) selects it, and
++ * vllm/v1/worker/host_opt.py holds the switch and the admission rules.
++ *
++ * WHY THE SPLIT
++ *
++ * Keeping the appends in Python is what lets this file use the limited API, so
++ * one binary serves CPython 3.11 and every later version instead of one build
++ * per interpreter minor version. An earlier version appended here and, to make
++ * the commit all-or-nothing, reserved each list's storage by writing
++ * PyListObject's ob_item and allocated directly -- fields that are not in the
++ * limited API.
++ *
++ * The split is safe because:
++ *
++ *   - Validation completes before the first write, so a rejection (return
++ *     None) leaves every buffer untouched and the caller runs the original
++ *     loop.
++ *   - The array writes themselves cannot fail: they are memcpy into buffers
++ *     whose dtype, shape, contiguity, aliasing and index bounds were all
++ *     checked above.
++ *   - The caller's appends come after, which is the order the original loop
++ *     already uses -- it writes the three arrays, then extends
++ *     output_token_ids, per request. So a MemoryError in an append leaves
++ *     exactly the kind of partial state the original already allows; this
++ *     helper is no weaker than the code it replaces.
++ *
++ * Py_LIMITED_API is 3.11 because the buffer protocol (Py_buffer,
++ * PyObject_GetBuffer, PyBuffer_IsContiguous) only entered the limited API in
++ * 3.11, and the arrays come in through it. vllm.spinloop declares the same
++ * floor for the same reason, and the Python side reports the feature as
++ * unavailable rather than failing when the module cannot be imported.
++ *
++ * Built by CMakeLists.txt as the vllm._host_opt_native extension.
++ */
++#define PY_SSIZE_T_CLEAN
++#ifndef Py_LIMITED_API
++#define Py_LIMITED_API 0x030B0000
++#endif
++#include <Python.h>
++#include <stdint.h>
++#include <string.h>
++#include <limits.h>
++
++/* A free-threaded build removes the guarantee that one thread at a time
++ * mutates these arrays. This helper does not take the per-object locks, so
++ * refuse to compile there rather than race silently. */
++#ifdef Py_GIL_DISABLED
++#error "host_opt_native requires the GIL"
++#endif
++
++#define MAX_REQS 4096
++
++typedef struct {
++    PyObject *token;    /* borrowed; the value to append, or NULL to skip */
++    int32_t position;
++    int32_t value;
++} Commit;
++
++static int
++format_is(const Py_buffer *v, const char *format, Py_ssize_t itemsize)
++{
++    const char *p = v->format;
++    if (p == NULL || v->itemsize != itemsize) return 0;
++    if (*p == '@' || *p == '=') ++p;
++    return strcmp(p, format) == 0;
++}
++
++static int
++overlap(const Py_buffer *a, const Py_buffer *b)
++{
++    uintptr_t x = (uintptr_t)a->buf, y = (uintptr_t)b->buf;
++    if (!a->len || !b->len) return 0;
++    return x <= y ? y - x < (uintptr_t)a->len
++                  : x - y < (uintptr_t)b->len;
++}
++
++/* commit_arrays(token_ids, is_token_ids, num_tokens_no_spec,
++ *               sampled, invalid, num_reqs, max_model_len)
++ *
++ * `sampled` is the per-request list of sampled ids under synchronous
++ * scheduling, or None under asynchronous scheduling, in which case `invalid` is
++ * the set of request indices to skip and the recorded value is the -1
++ * placeholder. Exactly as the original loop.
++ *
++ * Returns a list of length num_reqs: the token object to append for each
++ * request, or None where the original loop would have skipped it. Returns None
++ * (the object) when anything is outside what this helper was reviewed for, in
++ * which case nothing has been written.
++ */
++static PyObject *
++commit_arrays(PyObject *unused, PyObject *args)
++{
++    PyObject *ids, *flags, *counts, *sampled, *invalid;
++    Py_ssize_t n, maximum;
++    Py_buffer a = {}, b = {}, c = {};
++    Commit *plans = NULL;
++    PyObject *placeholder = NULL, *result = NULL;
++    int rejected = 0, failed = 0;
++    (void)unused;
++
++    if (!PyArg_ParseTuple(args, "OOOOOnn:commit_arrays",
++                          &ids, &flags, &counts, &sampled, &invalid,
++                          &n, &maximum)) return NULL;
++    if (n < 0 || n > MAX_REQS || maximum < 0 || maximum > INT32_MAX) {
++        Py_RETURN_NONE;
++    }
++    if (sampled == Py_None) {
++        /* Asynchronous scheduling: `invalid` must be a set of plain ints. */
++        if (!PySet_CheckExact(invalid)) Py_RETURN_NONE;
++    } else if (!PyList_CheckExact(sampled)
++               || PyList_Size(sampled) != n || invalid != Py_None) {
++        Py_RETURN_NONE;
++    }
++    if (!PyObject_CheckBuffer(ids) || !PyObject_CheckBuffer(flags)
++            || !PyObject_CheckBuffer(counts)) {
++        Py_RETURN_NONE;
++    }
++    if (PyObject_GetBuffer(ids, &a, PyBUF_FORMAT | PyBUF_STRIDES) < 0) goto error;
++    if (PyObject_GetBuffer(flags, &b, PyBUF_FORMAT | PyBUF_STRIDES) < 0) goto error;
++    if (PyObject_GetBuffer(counts, &c, PyBUF_FORMAT | PyBUF_STRIDES) < 0) goto error;
++    if (a.readonly || b.readonly || c.readonly
++            || a.ndim != 2 || b.ndim != 2 || c.ndim != 1
++            || !format_is(&a, "i", 4) || !format_is(&b, "?", 1)
++            || !format_is(&c, "i", 4)
++            || !PyBuffer_IsContiguous(&a, 'C')
++            || !PyBuffer_IsContiguous(&b, 'C')
++            || !PyBuffer_IsContiguous(&c, 'C')
++            || a.shape[0] < n || b.shape[0] != a.shape[0]
++            || b.shape[1] != a.shape[1] || c.shape[0] < n
++            || overlap(&a, &b) || overlap(&a, &c) || overlap(&b, &c)) {
++        rejected = 1;
++        goto done;
++    }
++
++    result = PyList_New(n);
++    if (result == NULL) goto error;
++    if (n == 0) goto done;
++
++    plans = (Commit *)PyMem_Calloc((size_t)n, sizeof(Commit));
++    if (plans == NULL) {
++        PyErr_NoMemory();
++        goto error;
++    }
++    if (sampled == Py_None) {
++        placeholder = PyLong_FromLong(-1);
++        if (placeholder == NULL) goto error;
++    }
++
++    /* Phase one: decide and validate everything. No writes yet, so any
++     * rejection below leaves all three buffers exactly as they were. */
++    for (Py_ssize_t i = 0; i < n; ++i) {
++        Commit *p = &plans[i];
++        if (sampled == Py_None) {
++            PyObject *index = PyLong_FromSsize_t(i);
++            if (index == NULL) goto error;
++            int discard = PySet_Contains(invalid, index);
++            Py_DECREF(index);
++            if (discard < 0) goto error;
++            if (discard) continue;              /* skipped, token stays NULL */
++            p->token = placeholder;
++            p->value = -1;
++        } else {
++            PyObject *row = PyList_GetItem(sampled, i);   /* borrowed */
++            if (row == NULL) goto error;
++            if (!PyList_CheckExact(row) || PyList_Size(row) > 1) {
++                rejected = 1;
++                goto done;
++            }
++            if (PyList_Size(row) == 0) continue;          /* skipped */
++            p->token = PyList_GetItem(row, 0);            /* borrowed */
++            if (p->token == NULL) goto error;
++            if (!PyLong_CheckExact(p->token)) {
++                rejected = 1;
++                goto done;
++            }
++            int overflow = 0;
++            long long value = PyLong_AsLongLongAndOverflow(p->token, &overflow);
++            if (PyErr_Occurred()) goto error;
++            if (overflow || value < INT32_MIN || value > INT32_MAX) {
++                rejected = 1;
++                goto done;
++            }
++            p->value = (int32_t)value;
++        }
++        memcpy(&p->position, (char *)c.buf + i * c.strides[0], 4);
++        if (p->position < 0 || p->position >= maximum
++                || p->position >= a.shape[1]) {
++            rejected = 1;
++            goto done;
++        }
++    }
++
++    /* Phase two: write. Nothing below can fail. */
++    for (Py_ssize_t i = 0; i < n; ++i) {
++        Commit *p = &plans[i];
++        if (p->token == NULL) continue;
++        int32_t end = p->position + 1;
++        memcpy((char *)a.buf + i * a.strides[0] + p->position * 4, &p->value, 4);
++        *((char *)b.buf + i * b.strides[0] + p->position) = 1;
++        memcpy((char *)c.buf + i * c.strides[0], &end, 4);
++    }
++
++    /* Phase three: report what the caller must append. PyList_SetItem steals a
++     * reference, and the list was created with the right size, so this cannot
++     * fail for an index already in range. */
++    for (Py_ssize_t i = 0; i < n; ++i) {
++        PyObject *token = plans[i].token;
++        if (token == NULL) token = Py_None;
++        Py_INCREF(token);
++        PyList_SetItem(result, i, token);
++    }
++
++done:
++    PyMem_Free(plans);
++    Py_XDECREF(placeholder);
++    if (a.obj) PyBuffer_Release(&a);
++    if (b.obj) PyBuffer_Release(&b);
++    if (c.obj) PyBuffer_Release(&c);
++    if (failed) {
++        Py_XDECREF(result);
++        return NULL;
++    }
++    if (rejected) {
++        Py_XDECREF(result);
++        Py_RETURN_NONE;
++    }
++    return result;
++
++error:
++    failed = 1;
++    goto done;
++}
++
++static PyMethodDef methods[] = {
++    {"commit_arrays", commit_arrays, METH_VARARGS,
++     "Write the sampled token into the three CPU arrays and report what to "
++     "append, or None to run the original loop."},
++    {NULL, NULL, 0, NULL},
++};
++
++static struct PyModuleDef module = {
++    PyModuleDef_HEAD_INIT, "_host_opt_native", NULL, -1, methods,
++    NULL, NULL, NULL, NULL,
++};
++
++PyMODINIT_FUNC
++PyInit__host_opt_native(void)
++{
++    return PyModule_Create(&module);
++}
+diff --git a/docs/design/host_opt.md b/docs/design/host_opt.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbba5f8fe4d32e5cc37836b6e9a7f5aa71ac921d
+--- /dev/null
++++ b/docs/design/host_opt.md
+@@ -0,0 +1,283 @@
++# Host Optimizations
++
++Four optimizations of the host-side work `GPUModelRunner` does on every step.
++All are off by default. For how to enable them, see
++[Host Optimizations](../features/host_opt.md) in the user guide.
++
++## Motivation
++
++With CUDA Graphs, one decode step is a single graph launch surrounded by Python
++and NumPy work: preparing inputs, uploading per-request metadata, and recording
++sampled tokens. On an ARM64 host driving an accelerator, this work is a
++measurable share of each step.
++
++The four features reduce that work. The device computes the same values as
++before. Each feature either produces exactly what the original code produced,
++or leaves the step to the original code.
++
++## Integration with the model runner
++
++`GPUModelRunner` creates one `HostOpt` at the end of initialization, before
++warm-up and graph capture. Modes are resolved through `vllm.envs`. The cached
++decode templates, the arena and the diagnostic counters belong to that runner.
++Importing the module has no side effects: configuration is resolved, native
++code is loaded and state is created only when a runner is constructed. Logging
++uses `vllm.logger.init_logger`.
++
++Admission happens at two levels.
++
++- Once, after arena binding: model-level input layouts, bookkeeping container
++  types and the runner's position buffers.
++- On each step: request embeddings, current array views, device-fill
++  eligibility and sampled-token data.
++
++`bookkeeping` also checks that the current `InputBatch` is the admitted object.
++KV cache initialization can replace that object. The original commit then runs
++and `status()["reasons"]` reports `input batch replaced after admission`.
++
++`positions` binds to the block tables of the `InputBatch` in use the first time
++it sees it, and binds again when the batch is replaced. If the batch has an
++unknown layout or its buffers cannot be allocated, the feature turns off for
++that runner. The device computation runs from then on, `status()` reports
++`positions` inactive with the reason, and a warning is logged.
++
++`RequestMetadataArena` extends `CpuGpuBuffer` for storage allocation and
++copying. The four fields and their commit point remain part of the worker's
++input preparation contract.
++
++Unsupported runner subclasses keep the original paths. `CPUModelRunner` and
++`XPUModelRunner` leave all four features disabled even with
++`VLLM_HOST_OPT=on`. No error is raised. `runner.host_opt.status()["reasons"]`
++reports `unsupported model runner` for each requested feature, and the startup
++log includes the same reason.
++
++`bookkeeping` keeps a named `_commit_sampled_tokens` reference method on the
++runner. Fallback and verification both call it. Verification runs on isolated
++CPU state, with no sampler rerun and no extra device-to-host transfer.
++
++## The four features
++
++### `inputs`: skip an unused gather
++
++`GPUModelRunner._prepare_inputs` ends with a CPU fragment that expands request
++indices with `np.repeat`, derives cumulative bounds and in-request positions,
++builds a read index, and gathers tokens into `input_ids.cpu` with
++`torch.index_select`.
++
++Under async scheduling, on a step where every request continues from the
++previous iteration, the gathered result is unused:
++
++- `_bookkeeping_sync` writes a `-1` placeholder into the host token table for a
++  continuing request. The sampled token stays on the device in
++  `prev_sampled_token_ids`.
++- `_prepare_input_ids` copies it from there into `input_ids.gpu` on the device.
++  When every request was found in the previous iteration's index, it skips the
++  upload of `input_ids.cpu`.
++
++On those steps the feature skips the gather. Two arrays that depend only on the
++batch shape come from a cache, and `query_pos` is filled with zeros because one
++token per request puts every in-request position at 0. The implementation is
++Python and NumPy and needs no extension.
++
++The admission test has to be sufficient for the condition `_prepare_input_ids`
++uses to skip its upload. If the gather were skipped while the upload still ran,
++`input_ids.gpu` would hold the previous step's tokens and requests would still
++complete. The test requires all of:
++
++- async scheduling is live (`prev_sampled_token_ids` exists);
++- the step schedules exactly one token per request;
++- there are no speculative tokens;
++- every request is present in the previous iteration's request index.
++
++Admission runs before the CPU fragment. Any step that fails it runs the
++original fragment.
++
++### `arena`: one metadata upload in place of four
++
++The same method uploads four small per-request arrays separately:
++`query_start_loc`, `discard_request_mask`, `num_computed_tokens` and
++`num_scheduled_tokens`. Each `copy_to_gpu` costs two `slice`s, two
++`as_strided`s, a `copy_` and a `cudaMemcpyAsync`, whatever the data size.
++
++The feature allocates one buffer at worker start-up. Each field keeps its own
++contiguous, naturally aligned typed view in it, so existing readers and writers
++(`.np`, `.cpu`, `.gpu`) are unchanged. Each step computes the fields in the
++original order and uploads them once:
++
++```text
++all host values written -> one merged upload -> first device read
++```
++
++Binding happens before warm-up and graph capture. The feature stays off under
++speculative decoding, async speculative decoding and elastic expert
++parallelism. It also stays off above `VLLM_HOST_OPT_ARENA_MAX_REQS`, because
++the whole buffer is uploaded every step and the saving is fixed at three API
++calls. When the arena is not bound, the four call sites run the original
++uploads. A failed allocation leaves their buffers unchanged.
++
++### `bookkeeping`: commit the batch in one call
++
++`GPUModelRunner._bookkeeping_sync` loops over requests. For each one it picks
++the token to record, locates the write position from `num_tokens_no_spec`,
++checks the model length limit, writes `token_ids_cpu`, sets `is_token_ids`,
++increments the counter, and appends to the request's `output_token_ids`.
++
++The feature replaces the loop with one call into
++[`vllm._host_opt_native`](../../csrc/host_opt_native.cpp). The call validates
++all inputs, writes the three CPU arrays, and returns the token each request
++must append. The appends stay in Python.
++
++Validation completes before the first write, so a rejected call leaves every
++buffer untouched. The writes are `memcpy` into buffers whose dtype, shape,
++contiguity, aliasing and bounds have been checked. The appends come last, which
++is the order of the original loop.
++
++A synchronous result with more than one token per request runs the original
++loop.
++
++### `positions`: compute the input layout from the host mirrors
++
++After the uploads, `GPUModelRunner._prepare_inputs` builds three device buffers
++with small device operations on every step, outside any captured graph:
++
++```text
++positions = num_computed_tokens[req_indices].to(int64) + query_pos
++seq_lens  = num_computed_tokens[:n] + num_scheduled_tokens ; zero the tail
++slot_mapping: one kernel per KV cache group, which also pads the unused tail
++```
++
++Two uploads, `req_indices` and `query_pos`, exist only to feed the first line.
++
++The host already holds every input:
++
++- `num_computed_tokens` on the device is uploaded by the arena from
++  `InputBatch.num_computed_tokens_cpu`. This path reads the same array.
++- `optimistic_seq_lens_cpu` is computed earlier in the same function and equals
++  the `seq_lens` result, including the zero tail.
++- Each block table and its slot mapping are `CpuGpuBuffer`s with NumPy mirrors.
++
++The feature computes the three results with NumPy and uploads the leading
++`total` positions, the whole `seq_lens`, and the leading slots of each group.
++The two feeder uploads and the device operations are skipped. The three uploads
++are separate calls, and the arena's merged upload is unchanged.
++
++For a context-parallel world size of one, the slot-mapping kernel's locality
++test is always true and its local offset is the offset within the block. A slot
++is `block_number * block_size + offset`. Block numbers are `int32`, and the
++product is formed in `int64`.
++
++The kernel rewrites the whole tail with the pad value on every step. The host
++path fills the device buffer with the pad value once at bind time and tracks
++how many leading slots hold real values. A steady decode step uploads one slot
++per request. A step with fewer tokens than the previous one writes pad over the
++gap.
++
++The feature requires the arena. It keeps the device computation when a block
++table uses context parallelism or when the block tables differ from the
++`CpuGpuBuffer` layout.
++
++The device kernel reads the block table without a bounds check. A position
++beyond the table's width would read the next request's row. The host path
++checks the range before any device write and raises a contract error, because
++an out-of-range position is a scheduler invariant violation. `verify` performs
++the same check before the original kernel.
++
++## The extension
++
++`bookkeeping` needs `vllm._host_opt_native`, built from
++`csrc/host_opt_native.cpp` by `CMakeLists.txt` as a limited-API extension with
++a 3.11 floor. One binary serves CPython 3.11 and later. `Py_buffer` and
++`PyObject_GetBuffer` entered the limited API in 3.11, and the arrays arrive
++through the buffer protocol. `vllm.spinloop` declares the same floor.
++
++The target uses the shared `define_extension_target` helper with `NO_TORCH`.
++The option keeps Python ABI naming and installation and omits the implicit
++Torch link. Other extension targets keep their default behavior.
++
++A build without the extension works. `bookkeeping` reports itself unavailable
++and stays off. The other three features need no extension.
++
++## `verify` mode
++
++`verify` checks the fast path against the original at run time and raises on
++any difference.
++
++- `arena` and `bookkeeping` run the original computation and compare the CPU
++  state it produces.
++- `inputs` produces no gathered `input_ids` to compare. It checks the invariant
++  the skip depends on: no host upload occurs on a step whose gather was
++  skipped.
++- `positions` leaves the device computation in place, writes the host result to
++  shadow device buffers, and compares positions, `seq_lens` and every group's
++  whole slot mapping after each step. The comparison includes the incrementally
++  maintained padding.
++
++## Verification
++
++### Environment
++
++| | |
++| --- | --- |
++| vLLM | `0.23.0+corex.5.0.0` with this change applied |
++| Interpreter | CPython 3.11.6 |
++| Host | Kunpeng ARM64, 4 accelerators, tensor parallel 4 |
++| Model | Qwen3-32B-W8A8 |
++| Scheduling | async on, prefix caching off |
++| Graph mode | decode-only capture |
++| Workload | 128 input / 128 output tokens, 100 requests, concurrency 8 |
++
++Per rank, the formal window of one run has 1692 steps. 1664 are decode steps on
++the captured graph.
++
++### Correctness
++
++`tests/v1/worker/test_host_opt.py` holds 91 CPU tests, 23 of them for
++`positions`. All pass on CPython 3.11.6. They cover settings, isolation between
++runner instances, admission and fallback for each feature, arena views and
++merged copies, native commit equivalence, refusal without writes, and `verify`
++integration with the actual runner and batch classes. The `positions` tests
++compare the host result with a line-by-line reference of the device code over
++batches that grow, shrink and change shape. The 68 tests for the first three
++features and the same abi3 binary also pass on CPython 3.12.11. The `positions`
++tests have been run on 3.11.6 only.
++
++Worker runs with `verify` on completed 100/100 requests. All four ranks
++reported the same counters:
++
++| Feature | Calls | Fast | Fallback | Verified | Mismatched |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| `inputs` | 1950 | 1920 | 30 | 1920 | 0 |
++| `arena` | 1950 | 1950 | 0 | 1950 | 0 |
++| `bookkeeping` | 1950 | 1950 | 0 | 1950 | 0 |
++| `positions` | 1536 | — | 0 | 1535 | 0 |
++
++The counters cover the process lifetime, including warm-up. The `positions`
++row is the last periodic snapshot, taken every 512 calls. The `positions` run
++predates a review change to three failure paths, which a successful step does
++not execute.
++
++### Performance
++
++The metric is host CPU overhead: the time spent in host-side code during the
++formal measurement window, averaged over the four ranks. Time spent waiting in
++synchronization calls is excluded.
++
++Each configuration ran once on 2026-11-11 through the original benchmark
++script, with a fresh service, P2P enabled, and profiler, diagnostics and
++`verify` off. Every run completed 100/100 requests. Changes are relative to the
++all-off run.
++
++| Configuration | Host CPU overhead (s) | Overhead change | Output throughput (token/s) | Throughput change | Mean TPOT (ms) |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| All off | 4.078 | 0.00% | 330.28 | 0.00% | 21.833 |
++| `inputs` | 3.980 | −2.40% | 330.31 | +0.01% | 21.835 |
++| `arena` | 4.004 | −1.82% | 330.71 | +0.13% | 21.803 |
++| `arena` + `positions` | 3.800 | −6.81% | 330.99 | +0.22% | 21.785 |
++| `bookkeeping` | 3.989 | −2.18% | 330.02 | −0.08% | 21.856 |
++| All four on | 3.668 | −10.04% | 331.06 | +0.24% | 21.780 |
++
++With all four on, host CPU overhead falls by 409.6 ms, or 10.04%. Output
++throughput rises by 0.24%.
++
++Each figure is a single observation. Repeat runs are needed to confirm the
++throughput and latency changes.
+diff --git a/docs/features/host_opt.md b/docs/features/host_opt.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..547370c99298248da9d806725718374c422f4966
+--- /dev/null
++++ b/docs/features/host_opt.md
+@@ -0,0 +1,82 @@
++# Host Optimizations
++
++vLLM can reduce the Python and NumPy work `GPUModelRunner` does on the host
++around each model step. Four optimizations are available. All are off by
++default, and the device computes the same values with them on.
++
++| Feature | Effect |
++| --- | --- |
++| `inputs` | Skips a token gather on decode steps where its result is unused. |
++| `arena` | Uploads four per-request metadata arrays in one copy. |
++| `bookkeeping` | Records sampled tokens for the batch in one native call. |
++| `positions` | Computes positions, sequence lengths and slot mappings on the host. |
++
++For how each one works, see the [design document](../design/host_opt.md).
++
++## Requirements
++
++- The GPU model runner. `CPUModelRunner` and `XPUModelRunner` keep the features
++  disabled.
++- `inputs` applies under async scheduling, on steps that schedule one token per
++  request.
++- `arena` is disabled under speculative decoding and elastic expert
++  parallelism, and above `VLLM_HOST_OPT_ARENA_MAX_REQS` requests.
++- `bookkeeping` needs the `vllm._host_opt_native` extension, which a source
++  build of vLLM produces. It serves CPython 3.11 and later.
++- `positions` needs `arena` and a context-parallel world size of one.
++
++A feature whose requirements are unmet stays off, and the engine runs the
++original code for it.
++
++## Enabling
++
++Turn on every feature that can run:
++
++```bash
++VLLM_HOST_OPT=on vllm serve <model>
++```
++
++Turn on selected features:
++
++```bash
++VLLM_HOST_OPT_ARENA=on VLLM_HOST_OPT_POSITIONS=on vllm serve <model>
++```
++
++## Settings
++
++| Variable | Values | Default |
++| --- | --- | --- |
++| `VLLM_HOST_OPT` | `off` / `on` / `verify` | `off` |
++| `VLLM_HOST_OPT_INPUTS` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_ARENA` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_BOOKKEEPING` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_POSITIONS` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_ARENA_MAX_REQS` | positive integer | `2048` |
++| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `1` | `0` |
++
++A per-feature setting overrides `VLLM_HOST_OPT`. Mode names are
++case-insensitive. An invalid or empty value raises an error when the runner
++resolves its configuration.
++
++## Checking what is active
++
++A runner with any feature requested logs its resolved modes, the active
++features and the reason for each inactive one at startup.
++
++`runner.host_opt.status()` returns the same information for that runner.
++`VLLM_HOST_OPT_DIAGNOSTICS=1` adds per-call counters to it.
++
++## Verifying correctness
++
++`verify` runs a feature together with a check against the original code and
++raises on any difference. Use it to validate a new model or configuration
++before switching to `on`.
++
++`verify` is several times slower than `off`. Turn `verify` and
++`VLLM_HOST_OPT_DIAGNOSTICS` off for performance measurements.
++
++## Limitations
++
++The features have been measured on one workload and one accelerator backend
++with CPython 3.11.6. See the verification section of the
++[design document](../design/host_opt.md#verification) for the figures.
+diff --git a/docs/kunpeng/host_opt_design.md b/docs/kunpeng/host_opt_design.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c4ce0fb336f370a968776ba61df17f260cb3277
+--- /dev/null
++++ b/docs/kunpeng/host_opt_design.md
+@@ -0,0 +1,245 @@
++# Host 侧优化：设计
++
++本文对应英文版 [`docs/design/host_opt.md`](../design/host_opt.md)。
++
++`GPUModelRunner` 每一步都要在主机侧做一些工作，本文介绍针对这些工作的四项
++优化。四项默认关闭，开启方法见[使用说明](host_opt_usage.md)。
++
++## 动机
++
++使用 CUDA Graph 时，一个 decode 步是一次 Graph launch，前后是 Python 和 NumPy
++代码：准备输入、上传逐请求的元数据、记录采样得到的 token。在 ARM64 主机驱动
++加速卡的场景下，这部分工作在每一步中占有可测量的比例。
++
++四项功能减少这部分工作。设备侧计算的值与原来相同。每项功能要么产出与原代码
++完全一致的结果，要么把这一步交给原代码执行。
++
++## 与 model runner 的集成
++
++`GPUModelRunner` 在初始化末尾、预热和 Graph 捕获之前创建一个 `HostOpt`。模式
++通过 `vllm.envs` 解析。缓存的 decode 模板、arena 和诊断计数器归属于该 runner。
++导入模块没有副作用：配置解析、原生代码加载和状态创建都发生在 runner 构造时。
++日志使用 `vllm.logger.init_logger`。
++
++准入分两级。
++
++- arena 绑定之后检查一次：模型级输入布局、bookkeeping 的容器类型、runner 的
++  position 缓冲区。
++- 每一步检查：请求 embedding、当前数组视图、设备填充条件、采样 token 数据。
++
++`bookkeeping` 还会检查当前的 `InputBatch` 是否是准入时的对象。KV cache 初始化
++可能替换这个对象，此时执行原提交逻辑，`status()["reasons"]` 报告
++`input batch replaced after admission`。
++
++`positions` 在第一次见到正在使用的 `InputBatch` 时绑定它的 block table，batch
++被替换后重新绑定。如果 batch 的布局未知，或缓冲区分配失败，该功能对这个
++runner 关闭。此后执行设备侧计算，`status()` 报告 `positions` 未激活及原因，
++并记录一条 warning 日志。
++
++`RequestMetadataArena` 继承 `CpuGpuBuffer`，复用它的存储分配和拷贝。四个字段
++及其提交点仍属于 worker 输入准备的约定。
++
++未支持的 runner 子类保持原路径。`CPUModelRunner` 和 `XPUModelRunner` 在
++`VLLM_HOST_OPT=on` 时四项功能仍然关闭，没有报错。
++`runner.host_opt.status()["reasons"]` 对每个被请求的功能报告
++`unsupported model runner`，启动日志中有同样的原因。
++
++`bookkeeping` 在 runner 上保留了一个具名的参考方法 `_commit_sampled_tokens`。
++回退和校验都调用它。校验在隔离的 CPU 状态上进行，没有重跑采样器，也没有额外
++的设备到主机传输。
++
++## 四项功能
++
++### `inputs`：跳过结果未被使用的 gather
++
++`GPUModelRunner._prepare_inputs` 末尾有一段 CPU 代码：用 `np.repeat` 展开请求
++索引，推导累计边界和请求内位置，构造读取索引，再用 `torch.index_select` 把
++token 收集到 `input_ids.cpu`。
++
++在异步调度下，如果某一步的所有请求都延续自上一轮，这次 gather 的结果没有被
++使用：
++
++- `_bookkeeping_sync` 为延续的请求在主机 token 表中写入占位值 `-1`。采样得到
++  的 token 留在设备上的 `prev_sampled_token_ids` 中。
++- `_prepare_input_ids` 在设备上把它拷入 `input_ids.gpu`。当所有请求都能在
++  上一轮的索引中找到时，它跳过 `input_ids.cpu` 的上传。
++
++在这些步上，本功能跳过 gather。两个只依赖 batch 形状的数组取自缓存，
++`query_pos` 填零，因为每个请求只有一个 token 时请求内位置都是 0。实现只用
++Python 和 NumPy，不需要扩展。
++
++准入条件必须足以推出 `_prepare_input_ids` 跳过上传的条件。如果跳过了 gather
++而上传仍然发生，`input_ids.gpu` 中会是上一步的 token，请求仍会正常完成。准入
++要求同时满足：
++
++- 异步调度已生效（存在 `prev_sampled_token_ids`）；
++- 这一步每个请求恰好调度一个 token；
++- 没有 speculative token；
++- 每个请求都在上一轮的请求索引中。
++
++准入判断在这段 CPU 代码之前执行。未通过的步执行原代码。
++
++### `arena`：四次元数据上传合并为一次
++
++同一个方法分别上传四个逐请求的小数组：`query_start_loc`、
++`discard_request_mask`、`num_computed_tokens` 和 `num_scheduled_tokens`。每次
++`copy_to_gpu` 的开销是两次 `slice`、两次 `as_strided`、一次 `copy_` 和一次
++`cudaMemcpyAsync`，与数据量无关。
++
++本功能在 worker 启动时分配一个缓冲区。每个字段在其中保有自己的连续、自然对齐
++的类型化视图，现有的读写方（`.np`、`.cpu`、`.gpu`）无需改动。每一步按原顺序
++计算各字段，然后上传一次：
++
++```text
++主机侧的值全部写完 -> 一次合并上传 -> 设备侧首次读取
++```
++
++绑定发生在预热和 Graph 捕获之前。speculative decoding、异步 speculative
++decoding 和 elastic expert parallelism 下本功能保持关闭。请求数超过
++`VLLM_HOST_OPT_ARENA_MAX_REQS` 时也保持关闭，因为每步上传的是整个缓冲区，而
++节省固定为三次 API 调用。arena 未绑定时，四个调用点执行原来的上传。分配失败
++时它们的缓冲区保持不变。
++
++### `bookkeeping`：一次调用提交整个 batch
++
++`GPUModelRunner._bookkeeping_sync` 逐请求循环。每个请求要选出待记录的 token，
++根据 `num_tokens_no_spec` 确定写入位置，检查模型长度上限，写 `token_ids_cpu`，
++置 `is_token_ids`，递增计数，再追加到该请求的 `output_token_ids`。
++
++本功能用一次对 [`vllm._host_opt_native`](../../csrc/host_opt_native.cpp) 的
++调用取代这个循环。调用先校验全部输入，再写三个 CPU 数组，最后返回每个请求
++需要追加的 token。追加操作保留在 Python 中。
++
++校验在第一次写入之前完成，被拒绝的调用不会改动任何缓冲区。写入是 `memcpy`，
++目标缓冲区的 dtype、形状、连续性、别名和边界都已检查。追加放在最后，与原循环
++的顺序一致。
++
++同步结果中每个请求多于一个 token 时，执行原循环。
++
++### `positions`：用主机镜像计算输入布局
++
++上传完成后，`GPUModelRunner._prepare_inputs` 每一步都用几个小的设备算子构造
++三个设备缓冲区，这些算子在已捕获的 Graph 之外：
++
++```text
++positions = num_computed_tokens[req_indices].to(int64) + query_pos
++seq_lens  = num_computed_tokens[:n] + num_scheduled_tokens ; 尾部清零
++slot_mapping: 每个 KV cache group 一个 kernel，同时填充未使用的尾部
++```
++
++`req_indices` 和 `query_pos` 两次上传只服务于第一行。
++
++这些计算的输入在主机上都有：
++
++- 设备上的 `num_computed_tokens` 由 arena 从
++  `InputBatch.num_computed_tokens_cpu` 上传。本路径读取同一个数组。
++- `optimistic_seq_lens_cpu` 在同一函数的前面已经算出，等于 `seq_lens` 的
++  结果，包括尾部的零。
++- 每个 block table 及其 slot mapping 都是带 NumPy 镜像的 `CpuGpuBuffer`。
++
++本功能用 NumPy 算出三个结果并上传：前 `total` 个 position、整个 `seq_lens`、
++每个 group 的前若干个 slot。两次辅助上传和设备算子被跳过。三次上传是独立的
++调用，arena 的合并上传不变。
++
++context-parallel world size 为 1 时，slot-mapping kernel 的本地性判断恒为真，
++本地偏移就是块内偏移。slot 等于 `block_number * block_size + offset`。block
++号是 `int32`，乘积用 `int64` 计算。
++
++原 kernel 每一步都用填充值重写整个尾部。主机路径在绑定时把设备缓冲区整体填充
++一次，之后记录前面有多少个 slot 存有真实值。稳定的 decode 步每个请求上传一个
++slot。token 数比上一步少时，只在差出来的区间写填充值。
++
++本功能依赖 arena。block table 使用 context parallelism，或 block table 的
++布局与 `CpuGpuBuffer` 不同时，保留设备侧计算。
++
++设备 kernel 读取 block table 时没有边界检查。超出表宽的 position 会读到下一个
++请求的行。主机路径在任何设备写入之前检查范围，越界时抛出契约错误，因为越界的
++position 属于调度器不变量被破坏。`verify` 在执行原 kernel 之前做同样的检查。
++
++## 原生扩展
++
++`bookkeeping` 需要 `vllm._host_opt_native`。它由 `CMakeLists.txt` 从
++`csrc/host_opt_native.cpp` 构建，是 limited API 扩展，最低版本 3.11，一个
++二进制可用于 CPython 3.11 及之后的版本。`Py_buffer` 和 `PyObject_GetBuffer`
++从 3.11 起进入 limited API，数组通过 buffer 协议传入。`vllm.spinloop` 声明了
++相同的最低版本。
++
++构建目标使用共享的 `define_extension_target` 辅助函数，并带 `NO_TORCH` 选项。
++该选项保留 Python ABI 命名和安装方式，去掉隐式的 Torch 链接。其他扩展目标的
++默认行为不变。
++
++没有扩展的构建可以正常使用。此时 `bookkeeping` 报告自己不可用并保持关闭。
++其余三项功能不需要扩展。
++
++## `verify` 模式
++
++`verify` 在运行时把快路径与原路径对照，发现差异即抛出异常。
++
++- `arena` 和 `bookkeeping` 执行原计算，比较它产生的 CPU 状态。
++- `inputs` 没有可供比较的 `input_ids`。它检查跳过 gather 所依赖的不变量：
++  跳过了 gather 的步上没有发生主机上传。
++- `positions` 保留设备侧计算，把主机结果写入影子设备缓冲区，每步之后比较
++  position、`seq_lens` 和每个 group 的完整 slot mapping。比较范围包含增量
++  维护的填充区。
++
++## 验证
++
++### 环境
++
++| | |
++| --- | --- |
++| vLLM | `0.23.0+corex.5.0.0`，应用本改动 |
++| 解释器 | CPython 3.11.6 |
++| 主机 | 鲲鹏 ARM64，4 张加速卡，tensor parallel 4 |
++| 模型 | Qwen3-32B-W8A8 |
++| 调度 | async 开启，prefix caching 关闭 |
++| Graph 模式 | 仅 decode 捕获 |
++| 工作量 | 输入 128 / 输出 128 token，100 个请求，并发 8 |
++
++一次运行中，每个 rank 的正式窗口有 1692 步，其中 1664 步是走已捕获 Graph 的
++decode 步。
++
++### 正确性
++
++`tests/v1/worker/test_host_opt.py` 共 91 项 CPU 测试，其中 23 项针对
++`positions`，在 CPython 3.11.6 上全部通过。覆盖范围：开关配置、runner 实例
++之间的隔离、各功能的准入和回退、arena 视图和合并拷贝、原生提交的等价性、
++拒绝时不写入、`verify` 与实际 runner 和 batch 类的集成。`positions` 的测试把
++主机结果与设备代码的逐行参考实现比较，batch 在测试中增长、缩小和改变形状。
++前三项功能的 68 项测试和同一个 abi3 二进制在 CPython 3.12.11 上也通过。
++`positions` 的测试只在 3.11.6 上运行过。
++
++开启 `verify` 的实卡运行完成 100/100 请求。四个 rank 的计数一致：
++
++| 功能 | 调用 | 快路径 | 回退 | 已校验 | 不一致 |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| `inputs` | 1950 | 1920 | 30 | 1920 | 0 |
++| `arena` | 1950 | 1950 | 0 | 1950 | 0 |
++| `bookkeeping` | 1950 | 1950 | 0 | 1950 | 0 |
++| `positions` | 1536 | — | 0 | 1535 | 0 |
++
++计数覆盖进程生命周期，包含预热。`positions` 一行是最后一次周期快照，快照每
++512 次调用记录一次。`positions` 的这次运行早于评审对三条失败路径的修改，成功
++的步不执行这三条路径。
++
++### 性能
++
++指标是 Host CPU 开销：正式测量窗口内主机侧代码的耗时，四个 rank 取均值，
++同步等待的时间不计入。
++
++每个配置在 2026-11-11 用原业务脚本运行一次，每次重启服务，P2P 开启，
++profiler、诊断计数和 `verify` 关闭。每次运行均完成 100/100 请求。变化量以
++全关为参照。
++
++| 配置 | Host CPU 开销（s） | 开销变化 | 输出吞吐（token/s） | 吞吐变化 | 平均 TPOT（ms） |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| 全关 | 4.078 | 0.00% | 330.28 | 0.00% | 21.833 |
++| `inputs` | 3.980 | −2.40% | 330.31 | +0.01% | 21.835 |
++| `arena` | 4.004 | −1.82% | 330.71 | +0.13% | 21.803 |
++| `arena` + `positions` | 3.800 | −6.81% | 330.99 | +0.22% | 21.785 |
++| `bookkeeping` | 3.989 | −2.18% | 330.02 | −0.08% | 21.856 |
++| 四项全开 | 3.668 | −10.04% | 331.06 | +0.24% | 21.780 |
++
++四项全开时，Host CPU 开销减少 409.6 ms，降幅 10.04%。输出吞吐提高 0.24%。
++
++每个数字都是单次观测。吞吐和时延的变化需要重复运行确认。
+diff --git a/docs/kunpeng/host_opt_usage.md b/docs/kunpeng/host_opt_usage.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2764844569d2f06417f046dfea6344d43575b340
+--- /dev/null
++++ b/docs/kunpeng/host_opt_usage.md
+@@ -0,0 +1,77 @@
++# Host 侧优化：使用说明
++
++本文对应英文版 [`docs/features/host_opt.md`](../features/host_opt.md)。
++
++vLLM 可以减少 `GPUModelRunner` 在每个模型步前后的主机侧 Python 和 NumPy
++工作。共有四项优化，默认全部关闭，开启后设备侧计算的值不变。
++
++| 功能 | 作用 |
++| --- | --- |
++| `inputs` | 在结果未被使用的 decode 步上跳过一次 token gather。 |
++| `arena` | 把四个逐请求元数据数组合并为一次上传。 |
++| `bookkeeping` | 用一次原生调用记录整个 batch 的采样 token。 |
++| `positions` | 在主机侧计算 position、序列长度和 slot mapping。 |
++
++各项的工作原理见[设计文档](host_opt_design.md)。
++
++## 使用条件
++
++- 使用 GPU model runner。`CPUModelRunner` 和 `XPUModelRunner` 下四项功能保持
++  关闭。
++- `inputs` 在异步调度下、每个请求调度一个 token 的步上生效。
++- `arena` 在 speculative decoding 和 elastic expert parallelism 下关闭，请求
++  数超过 `VLLM_HOST_OPT_ARENA_MAX_REQS` 时也关闭。
++- `bookkeeping` 需要 `vllm._host_opt_native` 扩展，vLLM 的源码构建会生成它。
++  该扩展可用于 CPython 3.11 及之后的版本。
++- `positions` 需要 `arena`，并要求 context-parallel world size 为 1。
++
++条件未满足的功能保持关闭，引擎对它执行原代码。
++
++## 开启
++
++开启所有可运行的功能：
++
++```bash
++VLLM_HOST_OPT=on vllm serve <model>
++```
++
++只开启指定功能：
++
++```bash
++VLLM_HOST_OPT_ARENA=on VLLM_HOST_OPT_POSITIONS=on vllm serve <model>
++```
++
++## 开关
++
++| 变量 | 取值 | 默认值 |
++| --- | --- | --- |
++| `VLLM_HOST_OPT` | `off` / `on` / `verify` | `off` |
++| `VLLM_HOST_OPT_INPUTS` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_ARENA` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_BOOKKEEPING` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_POSITIONS` | `off` / `on` / `verify` | `VLLM_HOST_OPT` |
++| `VLLM_HOST_OPT_ARENA_MAX_REQS` | 正整数 | `2048` |
++| `VLLM_HOST_OPT_DIAGNOSTICS` | `0` / `1` | `0` |
++
++单项开关优先于 `VLLM_HOST_OPT`。模式名不区分大小写。非法值或空值在 runner
++解析配置时报错。
++
++## 确认生效情况
++
++只要请求了任一功能，runner 启动时会在日志中输出解析后的模式、已激活的功能，
++以及每个未激活功能的原因。
++
++`runner.host_opt.status()` 返回该 runner 的同样信息。
++`VLLM_HOST_OPT_DIAGNOSTICS=1` 会在其中加入逐次调用计数。
++
++## 校验正确性
++
++`verify` 在运行功能的同时与原代码对照，发现差异即抛出异常。更换模型或配置时，
++建议先用 `verify` 跑通，再切换到 `on`。
++
++`verify` 比 `off` 慢数倍。性能测量时需关闭 `verify` 和
++`VLLM_HOST_OPT_DIAGNOSTICS`。
++
++## 限制
++
++目前的测量覆盖一种工作量、一个加速卡后端和 CPython 3.11.6。具体数字见[设计文档的验证一节](host_opt_design.md#验证)。
+diff --git "a/docs/\343\200\220\346\200\247\350\203\275\343\200\221\351\262\262\351\271\217\345\271\263\345\217\260 vLLM \346\216\250\347\220\206\346\234\215\345\212\241 Host \344\276\247\345\274\200\351\224\200\344\274\230\345\214\226.md" "b/docs/kunpeng/\343\200\220\346\200\247\350\203\275\343\200\221\351\262\262\351\271\217\345\271\263\345\217\260 vLLM \346\216\250\347\220\206\346\234\215\345\212\241 Host \344\276\247\345\274\200\351\224\200\344\274\230\345\214\226.md"
+similarity index 100%
+rename from "docs/\343\200\220\346\200\247\350\203\275\343\200\221\351\262\262\351\271\217\345\271\263\345\217\260 vLLM \346\216\250\347\220\206\346\234\215\345\212\241 Host \344\276\247\345\274\200\351\224\200\344\274\230\345\214\226.md"
+rename to "docs/kunpeng/\343\200\220\346\200\247\350\203\275\343\200\221\351\262\262\351\271\217\345\271\263\345\217\260 vLLM \346\216\250\347\220\206\346\234\215\345\212\241 Host \344\276\247\345\274\200\351\224\200\344\274\230\345\214\226.md"
+diff --git a/setup.py b/setup.py
+index b674d55a14aa89b2c133213a8e523b0b07cec86a..a400864904d7e4341ed81a3db6e0b0a04540fe00 100644
+--- a/setup.py
++++ b/setup.py
+@@ -727,6 +727,7 @@ class precompiled_wheel_utils:
+                             "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
+                             "vllm/cumem_allocator.abi3.so",
+                             "vllm/spinloop.abi3.so",
++                            "vllm/_host_opt_native.abi3.so",
+                             # ROCm-specific libraries
+                             "vllm/_rocm_C.abi3.so",
+                         }
+@@ -1044,6 +1045,11 @@ if _is_cuda() or _is_hip():
+     ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
+ 
+ ext_modules.append(CMakeExtension(name="vllm.spinloop"))
++# Backs the optional bookkeeping host fast path. Registered unconditionally,
++# like spinloop: it is pure C++ with no device dependency, so a build failure
++# here is a real failure. The feature itself is off by default, and reports
++# itself unavailable at run time if the module cannot be imported.
++ext_modules.append(CMakeExtension(name="vllm._host_opt_native"))
+ 
+ if _is_hip():
+     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
+diff --git a/tests/v1/worker/test_host_opt.py b/tests/v1/worker/test_host_opt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..17eb7b7590985c2b603e27d8bf7de7528ff6f440
+--- /dev/null
++++ b/tests/v1/worker/test_host_opt.py
+@@ -0,0 +1,973 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""CPU-only admission, state ownership and differential tests for host paths."""
++
++import os
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from vllm import envs
++from vllm.v1.worker import host_opt
++
++ELEMENT_SIZES = {torch.int32: 4, torch.bool: 1}
++FEATURES = ("inputs", "arena", "bookkeeping", "positions")
++TOKENS = 64
++
++
++@pytest.fixture(autouse=True)
++def isolate_host_environment(monkeypatch):
++    """Keep both the environment and vLLM's lazy getter local to each test."""
++    getter = envs.__getattr__
++    envs.disable_envs_cache()
++    for name in list(os.environ):
++        if name.startswith("VLLM_HOST_OPT"):
++            monkeypatch.delenv(name)
++    try:
++        yield
++    finally:
++        envs.__getattr__ = getter
++
++
++def make_host_opt(environment=None, runner=None, *, supported=True):
++    """Resolve one runner's settings without replacing the imported module."""
++    with pytest.MonkeyPatch.context() as context:
++        for name in list(os.environ):
++            if name.startswith("VLLM_HOST_OPT"):
++                context.delenv(name)
++        for name, value in (environment or {}).items():
++            context.setenv(name, value)
++        return host_opt.HostOpt(runner, supported=supported)
++
++
++def test_default_is_off():
++    optimization = make_host_opt()
++    assert {name: "off" for name in FEATURES} == optimization.modes
++    assert not (optimization.inputs or optimization.arena or optimization.bookkeeping)
++    assert not optimization.positions
++    assert optimization.reasons == {}
++    assert optimization.arena_max_reqs == 2048
++    assert optimization.diagnostics is False
++
++
++def test_master_switch_enables_what_can_run(monkeypatch):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    optimization = make_host_opt({"VLLM_HOST_OPT": "on"}, make_arena_runner())
++    assert optimization.inputs and optimization.arena is not None
++    assert optimization.positions
++    # bookkeeping depends on the extension, which a build may not have.
++    if optimization.native is None:
++        assert not optimization.bookkeeping
++        assert "bookkeeping" in optimization.reasons
++    else:
++        assert optimization.bookkeeping
++        assert optimization.reasons == {}
++
++
++@pytest.mark.parametrize("feature", FEATURES)
++def test_per_feature_setting_overrides_the_master_one(feature):
++    name = "VLLM_HOST_OPT_" + feature.upper()
++    optimization = make_host_opt({"VLLM_HOST_OPT": "on", name: "off"})
++    assert optimization.modes[feature] == "off"
++    assert not getattr(optimization, feature)
++
++
++def test_verify_implies_on(monkeypatch):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    optimization = make_host_opt({"VLLM_HOST_OPT_ARENA": "verify"}, make_arena_runner())
++    assert optimization.arena is not None
++    assert optimization.arena_verify is True
++    assert optimization.inputs is False
++
++
++@pytest.mark.parametrize(
++    "environment,fragment",
++    [
++        ({"VLLM_HOST_OPT_ARENA": "yes"}, "VLLM_HOST_OPT_ARENA"),
++        ({"VLLM_HOST_OPT": "enabled"}, "VLLM_HOST_OPT"),
++        (
++            {
++                "VLLM_HOST_OPT_ARENA": "on",
++                "VLLM_HOST_OPT_ARENA_MAX_REQS": "0",
++            },
++            "positive integer",
++        ),
++        (
++            {
++                "VLLM_HOST_OPT_ARENA": "on",
++                "VLLM_HOST_OPT_ARENA_MAX_REQS": "many",
++            },
++            "invalid literal",
++        ),
++        ({"VLLM_HOST_OPT_DIAGNOSTICS": "yes"}, "VLLM_HOST_OPT_DIAGNOSTICS"),
++    ],
++)
++def test_a_typo_raises_at_initialization(environment, fragment):
++    """A misspelled setting must not silently measure the original path."""
++    with pytest.raises(ValueError, match=fragment):
++        make_host_opt(environment)
++
++
++def test_capacity_and_diagnostics_come_through():
++    optimization = make_host_opt(
++        {
++            "VLLM_HOST_OPT_ARENA": "on",
++            "VLLM_HOST_OPT_ARENA_MAX_REQS": "64",
++            "VLLM_HOST_OPT_DIAGNOSTICS": "1",
++        }
++    )
++    assert optimization.arena_max_reqs == 64
++    assert optimization.diagnostics is True
++
++
++def test_configuration_uses_vllm_environment_cache(monkeypatch):
++    monkeypatch.setenv("VLLM_HOST_OPT", "ON")
++    monkeypatch.setenv("VLLM_HOST_OPT_ARENA", "OFF")
++    monkeypatch.setenv("VLLM_HOST_OPT_BOOKKEEPING", "OFF")
++    envs.enable_envs_cache()
++    first = host_opt.HostOpt(make_inputs_runner())
++    assert first.inputs
++    monkeypatch.setenv("VLLM_HOST_OPT", "off")
++    # New instances follow vLLM's cache, not a separate os.environ reader.
++    assert host_opt.HostOpt(make_inputs_runner()).inputs
++    envs.disable_envs_cache()
++    assert not host_opt.HostOpt(make_inputs_runner()).inputs
++    # Existing runners keep their startup configuration.
++    assert first.inputs
++
++
++def test_instances_own_configuration_templates_and_counters():
++    first = make_host_opt({"VLLM_HOST_OPT_INPUTS": "verify"}, make_inputs_runner())
++    second = make_host_opt()
++    request, cumulative = first._decode_templates(3, np.dtype("int64"))
++    first._gather_skipped = True
++    first.skipped_gather_confirmed()
++    assert first.inputs and not second.inputs
++    assert first.stats["inputs"]["verified"] == 1
++    assert second.stats["inputs"]["verified"] == 0
++    assert second.stats["inputs"]["template_builds"] == 0
++    assert second._templates is None
++    other_request, other_cumulative = second._decode_templates(3, np.dtype("int64"))
++    assert other_request is not request and other_cumulative is not cumulative
++    # Mutating a diagnostic snapshot must not change the actual counters.
++    snapshot = first.status()
++    snapshot["counters"]["inputs"]["verified"] = 10
++    assert first.stats["inputs"]["verified"] == 1
++
++
++def test_unsupported_runner_keeps_original_paths():
++    runner = make_arena_runner()
++    original = runner.query_start_loc.cpu, runner.query_start_loc.gpu
++    optimization = make_host_opt({"VLLM_HOST_OPT": "on"}, runner, supported=False)
++    assert not any(optimization.status()["active"].values())
++    assert set(optimization.reasons) == set(FEATURES)
++    assert optimization.native is None
++    assert runner.query_start_loc.cpu is original[0]
++    assert runner.query_start_loc.gpu is original[1]
++
++
++@pytest.mark.parametrize(
++    "capacity,offsets,size",
++    [(8, [0, 256, 512, 768], 768 + 8 * 4), (100, [0, 512, 768, 1280], 1280 + 100 * 4)],
++)
++def test_arena_layout(capacity, offsets, size):
++    """Four fields, declared order, each on its own alignment boundary."""
++    total, layout = host_opt.arena_plan(capacity)
++    assert [row[0] for row in layout] == [
++        "query_start_loc",
++        "discard_request_mask",
++        "num_computed_tokens",
++        "num_scheduled_tokens",
++    ]
++    # query_start_loc holds one element more than the capacity.
++    assert [row[1] for row in layout] == [capacity + 1] + [capacity] * 3
++    assert [row[4] for row in layout] == offsets
++    assert all(row[4] % host_opt.ARENA_ALIGNMENT_BYTES == 0 for row in layout)
++    assert total == size
++    for _name, count, dtype, _kind, offset, length in layout:
++        assert length == count * ELEMENT_SIZES[dtype]
++        assert offset + length <= total
++
++
++def test_status_reports_the_resolved_configuration():
++    optimization = make_host_opt({"VLLM_HOST_OPT_ARENA": "on"})
++    state = optimization.status()
++    assert state["active"] == dict.fromkeys(FEATURES, False)
++    assert state["counters"]["positions"]["binds"] == 0
++    assert state["modes"]["arena"] == "on"
++    assert state["counters"]["arena"] == {"bound": 0, "refused": 0, "reasons": {}}
++    assert state["counters"]["inputs"]["calls"] == 0
++    assert set(state["native"]) == {host_opt.NATIVE_MODULE}
++
++
++@pytest.mark.parametrize(
++    "refusal", [None, "sync", "prefill", "spec", "new", "reordered", "removed"]
++)
++def test_skip_requires_device_fill_for_every_request(refusal):
++    batch = SimpleNamespace(
++        prev_sampled_token_ids=object(),
++        prev_req_id_to_index={"a": 0, "b": 1},
++        req_ids=["a", "b"],
++    )
++    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={})
++    total = 2
++    if refusal == "sync":
++        batch.prev_sampled_token_ids = None
++    elif refusal == "prefill":
++        total = 4
++    elif refusal == "spec":
++        scheduler.scheduled_spec_decode_tokens = {"a": [7]}
++    elif refusal == "new":
++        batch.req_ids[1] = "new"
++    elif refusal == "reordered":
++        batch.req_ids.reverse()
++    elif refusal == "removed":
++        batch.prev_req_id_to_index["removed"] = 2
++    optimization = make_host_opt(runner=SimpleNamespace(input_batch=batch))
++    assert optimization._filled_on_device(scheduler, 2, total) is (
++        refusal in (None, "reordered", "removed")
++    )
++
++
++def test_decode_templates_cannot_be_mutated():
++    optimization = make_host_opt()
++    request, cumulative = optimization._decode_templates(3, np.dtype("int64"))
++    np.testing.assert_array_equal(request, [0, 1, 2])
++    np.testing.assert_array_equal(cumulative, [1, 2, 3])
++    for value in (request, cumulative):
++        with pytest.raises(ValueError):
++            value.setflags(write=True)
++    same_request, same_cumulative = optimization._decode_templates(3, np.dtype("int64"))
++    assert same_request is request and same_cumulative is cumulative
++
++
++def test_verify_rejects_a_host_upload_after_skipping_gather():
++    optimization = make_host_opt(
++        {"VLLM_HOST_OPT_INPUTS": "verify"}, make_inputs_runner()
++    )
++    optimization._gather_skipped = True
++    with pytest.raises(RuntimeError, match="omitted the host gather"):
++        optimization.skipped_gather_uploaded("unit-test")
++
++
++def make_buffer(*size, dtype):
++    cpu = torch.zeros(*size, dtype=dtype)
++    return SimpleNamespace(cpu=cpu, gpu=cpu.clone(), np=cpu.numpy())
++
++
++def make_block_table(block_size=16, blocks=8, world=1):
++    table = SimpleNamespace(
++        block_size=block_size,
++        pcp_world_size=1,
++        dcp_world_size=world,
++        block_table=make_buffer(3, blocks, dtype=torch.int32),
++        slot_mapping=make_buffer(TOKENS, dtype=torch.int64),
++    )
++    # Distinct block numbers, large enough that block * size leaves int32.
++    table.block_table.np[:] = (1 << 28) + np.arange(3 * blocks).reshape(3, blocks)
++    table.block_table.gpu.copy_(table.block_table.cpu)
++    return table
++
++
++def make_arena_runner():
++    batch = object.__new__(host_opt.InputBatch)
++    batch._req_ids = ["a", "b", "c"]
++    batch.num_computed_tokens_cpu = np.array([3, 6, 9], dtype=np.int32)
++    runner = SimpleNamespace(
++        uses_mrope=False,
++        uses_xdrope_dim=0,
++        enable_prompt_embeds=False,
++        use_async_scheduling=False,
++        max_model_len=16,
++        requests={},
++        max_num_reqs=3,
++        pin_memory=False,
++        device=torch.device("cpu"),
++        speculative_config=None,
++        use_async_spec_decode=False,
++        parallel_config=SimpleNamespace(enable_elastic_ep=False),
++        input_batch=batch,
++        num_computed_tokens=torch.zeros(3, dtype=torch.int32),
++        positions=torch.zeros(TOKENS, dtype=torch.int64),
++        seq_lens=torch.zeros(3, dtype=torch.int32),
++        optimistic_seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
++        query_pos=make_buffer(TOKENS, dtype=torch.int64),
++    )
++    batch.block_table = SimpleNamespace(block_tables=[make_block_table()])
++    for name, extra, dtype, kind in host_opt.ARENA_FIELDS:
++        if kind == "buffer":
++            cpu = torch.zeros(3 + extra, dtype=dtype)
++            setattr(
++                runner, name, SimpleNamespace(cpu=cpu, gpu=cpu.clone(), np=cpu.numpy())
++            )
++    return runner
++
++
++def test_arena_views_and_merged_upload_match_fields(monkeypatch):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    runner = make_arena_runner()
++    arena = host_opt._admit_arena(runner, 3, verify=True, diagnostics=False)
++    runner.query_start_loc.np[:] = [0, 1, 2, 3]
++    runner.discard_request_mask.np[:] = [False, True, False]
++    runner.num_scheduled_tokens.np[:] = [1, 1, 1]
++    arena.stage_computed(3)
++    arena.commit(3)
++    for name, _extra, _dtype, kind in host_opt.ARENA_FIELDS:
++        if kind == "buffer":
++            field = getattr(runner, name)
++            assert torch.equal(field.cpu, field.gpu)
++            assert field.np.__array_interface__["data"][0] == field.cpu.data_ptr()
++        else:
++            np.testing.assert_array_equal(getattr(runner, name).numpy(), [3, 6, 9])
++    assert arena.snapshot()["verified"] == 1
++    assert arena.snapshot()["mismatched"] == 0
++
++
++@pytest.mark.parametrize(
++    "problem", ["spec", "async_spec", "elastic_ep", "capacity", "shape", "mirror"]
++)
++def test_arena_refusal_does_not_replace_buffers(monkeypatch, problem):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    runner = make_arena_runner()
++    if problem == "spec":
++        runner.speculative_config = object()
++    elif problem == "async_spec":
++        runner.use_async_spec_decode = True
++    elif problem == "elastic_ep":
++        runner.parallel_config.enable_elastic_ep = True
++    elif problem == "capacity":
++        runner.max_num_reqs = 4
++    elif problem == "shape":
++        runner.query_start_loc.gpu = torch.zeros(1, dtype=torch.int32)
++    elif problem == "mirror":
++        runner.query_start_loc.np = runner.query_start_loc.np.copy()
++    original = runner.query_start_loc.cpu, runner.query_start_loc.gpu
++    with pytest.raises(host_opt.ArenaRefused):
++        host_opt._admit_arena(runner, 3, verify=False, diagnostics=False)
++    assert runner.query_start_loc.cpu is original[0]
++    assert runner.query_start_loc.gpu is original[1]
++
++
++@pytest.mark.parametrize("allocation", ["zeros", "zeros_like"])
++def test_arena_allocation_failure_leaves_all_original_buffers(monkeypatch, allocation):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    runner = make_arena_runner()
++    original = {}
++    for name, _extra, _dtype, kind in host_opt.ARENA_FIELDS:
++        value = getattr(runner, name)
++        original[name] = (value.cpu, value.gpu, value.np) if kind == "buffer" else value
++
++    def fail_allocation(*args, **kwargs):
++        raise RuntimeError("injected allocation failure")
++
++    monkeypatch.setattr(torch, allocation, fail_allocation)
++    optimization = make_host_opt({"VLLM_HOST_OPT_ARENA": "on"}, runner)
++    assert optimization.arena is None
++    assert "injected allocation failure" in optimization.reasons["arena"]
++    for name, _extra, _dtype, kind in host_opt.ARENA_FIELDS:
++        value = getattr(runner, name)
++        if kind == "buffer":
++            assert all(
++                actual is expected
++                for actual, expected in zip(
++                    (value.cpu, value.gpu, value.np), original[name]
++                )
++            )
++        else:
++            assert value is original[name]
++
++
++@pytest.fixture
++def native_helper():
++    return pytest.importorskip("vllm._host_opt_native")
++
++
++def make_bookkeeping_runner(asynchronous=False):
++    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
++    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
++
++    runner = object.__new__(GPUModelRunner)
++    batch = object.__new__(InputBatch)
++    batch._req_ids = ["a", "b", "c"]
++    batch.token_ids_cpu = np.full((3, 8), 99, dtype=np.int32)
++    batch.is_token_ids = np.zeros((3, 8), dtype=np.bool_)
++    batch.num_tokens_no_spec = np.array([1, 3, 6], dtype=np.int32)
++    runner.input_batch = batch
++    runner.use_async_scheduling = asynchronous
++    runner.max_model_len = 8
++    runner.requests = {}
++    for key in batch.req_ids:
++        state = object.__new__(CachedRequestState)
++        state.output_token_ids = []
++        runner.requests[key] = state
++    return runner
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++def test_real_runner_bookkeeping_verify_on_cpu(native_helper, asynchronous):
++    runner = make_bookkeeping_runner(asynchronous)
++    sampled = [[7], [], [9]]
++    invalid = {1} if asynchronous else None
++    optimization = make_host_opt({"VLLM_HOST_OPT_BOOKKEEPING": "verify"}, runner)
++    assert optimization.commit_sampled(3, sampled, invalid)
++    expected = [-1, -1] if asynchronous else [7, 9]
++    assert runner.requests["a"].output_token_ids == expected[:1]
++    assert runner.requests["b"].output_token_ids == []
++    assert runner.requests["c"].output_token_ids == expected[1:]
++    np.testing.assert_array_equal(runner.input_batch.num_tokens_no_spec, [2, 3, 7])
++    assert optimization.status()["counters"]["bookkeeping"]["verified"] == 1
++
++
++def test_multi_token_commit_uses_the_runner_fallback(native_helper):
++    runner = make_bookkeeping_runner()
++    batch = runner.input_batch
++    arrays = (batch.token_ids_cpu, batch.is_token_ids, batch.num_tokens_no_spec)
++    before = [array.copy() for array in arrays]
++    optimization = make_host_opt({"VLLM_HOST_OPT_BOOKKEEPING": "verify"}, runner)
++    sampled = [[7, 8], [], [9]]
++    assert not optimization.commit_sampled(3, sampled, None)
++    for actual, original in zip(arrays, before):
++        np.testing.assert_array_equal(actual, original)
++    assert all(not request.output_token_ids for request in runner.requests.values())
++    runner._commit_sampled_tokens(3, sampled, None)
++    assert runner.requests["a"].output_token_ids == [7, 8]
++    assert runner.requests["b"].output_token_ids == []
++    assert runner.requests["c"].output_token_ids == [9]
++    np.testing.assert_array_equal(batch.num_tokens_no_spec, [3, 3, 7])
++    np.testing.assert_array_equal(batch.token_ids_cpu[0, 1:3], [7, 8])
++    assert optimization.stats["bookkeeping"]["fallback"] == 1
++
++
++def make_inputs_runner(continuing=True):
++    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
++
++    runner = object.__new__(GPUModelRunner)
++    runner.input_batch = SimpleNamespace(
++        req_ids=["a", "b"],
++        prev_sampled_token_ids=object(),
++        prev_req_id_to_index={"a": 0, "b": 1} if continuing else {"a": 0},
++        req_prompt_embeds={},
++    )
++    runner.uses_mrope = False
++    runner.uses_xdrope_dim = 0
++    runner.enable_prompt_embeds = False
++    runner.arange_np = np.arange(8, dtype=np.int64)
++    runner.query_pos = SimpleNamespace(np=np.full(8, 99, dtype=np.int64))
++    return runner
++
++
++@pytest.mark.parametrize("continuing", [False, True])
++def test_real_runner_skip_and_fallback_on_cpu(continuing):
++    runner = make_inputs_runner(continuing)
++    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={})
++    optimization = make_host_opt({"VLLM_HOST_OPT_INPUTS": "verify"}, runner)
++    result = optimization.prepare_inputs(np.ones(2, np.int32), 2, 2, scheduler)
++    if continuing:
++        assert result is not None
++        np.testing.assert_array_equal(result[0], [0, 1])
++        np.testing.assert_array_equal(result[1], [1, 2])
++        np.testing.assert_array_equal(runner.query_pos.np[:2], [0, 0])
++        optimization.skipped_gather_confirmed()
++        assert optimization.status()["counters"]["inputs"]["verified"] == 1
++    else:
++        assert result is None
++        np.testing.assert_array_equal(runner.query_pos.np, np.full(8, 99))
++
++
++@pytest.mark.parametrize(
++    "feature", ["mrope", "xdrope", "prompt_embeds", "request_embeds"]
++)
++def test_input_layouts_that_need_host_gather_are_preserved(feature):
++    runner = SimpleNamespace(
++        input_batch=SimpleNamespace(
++            req_ids=["a", "b"],
++            prev_sampled_token_ids=object(),
++            prev_req_id_to_index={"a": 0, "b": 1},
++            req_prompt_embeds={"a": object()} if feature == "request_embeds" else {},
++        ),
++        uses_mrope=feature == "mrope",
++        uses_xdrope_dim=3 if feature == "xdrope" else 0,
++        enable_prompt_embeds=feature == "prompt_embeds",
++        arange_np=np.arange(8, dtype=np.int64),
++        query_pos=SimpleNamespace(np=np.full(8, 99, dtype=np.int64)),
++    )
++    optimization = make_host_opt({"VLLM_HOST_OPT_INPUTS": "verify"}, runner)
++    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={})
++    result = (
++        optimization.prepare_inputs(np.ones(2, np.int32), 2, 2, scheduler)
++        if optimization.inputs
++        else None
++    )
++    assert result is None
++    np.testing.assert_array_equal(runner.query_pos.np, np.full(8, 99))
++    assert not optimization._gather_skipped
++    if feature == "request_embeds":
++        assert optimization.inputs
++        assert optimization.stats["inputs"]["fallback"] == 1
++    else:
++        assert not optimization.inputs
++        assert "requires host gather" in optimization.reasons["inputs"]
++        assert optimization.stats["inputs"]["calls"] == 0
++
++
++@pytest.mark.parametrize("refusal", ["request_embeds", "device_fill", "query"])
++def test_verify_resets_an_unconfirmed_skip_before_next_step(refusal):
++    runner = make_inputs_runner()
++    optimization = make_host_opt({"VLLM_HOST_OPT_INPUTS": "verify"}, runner)
++    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={})
++    assert optimization.prepare_inputs(np.ones(2, np.int32), 2, 2, scheduler)
++    assert optimization._gather_skipped
++    # Simulate an exception before _prepare_input_ids confirms the first skip.
++    if refusal == "request_embeds":
++        runner.input_batch.req_prompt_embeds = {"a": object()}
++    elif refusal == "device_fill":
++        runner.input_batch.prev_sampled_token_ids = None
++    else:
++        runner.query_pos.np = np.zeros(1, dtype=np.int64)
++    assert optimization.prepare_inputs(np.ones(2, np.int32), 2, 2, scheduler) is None
++    optimization.skipped_gather_uploaded("next step fallback")
++    assert not optimization._gather_skipped
++    assert optimization.stats["inputs"]["mismatched"] == 0
++    assert optimization.stats["inputs"]["fallback"] == 1
++
++
++@pytest.mark.parametrize(
++    "attribute,value",
++    [("use_async_scheduling", 1), ("max_model_len", np.int32(8)), ("requests", [])],
++)
++def test_bookkeeping_runner_layout_is_checked_at_admission(
++    native_helper, attribute, value
++):
++    runner = make_bookkeeping_runner()
++    setattr(runner, attribute, value)
++    optimization = make_host_opt({"VLLM_HOST_OPT_BOOKKEEPING": "on"}, runner)
++    assert not optimization.bookkeeping
++    assert not optimization._bookkeeping_admitted
++    assert "unsupported" in optimization.status()["reasons"]["bookkeeping"]
++
++
++def test_bookkeeping_rejects_a_replaced_batch_before_writing(native_helper):
++    runner = make_bookkeeping_runner()
++    optimization = make_host_opt({"VLLM_HOST_OPT_BOOKKEEPING": "verify"}, runner)
++    original = runner.input_batch
++    runner.input_batch = make_bookkeeping_runner().input_batch
++    before = runner.input_batch.token_ids_cpu.copy()
++    assert not optimization.commit_sampled(3, [[7], [], [9]], None)
++    np.testing.assert_array_equal(runner.input_batch.token_ids_cpu, before)
++    assert optimization._admitted_batch is original
++    assert optimization.stats["bookkeeping"]["fallback"] == 1
++    assert "replaced" in optimization.status()["reasons"]["bookkeeping"]
++
++
++@pytest.mark.parametrize("problem", ["batch_type", "request_ids_type"])
++def test_bookkeeping_batch_layout_is_checked_at_admission(native_helper, problem):
++    runner = make_bookkeeping_runner()
++    if problem == "batch_type":
++        runner.input_batch = SimpleNamespace(req_ids=["a", "b", "c"])
++    else:
++        runner.input_batch._req_ids = ("a", "b", "c")
++    optimization = make_host_opt({"VLLM_HOST_OPT_BOOKKEEPING": "on"}, runner)
++    assert not optimization.bookkeeping
++    assert "unsupported" in optimization.reasons["bookkeeping"]
++
++
++def test_missing_native_entry_disables_bookkeeping(monkeypatch):
++    import vllm
++
++    monkeypatch.setattr(vllm, "_host_opt_native", SimpleNamespace(), raising=False)
++    optimization = make_host_opt(
++        {"VLLM_HOST_OPT_BOOKKEEPING": "on"}, make_bookkeeping_runner()
++    )
++    assert optimization.native is None
++    assert not optimization.bookkeeping
++    assert "missing commit_arrays" in optimization.reasons["bookkeeping"]
++
++
++def test_inputs_use_current_views_after_arena_binding(monkeypatch):
++    runner = make_inputs_runner()
++
++    def bind(optimization):
++        optimization.runner.query_pos.np = np.full(8, 73, dtype=np.int64)
++
++    monkeypatch.setattr(host_opt.HostOpt, "_bind_arena", bind)
++    optimization = make_host_opt(
++        {"VLLM_HOST_OPT_INPUTS": "on", "VLLM_HOST_OPT_ARENA": "on"}, runner
++    )
++    after_binding = runner.query_pos.np
++    runner.query_pos.np = np.full(8, 51, dtype=np.int64)
++    scheduler = SimpleNamespace(scheduled_spec_decode_tokens={})
++    assert optimization.prepare_inputs(np.ones(2, np.int32), 2, 2, scheduler)
++    np.testing.assert_array_equal(after_binding, np.full(8, 73))
++    np.testing.assert_array_equal(runner.query_pos.np[:2], [0, 0])
++
++
++@pytest.mark.parametrize(
++    "sampled,invalid",
++    [
++        (None, set()),
++        (None, {0, 2}),
++        (None, {0, 1, 2}),
++        ([[7], [], [-1]], None),
++        ([[], [], []], None),
++    ],
++)
++def test_native_commit_matches_original_loop(native_helper, sampled, invalid):
++    ids = np.full((3, 8), 99, dtype=np.int32)
++    flags = np.zeros_like(ids, dtype=np.bool_)
++    counts = np.array([1, 3, 6], dtype=np.int32)
++    expected = [ids.copy(), flags.copy(), counts.copy()]
++    wanted = []
++    for index in range(3):
++        row = (
++            ([-1] if index not in invalid else [])
++            if sampled is None
++            else sampled[index]
++        )
++        if row:
++            position = expected[2][index]
++            expected[0][index, position : position + len(row)] = row
++            expected[1][index, position : position + len(row)] = True
++            expected[2][index] += len(row)
++        wanted.append(row[0] if row else None)
++    assert (
++        native_helper.commit_arrays(ids, flags, counts, sampled, invalid, 3, 8)
++        == wanted
++    )
++    for actual, reference in zip((ids, flags, counts), expected):
++        np.testing.assert_array_equal(actual, reference)
++
++
++@pytest.mark.parametrize(
++    "problem",
++    [
++        "multiple_tokens",
++        "overflow",
++        "last_row_bounds",
++        "readonly",
++        "strided",
++        "overlap",
++        "dtype",
++    ],
++)
++def test_native_refuses_before_any_write(native_helper, problem):
++    ids = np.full((3, 8), 99, dtype=np.int32)
++    flags = np.zeros_like(ids, dtype=np.bool_)
++    counts = np.array([1, 3, 6], dtype=np.int32)
++    sampled = [[1], [2], [3]]
++    if problem == "multiple_tokens":
++        sampled[-1] = [3, 4]
++    elif problem == "overflow":
++        sampled[-1] = [2**40]
++    elif problem == "last_row_bounds":
++        counts[-1] = 8
++    elif problem == "readonly":
++        flags.setflags(write=False)
++    elif problem == "strided":
++        ids = ids[:, ::2]
++    elif problem == "overlap":
++        counts = ids.reshape(-1)[:3]
++    elif problem == "dtype":
++        ids = ids.astype(np.int64)
++    before = [value.copy() for value in (ids, flags, counts)]
++    assert native_helper.commit_arrays(ids, flags, counts, sampled, None, 3, 8) is None
++    for actual, reference in zip((ids, flags, counts), before):
++        np.testing.assert_array_equal(actual, reference)
++
++
++def device_layout(runner, scheduled):
++    """What the original device code leaves in the three buffers."""
++    batch = runner.input_batch
++    computed = batch.num_computed_tokens_cpu
++    starts = np.concatenate([[0], np.cumsum(scheduled)])
++    total = int(starts[-1])
++    positions = np.zeros(total, dtype=np.int64)
++    slots = []
++    for table in batch.block_table.block_tables:
++        out = np.full(TOKENS, 7, dtype=np.int64)  # the kernel rewrites everything
++        for request, count in enumerate(scheduled):
++            for offset in range(count):
++                token = int(starts[request]) + offset
++                position = int(computed[request]) + offset
++                positions[token] = position
++                block, inner = divmod(position, table.block_size)
++                number = int(table.block_table.np[request, block])
++                out[token] = number * table.block_size + inner
++        out[total:] = host_opt.PAD_SLOT_ID
++        slots.append(out)
++    seq_lens = np.zeros(runner.seq_lens.shape[0], dtype=np.int32)
++    seq_lens[: len(scheduled)] = computed[: len(scheduled)] + scheduled
++    return positions, seq_lens, slots
++
++
++def prepare_step(runner, scheduled):
++    """The host part of _prepare_inputs this feature reads."""
++    scheduled = np.asarray(scheduled, dtype=np.int32)
++    count = len(scheduled)
++    total = int(scheduled.sum())
++    runner.query_pos.np[:total] = np.concatenate([np.arange(n) for n in scheduled])
++    torch.add(
++        torch.from_numpy(runner.input_batch.num_computed_tokens_cpu[:count]),
++        torch.from_numpy(scheduled),
++        out=runner.optimistic_seq_lens_cpu[:count],
++    )
++    runner.optimistic_seq_lens_cpu[count:].fill_(0)
++    indices = np.repeat(np.arange(count, dtype=np.int64), scheduled)
++    return scheduled, indices, total
++
++
++def run_original(runner, scheduled, total):
++    positions, seq_lens, slots = device_layout(runner, scheduled)
++    runner.positions[:total] = torch.from_numpy(positions)
++    runner.seq_lens.copy_(torch.from_numpy(seq_lens))
++    for table, values in zip(runner.input_batch.block_table.block_tables, slots):
++        table.slot_mapping.gpu.copy_(torch.from_numpy(values))
++
++
++def make_positions(mode, monkeypatch, runner=None):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    runner = runner or make_arena_runner()
++    optimization = make_host_opt(
++        {"VLLM_HOST_OPT_ARENA": "on", "VLLM_HOST_OPT_POSITIONS": mode}, runner
++    )
++    return optimization, runner
++
++
++STEPS = ([5, 20, 9], [1, 1, 1], [1, 1, 1], [1, 1], [30, 1], [1], [2, 2, 2])
++
++
++def test_host_positions_match_the_device_layout_every_step(monkeypatch):
++    optimization, runner = make_positions("on", monkeypatch)
++    assert optimization.positions and not optimization.positions_verify
++    batch = runner.input_batch
++    for step, sizes in enumerate(STEPS):
++        batch.num_computed_tokens_cpu[:] = [3 + 11 * step, 40 + step, 17 * step]
++        scheduled, indices, total = prepare_step(runner, sizes)
++        assert optimization.stage_positions(indices, total)
++        positions, seq_lens, slots = device_layout(runner, scheduled)
++        np.testing.assert_array_equal(runner.positions[:total].numpy(), positions)
++        np.testing.assert_array_equal(runner.seq_lens.numpy(), seq_lens)
++        table = batch.block_table.block_tables[0]
++        # The whole buffer, so stale entries beyond this step would be caught.
++        np.testing.assert_array_equal(table.slot_mapping.gpu.numpy(), slots[0])
++    assert optimization.status()["counters"]["positions"]["binds"] == 1
++
++
++def test_padding_is_uploaded_only_when_the_batch_shrinks():
++    table = make_block_table()
++    computed = np.array([0, 16, 40], dtype=np.int32)
++    positions = np.zeros(TOKENS, dtype=np.int64)
++    query = np.zeros(TOKENS, dtype=np.int64)
++    tables = [(table.block_table.np, 16, table.slot_mapping.np)]
++    high = [0]
++    lengths = []
++    for sizes in ([10, 10, 10], [1, 1, 1], [1, 1, 1], [1, 1], [1, 1]):
++        indices = np.repeat(np.arange(len(sizes)), sizes)
++        query[: len(indices)] = np.concatenate([np.arange(n) for n in sizes])
++        lengths.append(
++            host_opt.host_layout(
++                positions, computed, indices, query, len(indices), tables, high, -1
++            )[0]
++        )
++    assert lengths == [30, 30, 3, 3, 2]
++    assert table.slot_mapping.np[2] == -1
++
++
++def test_slot_numbers_are_promoted_before_multiplying():
++    table = make_block_table()
++    slots = table.slot_mapping.np
++    host_opt.host_layout(
++        np.zeros(TOKENS, dtype=np.int64),
++        np.array([17, 0, 0], dtype=np.int32),
++        np.array([0]),
++        np.zeros(TOKENS, dtype=np.int64),
++        1,
++        [(table.block_table.np, 16, slots)],
++        [0],
++        -1,
++    )
++    assert slots[0] == ((1 << 28) + 1) * 16 + 1
++    assert slots[0] > np.iinfo(np.int32).max
++
++
++@pytest.mark.parametrize("corrupt", [None, "positions", "seq_lens", "slot_mapping[0]"])
++def test_positions_verify_compares_against_the_original(monkeypatch, corrupt):
++    optimization, runner = make_positions("verify", monkeypatch)
++    assert optimization.positions_verify
++    batch = runner.input_batch
++    table = batch.block_table.block_tables[0]
++    for step, sizes in enumerate(STEPS):
++        batch.num_computed_tokens_cpu[:] = [2 + step, 31 + step, 9 * step]
++        scheduled, indices, total = prepare_step(runner, sizes)
++        # verify never writes the runner's buffers itself.
++        assert not optimization.stage_positions(indices, total)
++        run_original(runner, scheduled, total)
++        if corrupt is not None and step == 3:
++            target = {
++                "positions": runner.positions,
++                "seq_lens": runner.seq_lens,
++                # Beyond this step's tokens: only the padding can be wrong.
++                "slot_mapping[0]": table.slot_mapping.gpu[total + 1 :],
++            }[corrupt]
++            target[0] += 1
++            with pytest.raises(RuntimeError, match=corrupt.replace("[", r"\[")):
++                optimization.compare_positions(indices, total)
++            assert optimization.stats["positions"]["mismatched"] == 1
++            return
++        optimization.compare_positions(indices, total)
++    counters = optimization.status()["counters"]["positions"]
++    assert counters["verified"] == len(STEPS) and counters["mismatched"] == 0
++    assert counters["calls"] == len(STEPS) and counters["fast"] == 0
++
++
++def test_positions_require_the_arena():
++    optimization = make_host_opt({"VLLM_HOST_OPT_POSITIONS": "on"}, make_arena_runner())
++    assert not optimization.positions
++    assert optimization.reasons["positions"] == "requires the request metadata arena"
++
++
++@pytest.mark.parametrize(
++    "problem,fragment",
++    [
++        ("async_spec", "async speculative decode"),
++        ("positions_dtype", "positions layout changed"),
++        ("seq_lens_missing", "seq_lens layout changed"),
++        ("optimistic_shape", "does not mirror seq_lens"),
++        ("query_pos", "query_pos is not an int64 numpy mirror"),
++    ],
++)
++def test_positions_runner_layout_is_checked_at_admission(problem, fragment):
++    runner = make_arena_runner()
++    if problem == "async_spec":
++        runner.use_async_spec_decode = True
++    elif problem == "positions_dtype":
++        runner.positions = runner.positions.to(torch.int32)
++    elif problem == "seq_lens_missing":
++        del runner.seq_lens
++    elif problem == "optimistic_shape":
++        runner.optimistic_seq_lens_cpu = torch.zeros(4, dtype=torch.int32)
++    elif problem == "query_pos":
++        runner.query_pos.np = runner.query_pos.np.astype(np.int32)
++    assert fragment in host_opt._positions_refusal(runner, arena=object())
++
++
++@pytest.mark.parametrize(
++    "problem,fragment",
++    [
++        ("context_parallel", "context parallelism"),
++        ("block_dtype", "block table is not an int32 numpy mirror"),
++        ("container", "block tables are not the reviewed container"),
++        ("slot_mirror", "slot mapping is not a CpuGpuBuffer"),
++        ("computed", "num_computed_tokens_cpu is not an int32 numpy mirror"),
++    ],
++)
++def test_unrecognised_block_tables_keep_the_device_computation(
++    monkeypatch, problem, fragment
++):
++    runner = make_arena_runner()
++    batch = runner.input_batch
++    table = batch.block_table.block_tables[0]
++    if problem == "context_parallel":
++        table.dcp_world_size = 2
++    elif problem == "block_dtype":
++        table.block_table.np = table.block_table.np.astype(np.int64)
++    elif problem == "container":
++        batch.block_table.block_tables = (table,)
++    elif problem == "slot_mirror":
++        table.slot_mapping.np = table.slot_mapping.np.copy()
++    optimization, runner = make_positions("on", monkeypatch, runner)
++    if problem == "computed":
++        # After admission, so the arena has already bound its own copy.
++        batch.num_computed_tokens_cpu = batch.num_computed_tokens_cpu.astype(np.int64)
++    before = table.slot_mapping.gpu.clone()
++    _scheduled, indices, total = prepare_step(runner, [1, 1, 1])
++    assert optimization.positions  # admitted at the runner level
++    assert not optimization.stage_positions(indices, total)
++    # The refusal is not left looking like an active feature.
++    assert not optimization.positions and not optimization.positions_verify
++    assert optimization.status()["active"]["positions"] is False
++    assert not optimization.stage_positions(indices, total)
++    assert fragment in optimization.reasons["positions"]
++    assert optimization.status()["counters"]["positions"]["binds"] == 0
++    assert torch.equal(table.slot_mapping.gpu, before)
++    assert not runner.positions.any()
++
++
++def test_a_replaced_input_batch_is_bound_again(monkeypatch):
++    optimization, runner = make_positions("on", monkeypatch)
++    _scheduled, indices, total = prepare_step(runner, [9, 9, 9])
++    assert optimization.stage_positions(indices, total)
++    replacement = object.__new__(host_opt.InputBatch)
++    replacement._req_ids = ["a", "b", "c"]
++    replacement.num_computed_tokens_cpu = np.array([1, 2, 3], dtype=np.int32)
++    replacement.block_table = SimpleNamespace(block_tables=[make_block_table(32, 4)])
++    stale = replacement.block_table.block_tables[0].slot_mapping.gpu
++    stale.fill_(5)  # whatever capture or a dummy run left behind
++    runner.input_batch = replacement
++    scheduled, indices, total = prepare_step(runner, [1, 1, 1])
++    assert optimization.stage_positions(indices, total)
++    _positions, _seq_lens, slots = device_layout(runner, scheduled)
++    np.testing.assert_array_equal(stale.numpy(), slots[0])
++    assert optimization.status()["counters"]["positions"]["binds"] == 2
++
++
++def test_a_failed_bind_keeps_the_device_computation(monkeypatch):
++    optimization, runner = make_positions("on", monkeypatch)
++    table = runner.input_batch.block_table.block_tables[0]
++    before = table.slot_mapping.gpu.clone()
++
++    def exhausted(*_args, **_kwargs):
++        raise RuntimeError("cannot pin host memory")
++
++    monkeypatch.setattr(host_opt, "HostPositions", exhausted)
++    _scheduled, indices, total = prepare_step(runner, [1, 1, 1])
++    assert not optimization.stage_positions(indices, total)
++    assert not optimization.positions
++    assert optimization.reasons["positions"] == "cannot pin host memory"
++    assert torch.equal(table.slot_mapping.gpu, before)
++
++
++def test_a_position_beyond_the_block_table_is_refused_before_any_write(monkeypatch):
++    optimization, runner = make_positions("on", monkeypatch)
++    batch = runner.input_batch
++    table = batch.block_table.block_tables[0]
++    _scheduled, indices, total = prepare_step(runner, [1, 1, 1])
++    assert optimization.stage_positions(indices, total)
++    before = table.slot_mapping.gpu.clone()
++    # 8 blocks of 16: position 128 needs block 8. The device kernel would read
++    # the next row, so the step must stop here, not run the kernel.
++    batch.num_computed_tokens_cpu[:] = [3, 125, 9]
++    _scheduled, indices, total = prepare_step(runner, [4, 4, 4])
++    with pytest.raises(RuntimeError, match="beyond the block table width 8"):
++        optimization.stage_positions(indices, total)
++    assert torch.equal(table.slot_mapping.gpu, before)
++    assert optimization.positions  # a contract error, not a fallback
++
++
++def test_verify_refuses_an_out_of_range_step_before_the_original_kernel(monkeypatch):
++    optimization, runner = make_positions("verify", monkeypatch)
++    batch = runner.input_batch
++    table = batch.block_table.block_tables[0]
++    batch.num_computed_tokens_cpu[:] = [125, 6, 9]
++    _scheduled, indices, total = prepare_step(runner, [4, 4, 4])
++    before = table.slot_mapping.gpu.clone()
++    with pytest.raises(RuntimeError, match="beyond the block table width 8"):
++        optimization.stage_positions(indices, total)
++    # Nothing ran on the device: the original kernel was never reached.
++    assert torch.equal(table.slot_mapping.gpu, before)
++
++
++def test_verify_logs_counters_every_step(monkeypatch, caplog):
++    optimization, runner = make_positions("verify", monkeypatch)
++    batch = runner.input_batch
++    for step, sizes in enumerate(STEPS[:3]):
++        batch.num_computed_tokens_cpu[:] = [3 + step, 40, 17]
++        scheduled, indices, total = prepare_step(runner, sizes)
++        assert not optimization.stage_positions(indices, total)
++        run_original(runner, scheduled, total)
++        with caplog.at_level("INFO", logger=host_opt.logger.name):
++            optimization.compare_positions(indices, total)
++    lines = [r.getMessage() for r in caplog.records if "positions counters" in r.getMessage()]
++    assert len(lines) == 3
++    assert "'verified': 3" in lines[-1]
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 8f4e18d2235d98863b94fd076d490c3e224cb312..f05addc7434567b80fbe3705328623b88c6313ed 100755
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -13,6 +13,13 @@ from collections.abc import Callable
+ from typing import TYPE_CHECKING, Any, Literal
+ 
+ if TYPE_CHECKING:
++    VLLM_HOST_OPT: str = "off"
++    VLLM_HOST_OPT_INPUTS: str | None = None
++    VLLM_HOST_OPT_ARENA: str | None = None
++    VLLM_HOST_OPT_BOOKKEEPING: str | None = None
++    VLLM_HOST_OPT_POSITIONS: str | None = None
++    VLLM_HOST_OPT_ARENA_MAX_REQS: int = 2048
++    VLLM_HOST_OPT_DIAGNOSTICS: str = "0"
+     VLLM_HOST_IP: str = ""
+     VLLM_PORT: int | None = None
+     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
+@@ -593,6 +600,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
+         ["highest", "high", "medium"],
+         case_sensitive=False,
+     ),
++    # Optional model-runner host paths. Resolve once at runner construction;
++    # per-feature modes inherit VLLM_HOST_OPT when unset.
++    "VLLM_HOST_OPT": env_with_choices(
++        "VLLM_HOST_OPT", "off", ["off", "on", "verify"], case_sensitive=False
++    ),
++    "VLLM_HOST_OPT_INPUTS": env_with_choices(
++        "VLLM_HOST_OPT_INPUTS", None, ["off", "on", "verify"], case_sensitive=False
++    ),
++    "VLLM_HOST_OPT_ARENA": env_with_choices(
++        "VLLM_HOST_OPT_ARENA", None, ["off", "on", "verify"], case_sensitive=False
++    ),
++    "VLLM_HOST_OPT_BOOKKEEPING": env_with_choices(
++        "VLLM_HOST_OPT_BOOKKEEPING",
++        None,
++        ["off", "on", "verify"],
++        case_sensitive=False,
++    ),
++    "VLLM_HOST_OPT_POSITIONS": env_with_choices(
++        "VLLM_HOST_OPT_POSITIONS", None, ["off", "on", "verify"], case_sensitive=False
++    ),
++    "VLLM_HOST_OPT_ARENA_MAX_REQS": lambda: int(
++        os.getenv("VLLM_HOST_OPT_ARENA_MAX_REQS", "2048")
++    ),
++    "VLLM_HOST_OPT_DIAGNOSTICS": env_with_choices(
++        "VLLM_HOST_OPT_DIAGNOSTICS",
++        "0",
++        ["0", "1", "off", "on"],
++        case_sensitive=False,
++    ),
+     # Enable batch-invariant mode: deterministic results regardless of
+     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
+     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 801a8574ac791b4d2c43c071d40ac90d0eb70edd..67de3b70b259e6eab1cbba3cbb528561e4442876 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -203,6 +203,7 @@ from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunne
+ from vllm.v1.worker.gpu.pool.late_interaction_runner import LateInteractionRunner
+ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+ from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
++from vllm.v1.worker.host_opt import HostOpt
+ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
+ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+ from vllm.v1.worker.ubatch_utils import (
+@@ -904,6 +905,10 @@ class GPUModelRunner(
+             )
+         self.layerwise_nvtx_hooks_registered = False
+ 
++        # Resolve host fast paths before warmup and graph capture, so the
++        # request-metadata arena can establish stable device addresses.
++        self.host_opt = HostOpt(self, supported=type(self) is GPUModelRunner)
++
+     def update_max_model_len(self, max_model_len: int) -> None:
+         self.max_model_len = max_model_len
+         if self.speculative_config:
+@@ -1716,6 +1721,8 @@ class GPUModelRunner(
+ 
+         if self.input_batch.prev_sampled_token_ids is None:
+             # Normal scheduling case
++            if self.host_opt.inputs_verify:
++                self.host_opt.skipped_gather_uploaded("the synchronous path")
+             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
+             if self.enable_prompt_embeds:
+                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
+@@ -1769,6 +1776,11 @@ class GPUModelRunner(
+         if num_common_tokens < total_without_spec:
+             # If not all requests are decodes from the last iteration,
+             # we need to copy the input_ids_cpu to the GPU first.
++            if self.host_opt.inputs_verify:
++                self.host_opt.skipped_gather_uploaded(
++                    f"num_common_tokens {num_common_tokens} "
++                    f"< total_without_spec {total_without_spec}",
++                )
+             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
+             if self.enable_prompt_embeds:
+                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
+@@ -1885,55 +1897,70 @@ class GPUModelRunner(
+         assert total_num_scheduled_tokens > 0
+         num_reqs = self.input_batch.num_reqs
+         assert num_reqs > 0
++        host_opt = self.host_opt
++        arena = host_opt.arena
+ 
+         # OPTIMIZATION: Start copying the block table first.
+         # This way, we can overlap the copy with the following CPU operations.
+         self.input_batch.block_table.commit_block_table(num_reqs)
+ 
+-        # Get request indices.
+-        # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
+-        req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
+-
+-        # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
+-        # self.query_pos.np[:10]: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+-        cu_num_tokens = self._get_cumsum_and_arange(
+-            num_scheduled_tokens, self.query_pos.np
++        prepared_inputs = (
++            host_opt.prepare_inputs(
++                num_scheduled_tokens,
++                num_reqs,
++                total_num_scheduled_tokens,
++                scheduler_output,
++            )
++            if host_opt.inputs
++            else None
+         )
++        if prepared_inputs is None:
++            # Get request indices.
++            # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
++            req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
+ 
+-        # Get positions.
+-        positions_np = (
+-            self.input_batch.num_computed_tokens_cpu[req_indices]
+-            + self.query_pos.np[: cu_num_tokens[-1]]
+-        )
++            # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
++            # self.query_pos.np[:10]: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
++            cu_num_tokens = self._get_cumsum_and_arange(
++                num_scheduled_tokens, self.query_pos.np
++            )
+ 
+-        # Calculate M-RoPE positions.
+-        # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
+-        if self.uses_mrope:
+-            self._calc_mrope_positions(scheduler_output)
++            # Get positions.
++            positions_np = (
++                self.input_batch.num_computed_tokens_cpu[req_indices]
++                + self.query_pos.np[: cu_num_tokens[-1]]
++            )
+ 
+-        # Calculate XD-RoPE positions.
+-        # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
+-        if self.uses_xdrope_dim > 0:
+-            self._calc_xdrope_positions(scheduler_output)
++            # Calculate M-RoPE positions.
++            # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
++            if self.uses_mrope:
++                self._calc_mrope_positions(scheduler_output)
+ 
+-        # Get token indices.
+-        # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+-        # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
+-        # where M is the max_model_len.
+-        token_indices = (
+-            positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+-        )
+-        token_indices_tensor = torch.from_numpy(token_indices)
++            # Calculate XD-RoPE positions.
++            # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
++            if self.uses_xdrope_dim > 0:
++                self._calc_xdrope_positions(scheduler_output)
+ 
+-        # NOTE(woosuk): We use torch.index_select instead of np.take here
+-        # because torch.index_select is much faster than np.take for large
+-        # tensors.
+-        torch.index_select(
+-            self.input_batch.token_ids_cpu_tensor.flatten(),
+-            0,
+-            token_indices_tensor,
+-            out=self.input_ids.cpu[:total_num_scheduled_tokens],
+-        )
++            # Get token indices.
++            # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
++            # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
++            # where M is the max_model_len.
++            token_indices = (
++                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
++            )
++            token_indices_tensor = torch.from_numpy(token_indices)
++
++            # NOTE(woosuk): We use torch.index_select instead of np.take here
++            # because torch.index_select is much faster than np.take for large
++            # tensors.
++            torch.index_select(
++                self.input_batch.token_ids_cpu_tensor.flatten(),
++                0,
++                token_indices_tensor,
++                out=self.input_ids.cpu[:total_num_scheduled_tokens],
++            )
++        else:
++            req_indices, cu_num_tokens = prepared_inputs
+         if self.enable_prompt_embeds:
+             is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
+             torch.index_select(
+@@ -1987,7 +2014,8 @@ class GPUModelRunner(
+         # Note: pad query_start_loc to be non-decreasing, as kernels
+         # like FlashAttention requires that
+         self.query_start_loc.np[num_reqs + 1 :].fill(cu_num_tokens[-1])
+-        self.query_start_loc.copy_to_gpu()
++        if arena is None:
++            self.query_start_loc.copy_to_gpu()
+         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
+ 
+         # Compute optimistic seq_lens (assumes all draft tokens from previous
+@@ -2014,7 +2042,8 @@ class GPUModelRunner(
+         self.discard_request_mask.np[:num_reqs] = (
+             self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
+         )
+-        self.discard_request_mask.copy_to_gpu(num_reqs)
++        if arena is None:
++            self.discard_request_mask.copy_to_gpu(num_reqs)
+ 
+         # Sync num_accepted_tokens from CPU (set by
+         # _update_states_after_model_execute for hybrid models).
+@@ -2076,33 +2105,51 @@ class GPUModelRunner(
+                 cpu_values,
+             )
+         else:
+-            self.num_computed_tokens[:num_reqs].copy_(
+-                self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
+-                non_blocking=True,
+-            )
+-
+-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+-        self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+-        req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
+-
+-        self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
++            if arena is None:
++                self.num_computed_tokens[:num_reqs].copy_(
++                    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
++                    non_blocking=True,
++                )
++            else:
++                arena.stage_computed(num_reqs)
++
++        # With host positions admitted, positions, seq_lens and the slot mappings
++        # are computed from the host mirrors and uploaded; the device code
++        # below, and the two uploads that only feed it, are skipped.
++        host_positions = host_opt.positions and host_opt.stage_positions(
++            req_indices, total_num_scheduled_tokens
++        )
++        if not host_positions:
++            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
++            self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
++            # Also read by the async speculative decode branch further down,
++            # which host positions never coexist with.
++            req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
++
++            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+-        self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+-        num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
+-        self.positions[:total_num_scheduled_tokens] = (
+-            self.num_computed_tokens[req_indices_gpu].to(torch.int64)
+-            + self.query_pos.gpu[:total_num_scheduled_tokens]
+-        )
+-        self.seq_lens[:num_reqs] = (
+-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+-        )
+-        self.seq_lens[num_reqs:].fill_(0)
++        if arena is None:
++            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
++        else:
++            arena.commit(num_reqs)
++        if not host_positions:
++            num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
++            self.positions[:total_num_scheduled_tokens] = (
++                self.num_computed_tokens[req_indices_gpu].to(torch.int64)
++                + self.query_pos.gpu[:total_num_scheduled_tokens]
++            )
++            self.seq_lens[:num_reqs] = (
++                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
++            )
++            self.seq_lens[num_reqs:].fill_(0)
+ 
+-        self.input_batch.block_table.compute_slot_mapping(
+-            num_reqs,
+-            self.query_start_loc.gpu[: num_reqs + 1],
+-            self.positions[:total_num_scheduled_tokens],
+-        )
++            self.input_batch.block_table.compute_slot_mapping(
++                num_reqs,
++                self.query_start_loc.gpu[: num_reqs + 1],
++                self.positions[:total_num_scheduled_tokens],
++            )
++            if host_opt.positions_verify:
++                host_opt.compare_positions(req_indices, total_num_scheduled_tokens)
+ 
+         # Copy the tensors to the GPU.
+         self._prepare_input_ids(
+@@ -2111,6 +2158,10 @@ class GPUModelRunner(
+             total_num_scheduled_tokens,
+             cu_num_tokens,
+         )
++        if host_opt.inputs_verify:
++            # Neither call above raised, so the device really did fill
++            # input_ids.gpu for every request on this step.
++            host_opt.skipped_gather_confirmed()
+ 
+         if self.uses_mrope:
+             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
+@@ -3656,9 +3707,54 @@ class GPUModelRunner(
+         # NOTE(woosuk): As an exception, when using PP, the scheduler sends
+         # the sampled tokens back, because there's no direct communication
+         # between the first-stage worker and the last-stage worker.
++        host_opt = self.host_opt
++        if not (
++            host_opt.bookkeeping
++            and host_opt.commit_sampled(
++                num_sampled_tokens,
++                valid_sampled_token_ids,
++                invalid_req_indices_set if self.use_async_scheduling else None,
++            )
++        ):
++            self._commit_sampled_tokens(
++                num_sampled_tokens,
++                valid_sampled_token_ids,
++                invalid_req_indices_set if self.use_async_scheduling else None,
++            )
++
++        # Compute prompt logprobs if needed.
++        prompt_logprobs_dict = self._get_prompt_logprobs_dict(
++            hidden_states[:num_scheduled_tokens],
++            scheduler_output.num_scheduled_tokens,
++        )
++
++        return (
++            num_nans_in_logits,
++            logprobs_lists,
++            valid_sampled_token_ids,
++            prompt_logprobs_dict,
++            req_ids_output_copy,
++            req_id_to_index_output_copy,
++            invalid_req_indices,
++        )
++
++    def _commit_sampled_tokens(
++        self,
++        num_sampled_tokens: int,
++        valid_sampled_token_ids: list[list[int]],
++        invalid_req_indices_set: set[int] | None,
++    ) -> None:
++        """Commit sampled tokens to the batch and cached request state.
++
++        Args:
++            num_sampled_tokens: Number of requests with sampling results.
++            valid_sampled_token_ids: Token IDs from synchronous sampling.
++            invalid_req_indices_set: None for synchronous scheduling. For async
++                scheduling, requests outside this set receive a -1 placeholder.
++        """
+         req_ids = self.input_batch.req_ids
+         for req_idx in range(num_sampled_tokens):
+-            if self.use_async_scheduling:
++            if invalid_req_indices_set is not None:
+                 sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
+             else:
+                 sampled_ids = valid_sampled_token_ids[req_idx]
+@@ -3684,22 +3780,6 @@ class GPUModelRunner(
+             req_state = self.requests[req_id]
+             req_state.output_token_ids.extend(sampled_ids)
+ 
+-        # Compute prompt logprobs if needed.
+-        prompt_logprobs_dict = self._get_prompt_logprobs_dict(
+-            hidden_states[:num_scheduled_tokens],
+-            scheduler_output.num_scheduled_tokens,
+-        )
+-
+-        return (
+-            num_nans_in_logits,
+-            logprobs_lists,
+-            valid_sampled_token_ids,
+-            prompt_logprobs_dict,
+-            req_ids_output_copy,
+-            req_id_to_index_output_copy,
+-            invalid_req_indices,
+-        )
+-
+     @contextmanager
+     def synchronize_input_prep(self):
+         if self.prepare_inputs_event is None:
+diff --git a/vllm/v1/worker/host_opt.py b/vllm/v1/worker/host_opt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..76a1e27ac29745faad4a1585d9d44d5b5e2122e9
+--- /dev/null
++++ b/vllm/v1/worker/host_opt.py
+@@ -0,0 +1,1039 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Optional host input preparation and sampled-token commit paths.
++
++GPUModelRunner owns one HostOpt instance. Configuration is resolved through
++vllm.envs at runner construction; templates and diagnostics have the same
++lifetime as the runner. The original paths remain the fallback.
++"""
++
++from typing import TYPE_CHECKING
++
++import numpy as np
++import torch
++
++from vllm import envs
++from vllm.logger import init_logger
++from vllm.v1.attention.backends.utils import PAD_SLOT_ID
++from vllm.v1.utils import CpuGpuBuffer
++from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
++
++logger = init_logger(__name__)
++PROGRESS_EVERY = 512
++NATIVE_MODULE = "vllm._host_opt_native"
++
++
++class HostOpt:
++    """Runner-local admission, buffers and optional correctness diagnostics.
++
++    Args:
++        runner: Owner of the input and request state.
++        supported: Whether the caller uses the reviewed model-runner contract.
++            Subclasses retain the original paths unless explicitly supported.
++    """
++
++    def __init__(
++        self, runner: "GPUModelRunner | None" = None, *, supported: bool = True
++    ) -> None:
++        self.runner = runner
++        default_mode = envs.VLLM_HOST_OPT.lower()
++        self.modes = {
++            name: (
++                getattr(envs, "VLLM_HOST_OPT_" + name.upper()) or default_mode
++            ).lower()
++            for name in ("inputs", "arena", "bookkeeping", "positions")
++        }
++        self.diagnostics = envs.VLLM_HOST_OPT_DIAGNOSTICS.lower() in ("1", "on")
++        self.arena_max_reqs = envs.VLLM_HOST_OPT_ARENA_MAX_REQS
++        if self.arena_max_reqs <= 0:
++            raise ValueError("VLLM_HOST_OPT_ARENA_MAX_REQS must be a positive integer")
++        self.reasons: dict[str, str] = {}
++        self.native = None
++        if not supported:
++            self.reasons.update(
++                {
++                    name: "unsupported model runner"
++                    for name in self.modes
++                    if self.modes[name] != "off"
++                }
++            )
++        elif self.modes["bookkeeping"] != "off":
++            try:
++                from vllm import _host_opt_native
++
++                if not callable(getattr(_host_opt_native, "commit_arrays", None)):
++                    raise ImportError("missing commit_arrays entry point")
++                self.native = _host_opt_native
++            except (ImportError, OSError) as error:
++                self.reasons["bookkeeping"] = str(error)
++        self.arena_verify = self.modes["arena"] == "verify"
++        self._templates: tuple[tuple[int, np.dtype], np.ndarray, np.ndarray] | None = (
++            None
++        )
++        # Single-step state shared by prepare_inputs and _prepare_input_ids.
++        # Reset at every prepare_inputs entry, including fallback steps.
++        self._gather_skipped = False
++        self.stats = {
++            "inputs": dict(
++                calls=0, fast=0, fallback=0, verified=0, mismatched=0, template_builds=0
++            ),
++            "bookkeeping": dict(calls=0, fast=0, fallback=0, verified=0, mismatched=0),
++            "arena": dict(bound=0, refused=0, reasons={}),
++            "positions": dict(
++                calls=0, fast=0, fallback=0, verified=0, mismatched=0, binds=0
++            ),
++        }
++        self.arena: RequestMetadataArena | None = None
++        if runner is not None and self.modes["arena"] != "off" and supported:
++            self._bind_arena()
++        self._admit()
++        self.inputs = self.modes["inputs"] != "off" and self._inputs_admitted
++        self.bookkeeping = (
++            self.modes["bookkeeping"] != "off" and self._bookkeeping_admitted
++        )
++        self.inputs_verify = self.inputs and self.modes["inputs"] == "verify"
++        self.bookkeeping_verify = (
++            self.bookkeeping and self.modes["bookkeeping"] == "verify"
++        )
++        self.positions = self.modes["positions"] != "off" and self._positions_admitted
++        self.positions_verify = self.positions and self.modes["positions"] == "verify"
++        self._inputs_track = self.diagnostics or self.inputs_verify
++        self._bookkeeping_track = self.diagnostics or self.bookkeeping_verify
++        self._positions_track = self.diagnostics or self.positions_verify
++        # Bound lazily to the InputBatch in use; see _positions_for.
++        self._positions_batch: InputBatch | None = None
++        self._positions_state: HostPositions | None = None
++        if any(mode != "off" for mode in self.modes.values()):
++            logger.info(
++                "Host opt modes=%s, active=%s, fallback reasons=%s",
++                self.modes,
++                self.status()["active"],
++                self.reasons,
++            )
++
++    def _admit(self) -> None:
++        """Check runner-lifetime contracts after arena buffer binding."""
++        # The arena rebinds cpu/gpu/np for its four fields. query_pos is outside
++        # that set; keep reading its np view and arange_np at each step anyway.
++        # No array references are cached across buffer binding here.
++        self._inputs_admitted = False
++        self._bookkeeping_admitted = False
++        self._positions_admitted = False
++        self._admitted_batch: InputBatch | None = None
++        runner = self.runner
++        if runner is None:
++            self.reasons.update(
++                {
++                    part: "model runner unavailable"
++                    for part in ("inputs", "bookkeeping", "positions")
++                    if self.modes[part] != "off" and part not in self.reasons
++                }
++            )
++            return
++        if self.modes["positions"] != "off" and "positions" not in self.reasons:
++            refusal = _positions_refusal(runner, self.arena)
++            if refusal:
++                self.reasons["positions"] = refusal
++            else:
++                self._positions_admitted = True
++        if self.modes["inputs"] != "off" and "inputs" not in self.reasons:
++            if (
++                runner.uses_mrope
++                or runner.uses_xdrope_dim > 0
++                or runner.enable_prompt_embeds
++            ):
++                self.reasons["inputs"] = "model input layout requires host gather"
++            else:
++                self._inputs_admitted = True
++        if self.modes["bookkeeping"] != "off" and "bookkeeping" not in self.reasons:
++            batch = runner.input_batch
++            if (
++                type(batch) is not InputBatch
++                or type(runner.use_async_scheduling) is not bool
++                or type(runner.max_model_len) is not int
++                or type(runner.requests) is not dict
++                or type(batch.req_ids) is not list
++            ):
++                self.reasons["bookkeeping"] = "unsupported runner or input batch layout"
++            else:
++                self._bookkeeping_admitted = True
++                self._admitted_batch = batch
++
++    def status(self) -> dict:
++        """Return a snapshot of this runner's admission and diagnostics."""
++        counters = {name: dict(values) for name, values in self.stats.items()}
++        counters["arena"]["reasons"] = dict(self.stats["arena"]["reasons"])
++        if self.arena is not None:
++            counters["arena"].update(self.arena.snapshot())
++        return {
++            "modes": dict(self.modes),
++            "active": {
++                "inputs": self.inputs,
++                "arena": self.arena is not None,
++                "bookkeeping": self.bookkeeping,
++                "positions": self.positions,
++            },
++            "arena_max_reqs": self.arena_max_reqs,
++            "diagnostics": self.diagnostics,
++            "reasons": dict(self.reasons),
++            "native": {
++                NATIVE_MODULE: None if self.native is None else self.native.__file__
++            },
++            "counters": counters,
++        }
++
++    def _progress(self, part: str) -> None:
++        counters = self.stats[part]
++        if counters["calls"] % PROGRESS_EVERY == 0:
++            logger.info("Host opt %s counters=%s", part, counters)
++
++    def _bind_arena(self) -> None:
++        # Allocate before publishing any view. Failure keeps the original buffers.
++        try:
++            self.arena = _admit_arena(
++                self.runner, self.arena_max_reqs, self.arena_verify, self.diagnostics
++            )
++        except Exception as error:
++            # Allocation failures and unsupported layouts must retain the original
++            # per-field upload path. All allocation precedes view publication.
++            reason = str(error)
++            self.reasons["arena"] = reason
++            self.stats["arena"]["refused"] += 1
++            self.stats["arena"]["reasons"][reason] = 1
++            logger.warning("Host metadata arena unavailable: %s", reason)
++        else:
++            self.stats["arena"]["bound"] += 1
++
++    def _decode_templates(
++        self, count: int, dtype: np.dtype
++    ) -> tuple[np.ndarray, np.ndarray]:
++        """The two shape-only arrays a uniform decode batch reuses.
++
++        Read-only flags on an owning ndarray can be reversed. Bytes-backed arrays
++        cannot be made writable, so no later step can corrupt a template this or an
++        earlier caller still holds. Both are pure functions of (count, dtype).
++        """
++        key = (count, dtype)
++        if self._templates is None or self._templates[0] != key:
++            request = np.frombuffer(
++                np.arange(count, dtype=dtype).tobytes(), dtype=dtype
++            )
++            cumulative = np.frombuffer(
++                np.arange(1, count + 1, dtype=np.int64).tobytes(), dtype=np.int64
++            )
++            self._templates = (key, request, cumulative)
++            if self._inputs_track:
++                self.stats["inputs"]["template_builds"] += 1
++        return self._templates[1], self._templates[2]
++
++    def _filled_on_device(
++        self, scheduler_output: "SchedulerOutput", num_reqs: int, total: int
++    ) -> bool:
++        """True when _prepare_input_ids will fill input_ids.gpu for every request.
++
++        Under async scheduling the host token table holds a -1 placeholder for a
++        continuing request -- the real token stays on the device in
++        prev_sampled_token_ids -- so _prepare_input_ids copies it into
++        input_ids.gpu there and skips the host upload entirely when every request
++        continued from the previous iteration. On those steps the gather the
++        original fragment performs writes a buffer nobody reads, and its result
++        would be the placeholder anyway.
++
++        This must be *sufficient* for that method's
++        ``num_common_tokens >= total_without_spec``. With one token per request and
++        no draft tokens, ``total_without_spec == total == num_reqs``, and
++        ``num_common_tokens`` is the number of requests found in
++        ``prev_req_id_to_index`` -- so requiring every request to be found makes the
++        two equal. Anything weaker risks skipping the gather while the upload still
++        happens, which would leave input_ids.gpu holding the previous step's data.
++        """
++        runner = self.runner
++        batch = runner.input_batch
++        if batch.prev_sampled_token_ids is None:
++            return False  # synchronous path always uploads
++        if num_reqs != total:
++            return False  # chunked prefill, or more than one token
++        if scheduler_output.scheduled_spec_decode_tokens:
++            return False  # total_without_spec < total
++        previous = batch.prev_req_id_to_index
++        if not previous or len(previous) < num_reqs:
++            return False
++        # Avoid allocating a generator in this per-step admission check.
++        for req_id in batch.req_ids[:num_reqs]:  # noqa: SIM110
++            if req_id not in previous:
++                return False
++        return True
++
++    def prepare_inputs(
++        self,
++        num_scheduled_tokens: np.ndarray,
++        num_reqs: int,
++        total_num_scheduled_tokens: int,
++        scheduler_output: "SchedulerOutput",
++    ) -> tuple[np.ndarray, np.ndarray] | None:
++        """Skip the unused host gather, or return None for the original path.
++
++        Only query_pos is written; input_ids.cpu is deliberately untouched. The
++        scheduler supplies at least one token per request, so total == num_reqs
++        implies a uniform decode step. Reject before any buffer write.
++        """
++        self._gather_skipped = False
++        stats = self.stats["inputs"]
++        if self._inputs_track:
++            stats["calls"] += 1
++            self._progress("inputs")
++        runner = self.runner
++        batch = runner.input_batch
++        # Request embeddings can change each step and need the host gather.
++        if batch.req_prompt_embeds:
++            if self._inputs_track:
++                stats["fallback"] += 1
++            return None
++        # Nothing is computed and no extension is needed: the two index arrays are
++        # constants for this batch shape, and the gather is not performed.
++        query = runner.query_pos.np
++        if (
++            not self._filled_on_device(
++                scheduler_output, num_reqs, total_num_scheduled_tokens
++            )
++            or type(query) is not np.ndarray
++            or type(runner.arange_np) is not np.ndarray
++            or query.shape[0] < num_reqs
++        ):
++            if self._inputs_track:
++                stats["fallback"] += 1
++            return None
++        if self.inputs_verify:
++            # _prepare_input_ids checks this flag and refuses to perform the
++            # host upload while it is set; see skipped_gather_uploaded below.
++            self._gather_skipped = True
++        request, cumulative = self._decode_templates(num_reqs, runner.arange_np.dtype)
++        # Every request has exactly one token, so its in-request position is 0.
++        query[:num_reqs] = 0
++        if self._inputs_track:
++            stats["fast"] += 1
++        return request, cumulative
++
++    def skipped_gather_uploaded(self, where: str) -> None:
++        """Called from _prepare_input_ids wherever it is about to upload the host
++        input_ids, under ``VLLM_HOST_OPT_INPUTS=verify``.
++
++        Reaching here means the skip path decided the device would fill
++        input_ids.gpu for every request, and then the host upload happened anyway.
++        That combination would leave input_ids.gpu holding whatever the previous
++        step left in input_ids.cpu -- wrong tokens, silently, with every request
++        still reported as successful. So raise instead of continuing.
++        """
++        if not self._gather_skipped:
++            return
++        self._gather_skipped = False
++        self.stats["inputs"]["mismatched"] += 1
++        raise RuntimeError(
++            "Host opt: the inputs skip path omitted the host gather, but "
++            f"_prepare_input_ids then uploaded input_ids at {where}. The guard is not "
++            "sufficient for this batch; input_ids.gpu would have held the previous "
++            "step's data."
++        )
++
++    def skipped_gather_confirmed(self) -> None:
++        """Called from _prepare_input_ids once it has filled input_ids.gpu on the
++        device, so a step that skipped the gather is counted as verified."""
++        if self._gather_skipped:
++            self._gather_skipped = False
++            self.stats["inputs"]["verified"] += 1
++
++    def _positions_for(self, batch: InputBatch) -> "HostPositions | None":
++        """Return the state bound to this InputBatch, binding it on first sight.
++
++        KV cache initialization replaces InputBatch, and with it the block
++        tables, after the runner was admitted. A batch whose block tables this
++        code does not recognise, or whose buffers cannot be allocated, turns the
++        feature off for this runner: the original device computation runs from
++        then on and ``status()`` reports it as inactive with the reason.
++        """
++        if batch is not self._positions_batch:
++            self._positions_batch = batch
++            self._positions_state = None
++            refusal = _block_tables_refusal(batch)
++            if not refusal:
++                try:
++                    self._positions_state = HostPositions(
++                        self.runner, batch, shadow=self.positions_verify
++                    )
++                except Exception as error:
++                    # Nothing has been uploaded yet, and the original code
++                    # rewrites every buffer it owns on each step.
++                    refusal = str(error) or type(error).__name__
++            if refusal:
++                self.reasons["positions"] = refusal
++                self.positions = self.positions_verify = False
++                logger.warning(
++                    "Host positions unavailable, active=%s: %s",
++                    self.status()["active"],
++                    refusal,
++                )
++            else:
++                self.stats["positions"]["binds"] += 1
++        return self._positions_state
++
++    def stage_positions(self, req_indices: np.ndarray, total: int) -> bool:
++        """Upload host-computed positions, seq_lens and slot mappings.
++
++        Returns True when the device buffers were written here and the caller
++        must skip its own computation, False to run the original code. Under
++        ``verify`` this always returns False; ``compare_positions`` then checks
++        the host result against what the original code produced.
++        """
++        stats = self.stats["positions"]
++        if self._positions_track:
++            stats["calls"] += 1
++            self._progress("positions")
++        state = self._positions_for(self.runner.input_batch)
++        if state is None:
++            if self._positions_track:
++                stats["fallback"] += 1
++            return False
++        if self.positions_verify:
++            # Checked before the original kernel, which reads without bounds.
++            state.check(req_indices, total)
++            return False
++        # A position beyond the table raises here, before any device write.
++        state.stage(req_indices, total)
++        if self._positions_track:
++            stats["fast"] += 1
++        return True
++
++    def compare_positions(self, req_indices: np.ndarray, total: int) -> None:
++        """Under ``verify``, after the original computation: compare every value.
++
++        The host path writes shadow device buffers that nothing else writes, so
++        the comparison also covers the padding it maintains incrementally.
++        """
++        state = self._positions_state
++        if state is None:
++            return
++        state.stage(req_indices, total)
++        problems = state.differences(total)
++        if problems:
++            self.stats["positions"]["mismatched"] += 1
++            raise RuntimeError(
++                "Host opt: host-computed input layout differs from the device "
++                "computation: " + ", ".join(problems)
++            )
++        self.stats["positions"]["verified"] += 1
++        # Every step is logged under verify, so the last line is the final count.
++        logger.info("Host opt positions counters=%s", self.stats["positions"])
++
++    def commit_sampled(
++        self,
++        num_sampled_tokens: int,
++        valid_sampled_token_ids: list[list[int]],
++        invalid_req_indices_set: set[int] | None,
++    ) -> bool:
++        """Commit the sampled tokens for every request in one native call.
++
++        Returns True when the whole commit was performed, False to run the original
++        loop. ``invalid_req_indices_set`` is that set under async scheduling and
++        None otherwise, matching the branch the original loop takes.
++        """
++        runner = self.runner
++        stats = self.stats["bookkeeping"]
++        if self._bookkeeping_track:
++            stats["calls"] += 1
++            self._progress("bookkeeping")
++        fast = self.native
++        batch = runner.input_batch
++        # KV cache initialization can replace InputBatch after runner admission.
++        # A replacement must use the original commit until it is admitted.
++        if batch is not self._admitted_batch:
++            self.reasons["bookkeeping"] = "input batch replaced after admission"
++            if self._bookkeeping_track:
++                stats["fallback"] += 1
++            return False
++        arrays = (batch.token_ids_cpu, batch.is_token_ids, batch.num_tokens_no_spec)
++        if any(type(array) is not np.ndarray for array in arrays):
++            if self._bookkeeping_track:
++                stats["fallback"] += 1
++            return False
++        if not 0 <= num_sampled_tokens <= len(batch.req_ids):
++            if self._bookkeeping_track:
++                stats["fallback"] += 1
++            return False
++        outputs = []
++        for req_id in batch.req_ids[:num_sampled_tokens]:
++            if type(req_id) is not str:
++                if self._bookkeeping_track:
++                    stats["fallback"] += 1
++                return False
++            state = runner.requests.get(req_id)
++            if type(state) is not CachedRequestState:
++                if self._bookkeeping_track:
++                    stats["fallback"] += 1
++                return False
++            output = state.__dict__.get("output_token_ids")
++            if type(output) is not list:
++                if self._bookkeeping_track:
++                    stats["fallback"] += 1
++                return False
++            outputs.append(output)
++        sampled = (
++            None if invalid_req_indices_set is not None else valid_sampled_token_ids
++        )
++        if self.bookkeeping_verify:
++            # Compare isolated CPU state. The sampler and the rest of the
++            # bookkeeping are never run twice: the RNG offsets, the device-to-host
++            # copies and the synchronisation have already happened once.
++            expected = _shadow(runner, outputs)
++            actual = _shadow(runner, outputs)
++            copied = [
++                actual.requests[key].output_token_ids
++                for key in actual.input_batch.req_ids[:num_sampled_tokens]
++            ]
++            tokens = fast.commit_arrays(
++                actual.input_batch.token_ids_cpu,
++                actual.input_batch.is_token_ids,
++                actual.input_batch.num_tokens_no_spec,
++                sampled,
++                invalid_req_indices_set,
++                num_sampled_tokens,
++                runner.max_model_len,
++            )
++            if tokens is None:
++                stats["fallback"] += 1
++                return False
++            for index, token in enumerate(tokens):
++                if token is not None:
++                    copied[index].append(token)
++            type(runner)._commit_sampled_tokens(
++                expected,
++                num_sampled_tokens,
++                valid_sampled_token_ids,
++                invalid_req_indices_set,
++            )
++            if not _same_state(expected, actual):
++                stats["mismatched"] += 1
++                raise RuntimeError(
++                    "Host opt: bookkeeping CPU commit verification mismatch"
++                )
++            stats["verified"] += 1
++        tokens = fast.commit_arrays(
++            *arrays,
++            sampled,
++            invalid_req_indices_set,
++            num_sampled_tokens,
++            runner.max_model_len,
++        )
++        if tokens is None:
++            # Validation failed inside the helper, which rejects before its first
++            # write, so nothing has been touched and the original loop can run.
++            if self._bookkeeping_track:
++                stats["fallback"] += 1
++            return False
++        # The three arrays are written. Appending is the only step left that can
++        # fail, and it comes last -- which is the order the original loop uses too
++        # (it writes the arrays, then calls output_token_ids.extend, per request).
++        for index, token in enumerate(tokens):
++            if token is not None:
++                outputs[index].append(token)
++        if self._bookkeeping_track:
++            stats["fast"] += 1
++        return True
++
++
++# -- arena ------------------------------------------------------------------
++
++# Preserve normal device-allocation alignment for every typed view, including
++# vendor kernels that vectorise accesses to persistent metadata pointers.
++ARENA_ALIGNMENT_BYTES = 256
++# name, extra elements beyond capacity, dtype, kind. "buffer" is a CpuGpuBuffer
++# with .cpu/.gpu/.np; "tensor" is a bare device tensor whose host side exists
++# only inside the arena.
++ARENA_FIELDS = (
++    ("query_start_loc", 1, torch.int32, "buffer"),
++    ("discard_request_mask", 0, torch.bool, "buffer"),
++    ("num_computed_tokens", 0, torch.int32, "tensor"),
++    ("num_scheduled_tokens", 0, torch.int32, "buffer"),
++)
++
++
++def host_layout(
++    positions: np.ndarray,
++    num_computed: np.ndarray,
++    req_indices: np.ndarray,
++    query_pos: np.ndarray,
++    total: int,
++    tables: list[tuple[np.ndarray, int, np.ndarray]],
++    high: list[int],
++    pad: int,
++) -> list[int]:
++    """Compute this step's positions and slot mappings on the host.
++
++    Reproduces ``positions = num_computed_tokens[req_indices] + query_pos`` and
++    the slot-mapping kernel for a context-parallel world size of one, where the
++    kernel's locality test is always true and its local offset is the offset
++    within the block.
++
++    Args:
++        positions: Output, at least ``total`` int64 entries.
++        num_computed: Per-request computed token counts.
++        req_indices: Request index of each scheduled token.
++        query_pos: Position of each scheduled token within its request.
++        total: Number of scheduled tokens.
++        tables: Per KV cache group, ``(block_table, block_size, slots)``.
++        high: Per group, how many leading device slots are not the pad value.
++            Updated in place. The device tail beyond it is already pad, so only
++            a batch that shrank needs pad written, and only over the gap.
++        pad: Slot value for unused entries.
++
++    Returns:
++        Per group, how many leading slots the caller must upload.
++    """
++    out = positions[:total]
++    np.add(num_computed[req_indices], query_pos[:total], out=out)
++    uploads = []
++    for index, (block_table, block_size, slots) in enumerate(tables):
++        blocks = out // block_size
++        if blocks.size and int(blocks.max()) >= block_table.shape[1]:
++            raise RuntimeError(_beyond_table(out, blocks, block_table.shape[1]))
++        # Promote before multiplying: block numbers are int32.
++        np.multiply(
++            block_table[req_indices, blocks],
++            block_size,
++            out=slots[:total],
++            dtype=np.int64,
++        )
++        slots[:total] += out - blocks * block_size
++        upto = total
++        if high[index] > total:
++            upto = high[index]
++            slots[total:upto] = pad
++        high[index] = total
++        uploads.append(upto)
++    return uploads
++
++
++def _beyond_table(positions, blocks, width):
++    worst = int(blocks.argmax())
++    return (
++        f"Host opt: scheduled position {int(positions[worst])} needs block "
++        f"{int(blocks[worst])}, beyond the block table width {width}. The "
++        "scheduler broke its contract. The device slot mapping would read the "
++        "next request's row, so the step is refused before any device write."
++    )
++
++
++def check_block_bounds(num_computed, query_pos, req_indices, total, tables):
++    """Raise if any scheduled position lies beyond a block table row."""
++    positions = num_computed[req_indices] + query_pos[:total]
++    for block_table, block_size, _slots in tables:
++        blocks = positions // block_size
++        if blocks.size and int(blocks.max()) >= block_table.shape[1]:
++            raise RuntimeError(_beyond_table(positions, blocks, block_table.shape[1]))
++
++
++class HostPositions:
++    """Host buffers and device targets of the input layout for one InputBatch.
++
++    Replaces, per step, the device gather and add that build ``positions``, the
++    add and fill that build ``seq_lens``, the slot-mapping kernel, and the two
++    uploads (request indices, in-request positions) that only fed the first.
++
++    Args:
++        runner: Owner of the persistent device buffers.
++        batch: The InputBatch whose block tables are bound.
++        shadow: Write private device buffers instead of the runner's. Used by
++            verification, which leaves the original computation in place.
++    """
++
++    def __init__(
++        self, runner: "GPUModelRunner", batch: InputBatch, shadow: bool
++    ) -> None:
++        self.runner = runner
++        self.batch = batch
++        self.tables = list(batch.block_table.block_tables)
++        self.host_tables = [
++            (table.block_table.np, table.block_size, table.slot_mapping.np)
++            for table in self.tables
++        ]
++        self.slot_hosts = [table.slot_mapping.cpu for table in self.tables]
++        self.high = [0] * len(self.tables)
++        # Mutable runtime state, allocated like CpuGpuBuffer allocates its own.
++        with torch.inference_mode(False):
++            self.positions_cpu = torch.zeros(
++                runner.positions.shape[0],
++                dtype=torch.int64,
++                pin_memory=runner.pin_memory,
++            )
++            if shadow:
++                self.positions_gpu = torch.zeros_like(runner.positions)
++                self.seq_lens_gpu = torch.zeros_like(runner.seq_lens)
++                self.slot_devices = [
++                    torch.full_like(table.slot_mapping.gpu, PAD_SLOT_ID)
++                    for table in self.tables
++                ]
++            else:
++                self.positions_gpu = runner.positions
++                self.seq_lens_gpu = runner.seq_lens
++                self.slot_devices = [table.slot_mapping.gpu for table in self.tables]
++                # The invariant ``high`` relies on: the tail is already pad.
++                for table in self.tables:
++                    table.slot_mapping.gpu.fill_(PAD_SLOT_ID)
++        self.positions_np = self.positions_cpu.numpy()
++
++    def stage(self, req_indices: np.ndarray, total: int) -> None:
++        runner = self.runner
++        uploads = host_layout(
++            self.positions_np,
++            self.batch.num_computed_tokens_cpu,
++            req_indices,
++            runner.query_pos.np,
++            total,
++            self.host_tables,
++            self.high,
++            PAD_SLOT_ID,
++        )
++        self.positions_gpu[:total].copy_(self.positions_cpu[:total], non_blocking=True)
++        # Already computed + scheduled for the live rows and zero beyond them.
++        self.seq_lens_gpu.copy_(runner.optimistic_seq_lens_cpu, non_blocking=True)
++        for upto, device, host in zip(uploads, self.slot_devices, self.slot_hosts):
++            device[:upto].copy_(host[:upto], non_blocking=True)
++
++    def check(self, req_indices: np.ndarray, total: int) -> None:
++        """Raise before a device kernel runs if a position is out of range."""
++        check_block_bounds(
++            self.batch.num_computed_tokens_cpu,
++            self.runner.query_pos.np,
++            req_indices,
++            total,
++            self.host_tables,
++        )
++
++    def differences(self, total: int) -> list[str]:
++        """Names of the shadow buffers that differ from the runner's own."""
++        runner = self.runner
++        problems = []
++        if not torch.equal(self.positions_gpu[:total], runner.positions[:total]):
++            problems.append("positions")
++        if not torch.equal(self.seq_lens_gpu, runner.seq_lens):
++            problems.append("seq_lens")
++        for index, (shadow, table) in enumerate(zip(self.slot_devices, self.tables)):
++            if not torch.equal(shadow, table.slot_mapping.gpu):
++                problems.append(f"slot_mapping[{index}]")
++        return problems
++
++
++def _positions_refusal(runner, arena) -> str:
++    """Runner-lifetime contracts of the host input layout; empty when admitted."""
++    if arena is None:
++        # The arena is what uploads the device copy of num_computed_tokens from
++        # the host array this path reads.
++        return "requires the request metadata arena"
++    if getattr(runner, "use_async_spec_decode", None) is not False:
++        return "async speculative decode updates num_computed_tokens on device"
++    positions = getattr(runner, "positions", None)
++    seq_lens = getattr(runner, "seq_lens", None)
++    optimistic = getattr(runner, "optimistic_seq_lens_cpu", None)
++    for name, tensor, dtype in (
++        ("positions", positions, torch.int64),
++        ("seq_lens", seq_lens, torch.int32),
++        ("optimistic_seq_lens_cpu", optimistic, torch.int32),
++    ):
++        if (
++            not isinstance(tensor, torch.Tensor)
++            or tensor.dtype is not dtype
++            or tensor.dim() != 1
++            or not tensor.is_contiguous()
++        ):
++            return name + " layout changed"
++    if optimistic.shape != seq_lens.shape or optimistic.device.type != "cpu":
++        return "optimistic_seq_lens_cpu does not mirror seq_lens"
++    query = getattr(getattr(runner, "query_pos", None), "np", None)
++    if type(query) is not np.ndarray or query.dtype != np.int64:
++        return "query_pos is not an int64 numpy mirror"
++    return ""
++
++
++def _block_tables_refusal(batch) -> str:
++    """Per-batch contracts of the block tables; empty when they can be bound."""
++    source = getattr(batch, "num_computed_tokens_cpu", None)
++    if type(source) is not np.ndarray or source.dtype != np.int32:
++        return "num_computed_tokens_cpu is not an int32 numpy mirror"
++    tables = getattr(getattr(batch, "block_table", None), "block_tables", None)
++    if type(tables) is not list:
++        return "block tables are not the reviewed container"
++    for table in tables:
++        if (
++            getattr(table, "pcp_world_size", None) != 1
++            or getattr(table, "dcp_world_size", None) != 1
++        ):
++            return "context parallelism changes the slot mapping"
++        if type(getattr(table, "block_size", None)) is not int or table.block_size <= 0:
++            return "block size is not a positive integer"
++        blocks = getattr(getattr(table, "block_table", None), "np", None)
++        if (
++            type(blocks) is not np.ndarray
++            or blocks.dtype != np.int32
++            or blocks.ndim != 2
++        ):
++            return "block table is not an int32 numpy mirror"
++        slots = getattr(table, "slot_mapping", None)
++        mirror = getattr(slots, "np", None)
++        if (
++            type(mirror) is not np.ndarray
++            or mirror.dtype != np.int64
++            or mirror.ndim != 1
++            or not isinstance(getattr(slots, "cpu", None), torch.Tensor)
++            or not isinstance(getattr(slots, "gpu", None), torch.Tensor)
++            or mirror.__array_interface__["data"][0] != slots.cpu.data_ptr()
++        ):
++            return "slot mapping is not a CpuGpuBuffer with its own numpy mirror"
++    return ""
++
++
++class ArenaRefused(Exception):
++    """Admission failed; the caller keeps the original per-field uploads."""
++
++
++def _align(offset):
++    return (
++        (offset + ARENA_ALIGNMENT_BYTES - 1)
++        // ARENA_ALIGNMENT_BYTES
++        * ARENA_ALIGNMENT_BYTES
++    )
++
++
++def arena_plan(capacity):
++    """Byte layout for a capacity; pure arithmetic, used by tests and sizing."""
++    size, layout = 0, []
++    for name, extra, dtype, kind in ARENA_FIELDS:
++        size = _align(size)
++        count = capacity + extra
++        length = count * torch.empty((), dtype=dtype).element_size()
++        layout.append((name, count, dtype, kind, size, length))
++        size += length
++    return size, layout
++
++
++class RequestMetadataArena(CpuGpuBuffer):
++    """Four uploads become one; device computations stay on device.
++
++    Adds no CPU synchronisation. Host storage reuse is still guarded by the
++    runner's existing input-preparation event, which this class does not touch.
++    """
++
++    def __init__(
++        self, runner: "GPUModelRunner", verify: bool = False, diagnostics: bool = False
++    ) -> None:
++        self.runner = runner
++        self.capacity = int(runner.max_num_reqs)
++        self.verify = verify
++        # Resolved here, once: the timed path then performs no counter write.
++        self.count = bool(verify or diagnostics)
++        self.commits = self.staged = 0
++        self.mismatches = self.verified = 0
++        self.nbytes, layout = arena_plan(self.capacity)
++
++        # Phase one: allocate, fill and export while touching nothing the runner
++        # can observe. Everything that can raise lives here, so a failure leaves
++        # the runner exactly as it was.
++        super().__init__(
++            self.nbytes,
++            dtype=torch.uint8,
++            device=runner.device,
++            pin_memory=runner.pin_memory,
++            with_numpy=False,
++        )
++        staged, shadows = [], {}
++        for name, count, dtype, kind, offset, length in layout:
++            host = self.cpu[offset : offset + length].view(dtype).view((count,))
++            device = self.gpu[offset : offset + length].view(dtype).view((count,))
++            if kind == "tensor":
++                device.copy_(getattr(runner, name))
++                owner = None
++            else:
++                owner = getattr(runner, name)
++                host.copy_(owner.cpu)
++                device.copy_(owner.gpu)
++            mirror = host.numpy()
++            if verify:
++                shadows[name] = torch.zeros_like(device)
++            staged.append((name, kind, owner, host, device, mirror))
++        views = self._collect(layout) if verify else {}
++
++        # Phase two: publish. Attribute stores only; nothing below can raise, so
++        # the runner is either fully migrated or untouched.
++        self._shadows = shadows
++        self._views = views
++        for name, kind, owner, host, device, mirror in staged:
++            if kind == "tensor":
++                self.computed_cpu = host
++                self.computed_gpu = device
++                self.computed_np = mirror
++                setattr(runner, name, device)
++            else:
++                owner.cpu, owner.gpu, owner.np = host, device, mirror
++
++    def _collect(self, layout):
++        out = {}
++        for name, count, dtype, kind, offset, length in layout:
++            host = self.cpu[offset : offset + length].view(dtype).view((count,))
++            device = self.gpu[offset : offset + length].view(dtype).view((count,))
++            out[name] = (host, device)
++        return out
++
++    # -- the two rewritten sites that still do work -------------------------
++    #
++    # query_start_loc and discard_request_mask need no method here: their views
++    # live in the arena and the single commit below uploads them, so those two
++    # sites only skip their own upload.
++
++    def stage_computed(self, num_reqs: int) -> None:
++        """Replaces the else-branch host-to-device copy of num_computed_tokens."""
++        source = self.runner.input_batch.num_computed_tokens_cpu
++        self.computed_np[:num_reqs] = source[:num_reqs]
++        if self.count:
++            self.staged += 1
++
++    def commit(self, num_reqs: int) -> None:
++        """One upload for all four fields; runs after every host write."""
++        if not 0 <= num_reqs <= self.capacity:
++            raise ValueError("Host opt: request count outside arena capacity")
++        self.copy_to_gpu()
++        if self.count:
++            self.commits += 1
++            if self.commits % PROGRESS_EVERY == 0:
++                logger.info("Host opt arena counters=%s", self.snapshot())
++        if self.verify:
++            # The arena overwrites num_computed_tokens from host memory, so a
++            # device-side update of it would be lost. Admission refuses such a
++            # runner; the re-check stays in the mode whose cost does not matter.
++            if self.runner.use_async_spec_decode:
++                raise RuntimeError(
++                    "Host opt: arena cannot run with async speculative decode"
++                )
++            self._compare(num_reqs)
++
++    def _compare(self, num_reqs: int) -> None:
++        """Prove the merged upload lands where the per-field ones did."""
++        problems = []
++        for name, (host, device) in self._views.items():
++            shadow = self._shadows[name]
++            shadow.copy_(host)
++            if not torch.equal(device, shadow):
++                problems.append(name)
++        if problems:
++            self.mismatches += 1
++        else:
++            self.verified += 1
++        if problems:
++            raise RuntimeError(
++                "Host opt: arena upload differs from the "
++                "per-field uploads: " + ", ".join(sorted(problems))
++            )
++
++    def snapshot(self) -> dict:
++        return {
++            "commits": self.commits,
++            "staged": self.staged,
++            "bytes": self.nbytes,
++            "capacity": self.capacity,
++            "fast": self.commits,
++            "verified": self.verified,
++            "mismatched": self.mismatches,
++            "counted": self.count,
++        }
++
++
++def _check_buffer(runner, name, count, dtype):
++    buffer = getattr(runner, name, None)
++    for attribute in ("cpu", "gpu", "np"):
++        if not hasattr(buffer, attribute):
++            raise ArenaRefused(name + " is not a CpuGpuBuffer")
++    if buffer.cpu.dtype is not dtype or buffer.gpu.dtype is not dtype:
++        raise ArenaRefused(name + " dtype changed")
++    if tuple(buffer.cpu.shape) != (count,) or tuple(buffer.gpu.shape) != (count,):
++        raise ArenaRefused(name + " shape changed")
++    if not buffer.cpu.is_contiguous() or not buffer.gpu.is_contiguous():
++        raise ArenaRefused(name + " is not contiguous")
++    if buffer.np.__array_interface__["data"][0] != buffer.cpu.data_ptr():
++        raise ArenaRefused(name + " numpy mirror is not its own storage")
++
++
++def _admit_arena(runner, max_reqs, verify, diagnostics):
++    """Admit and build the arena, or raise ArenaRefused with the reason."""
++    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++        raise ArenaRefused("stream is capturing")
++    if getattr(runner, "speculative_config", None) is not None:
++        raise ArenaRefused("speculative decoding updates num_computed_tokens on device")
++    # `is not False` rather than a truth test: an absent attribute must refuse,
++    # not be assumed safe. Established once here so the commit never re-reads it.
++    if getattr(runner, "use_async_spec_decode", None) is not False:
++        raise ArenaRefused(
++            "async speculative decode updates num_computed_tokens on device"
++        )
++    if getattr(getattr(runner, "parallel_config", None), "enable_elastic_ep", False):
++        raise ArenaRefused("elastic EP restores buffers outside the normal interface")
++    capacity = getattr(runner, "max_num_reqs", None)
++    if not isinstance(capacity, int) or capacity <= 0:
++        raise ArenaRefused("max_num_reqs is not a positive integer")
++    if capacity > max_reqs:
++        raise ArenaRefused(
++            f"max_num_reqs {capacity} exceeds the arena ceiling {max_reqs}"
++        )
++    for name, extra, dtype, kind in ARENA_FIELDS:
++        if kind == "buffer":
++            _check_buffer(runner, name, capacity + extra, dtype)
++        else:
++            tensor = getattr(runner, name, None)
++            if not isinstance(tensor, torch.Tensor):
++                raise ArenaRefused(name + " is not a tensor")
++            if (
++                tensor.dtype is not dtype
++                or tuple(tensor.shape) != (capacity + extra,)
++                or not tensor.is_contiguous()
++            ):
++                raise ArenaRefused(name + " layout changed")
++    batch = getattr(runner, "input_batch", None)
++    source = getattr(batch, "num_computed_tokens_cpu", None)
++    if not isinstance(source, np.ndarray) or source.dtype != np.int32:
++        raise ArenaRefused("num_computed_tokens_cpu is not an int32 numpy mirror")
++    return RequestMetadataArena(runner, verify=verify, diagnostics=diagnostics)
++
++
++def _shadow(runner, outputs):
++    from types import SimpleNamespace
++
++    batch = runner.input_batch
++    req_ids = batch.req_ids[: len(outputs)]
++    return SimpleNamespace(
++        use_async_scheduling=runner.use_async_scheduling,
++        max_model_len=runner.max_model_len,
++        input_batch=SimpleNamespace(
++            req_ids=list(req_ids),
++            token_ids_cpu=batch.token_ids_cpu.copy(),
++            is_token_ids=batch.is_token_ids.copy(),
++            num_tokens_no_spec=batch.num_tokens_no_spec.copy(),
++        ),
++        requests={
++            key: SimpleNamespace(output_token_ids=list(row))
++            for key, row in zip(req_ids, outputs)
++        },
++    )
++
++
++def _same_state(left, right):
++    return (
++        np.array_equal(left.input_batch.token_ids_cpu, right.input_batch.token_ids_cpu)
++        and np.array_equal(
++            left.input_batch.is_token_ids, right.input_batch.is_token_ids
++        )
++        and np.array_equal(
++            left.input_batch.num_tokens_no_spec, right.input_batch.num_tokens_no_spec
++        )
++        and [left.requests[key].output_token_ids for key in left.input_batch.req_ids]
++        == [right.requests[key].output_token_ids for key in right.input_batch.req_ids]
++    )
