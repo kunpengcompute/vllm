@@ -1,0 +1,1519 @@
+From d784af1295fe4cffdd5ddc95f0302c0fbb68e3a2 Mon Sep 17 00:00:00 2001
+From: a <a@b>
+Date: Thu, 10 Dec 2026 03:46:18 +0000
+Subject: [PATCH] feat(kpaffinity): add policy, adapter and integration layer
+
+---
+ pyproject.toml                                |   2 +
+ vllm/plugins/kpaffinity/adapters/__init__.py  |   3 +
+ .../kpaffinity/adapters/vllm_adapter.py       | 201 ++++++++++++
+ .../kpaffinity/adapters/vllm_commit.py        | 166 ++++++++++
+ .../kpaffinity/adapters/vllm_devices.py       | 119 +++++++
+ .../kpaffinity/adapters/vllm_lifecycle.py     | 295 ++++++++++++++++++
+ .../kpaffinity/adapters/vllm_native.py        |  64 ++++
+ .../kpaffinity/adapters/vllm_resolution.py    | 288 +++++++++++++++++
+ vllm/plugins/kpaffinity/policy/__init__.py    |   7 +
+ vllm/plugins/kpaffinity/policy/batch.py       | 252 +++++++++++++++
+ vllm/plugins/kpaffinity/vllm_plugin.py        |  18 ++
+ 11 files changed, 1415 insertions(+)
+ create mode 100644 vllm/plugins/kpaffinity/adapters/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_adapter.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_commit.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_devices.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_lifecycle.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_native.py
+ create mode 100644 vllm/plugins/kpaffinity/adapters/vllm_resolution.py
+ create mode 100644 vllm/plugins/kpaffinity/policy/__init__.py
+ create mode 100644 vllm/plugins/kpaffinity/policy/batch.py
+ create mode 100644 vllm/plugins/kpaffinity/vllm_plugin.py
+
+diff --git a/pyproject.toml b/pyproject.toml
+index c782cc3..9b87c04 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -42,10 +42,12 @@ Slack="https://slack.vllm.ai/"
+ 
+ [project.scripts]
+ vllm = "vllm.entrypoints.cli.main:main"
++kpaffinity-topology = "vllm.plugins.kpaffinity.topology.cli:main"
+ 
+ [project.entry-points."vllm.general_plugins"]
+ lora_filesystem_resolver = "vllm.plugins.lora_resolvers.filesystem_resolver:register_filesystem_resolver"
+ lora_hf_hub_resolver = "vllm.plugins.lora_resolvers.hf_hub_resolver:register_hf_hub_resolver"
++kpaffinity = "vllm.plugins.kpaffinity.vllm_plugin:register"
+ 
+ [tool.setuptools_scm]
+ # no extra settings needed, presence enables setuptools-scm
+diff --git a/vllm/plugins/kpaffinity/adapters/__init__.py b/vllm/plugins/kpaffinity/adapters/__init__.py
+new file mode 100644
+index 0000000..1e7fdb7
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/__init__.py
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Framework adapters that assemble the provider-neutral affinity core."""
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_adapter.py b/vllm/plugins/kpaffinity/adapters/vllm_adapter.py
+new file mode 100644
+index 0000000..cbfbbc3
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_adapter.py
+@@ -0,0 +1,201 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""vLLM framework adapter for affinity selection and native delegation."""
++
++from __future__ import annotations
++
++import inspect
++import logging
++import os
++from collections.abc import Iterator
++from contextlib import contextmanager
++from importlib.metadata import PackageNotFoundError, version
++from typing import Any
++
++from packaging.version import InvalidVersion, Version
++
++from vllm.plugins.kpaffinity.adapters.vllm_commit import (
++    commit_vllm_nodes,
++    release_invalid_vllm_transaction,
++    validate_inherited_vllm_transaction,
++)
++from vllm.plugins.kpaffinity.adapters.vllm_lifecycle import VllmAffinityAdapter
++from vllm.plugins.kpaffinity.adapters.vllm_resolution import (
++    resolve_automatic_nodes,
++    revalidate_visibility,
++)
++from vllm.plugins.kpaffinity.config import (
++    CpuPolicy,
++    PluginMode,
++    load_plugin_config,
++    load_plugin_mode,
++)
++from vllm.plugins.kpaffinity.core.errors import AffinityIntegrationError
++
++logger = logging.getLogger(__name__)
++
++_HOOK_MARKER = "__kpaffinity_original__"
++_EXPECTED_PARAMETERS = (
++    "vllm_config",
++    "local_rank",
++    "dp_local_rank",
++    "process_kind",
++)
++_TARGET_VERSION = "0.23.0"
++_FORCE_GENERIC_ENV = "KPAFFINITY_VLLM_FORCE_GENERIC"
++_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
++
++
++def _ensure_plugin_logging() -> None:
++    """Keep plugin diagnostics visible after the framework configures logging."""
++    logger.setLevel(logging.WARNING)
++    logger.propagate = False
++    if logger.handlers:
++        return
++
++    handler = logging.StreamHandler()
++    handler.setLevel(logging.WARNING)
++    handler.setFormatter(logging.Formatter("%(message)s"))
++    logger.addHandler(handler)
++
++
++def _vllm_version() -> str:
++    try:
++        return version("vllm")
++    except PackageNotFoundError:
++        return "unknown"
++
++
++def _is_supported_vllm_version(detected_version: str) -> bool:
++    """Accept the validated upstream version and vendor-local builds of it."""
++    if detected_version == _TARGET_VERSION:
++        return True
++    try:
++        parsed = Version(detected_version)
++    except InvalidVersion:
++        return False
++    return (
++        parsed.base_version == _TARGET_VERSION
++        and parsed.local is not None
++        and parsed.pre is None
++        and parsed.post is None
++        and parsed.dev is None
++    )
++
++
++def _force_generic_enabled() -> bool:
++    return os.environ.get(_FORCE_GENERIC_ENV, "").strip().lower() in _TRUE_VALUES
++
++
++def _current_platform() -> Any:
++    from vllm.platforms import current_platform
++
++    return current_platform
++
++
++def install(*, mode: PluginMode | None = None) -> None:
++    """Install the vLLM affinity decision Hook in the current process."""
++    # Resolve plugin policy before importing framework or hardware-specific code.
++    mode = mode or load_plugin_mode()
++    if mode is PluginMode.OFF:
++        return
++
++    _ensure_plugin_logging()
++    config = load_plugin_config()
++    from vllm.utils import numa_utils
++
++    # Reject configuration options that this adapter cannot preserve safely.
++    if config.cpu_policy is CpuPolicy.EXACT:
++        raise AffinityIntegrationError(
++            "vLLM exact CPU policy is not implemented by this adapter",
++            code="CPU_POLICY_UNSUPPORTED",
++        )
++    requested_provider = None if config.provider == "auto" else config.provider
++    if requested_provider is not None:
++        from vllm.plugins.kpaffinity.adapters.vllm_devices import (
++            VLLM_PROVIDER_NAMES,
++        )
++
++        if requested_provider not in VLLM_PROVIDER_NAMES:
++            raise AffinityIntegrationError(
++                f"provider {requested_provider!r} is not registered for vLLM",
++                code="PROVIDER_NOT_FOUND",
++            )
++
++    # Validate the original context-manager contract before replacing it.
++    current = numa_utils.configure_subprocess
++    if hasattr(current, _HOOK_MARKER):
++        return
++
++    signature_parameters = tuple(inspect.signature(current).parameters)
++    missing = sorted(set(_EXPECTED_PARAMETERS) - set(signature_parameters))
++    order_mismatch = (
++        not missing
++        and signature_parameters[: len(_EXPECTED_PARAMETERS)] != _EXPECTED_PARAMETERS
++    )
++    if missing or order_mismatch:
++        if missing:
++            message = (
++                "Unsupported vLLM configure_subprocess signature; "
++                "missing parameters: " + ", ".join(missing)
++            )
++        else:
++            message = (
++                "Unsupported vLLM configure_subprocess signature; "
++                f"expected parameter order {_EXPECTED_PARAMETERS}, got "
++                f"{signature_parameters[: len(_EXPECTED_PARAMETERS)]}"
++            )
++        if mode is PluginMode.STRICT:
++            raise AffinityIntegrationError(
++                message,
++                code="HOOK_SIGNATURE_MISMATCH",
++            )
++        logger.warning("[kpaffinity] %s; plugin Hook not installed", message)
++        return
++
++    detected_version = _vllm_version()
++    if not _is_supported_vllm_version(detected_version):
++        if mode is PluginMode.STRICT:
++            raise AffinityIntegrationError(
++                f"unsupported vLLM version {detected_version}; validated base "
++                f"version is {_TARGET_VERSION}",
++                code="FRAMEWORK_VERSION_UNSUPPORTED",
++            )
++        logger.warning(
++            "[kpaffinity] unvalidated vLLM version=%s; validated base=%s; "
++            "plugin Hook not installed",
++            detected_version,
++            _TARGET_VERSION,
++        )
++        return
++
++    adapter = VllmAffinityAdapter(
++        current=current,
++        numa_utils=numa_utils,
++        mode=mode,
++        force_generic=_force_generic_enabled(),
++        requested_provider=requested_provider,
++        detected_version=detected_version,
++        platform_factory=_current_platform,
++        resolver=resolve_automatic_nodes,
++        visibility_validator=revalidate_visibility,
++        commit_nodes=commit_vllm_nodes,
++        inherited_validator=validate_inherited_vllm_transaction,
++        release_transaction=release_invalid_vllm_transaction,
++        logger=logger,
++        parameter_names=tuple(signature_parameters),
++    )
++
++    @contextmanager
++    def configure_subprocess_wrapper(*args: Any, **kwargs: Any) -> Iterator[None]:
++        with adapter.configure_subprocess(*args, **kwargs):
++            yield
++
++    setattr(configure_subprocess_wrapper, _HOOK_MARKER, current)
++    numa_utils.configure_subprocess = configure_subprocess_wrapper
++    logger.warning(
++        "[kpaffinity] installed vLLM subprocess hook pid=%s vllm=%s mode=%s",
++        os.getpid(),
++        detected_version,
++        config.mode.value,
++    )
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_commit.py b/vllm/plugins/kpaffinity/adapters/vllm_commit.py
+new file mode 100644
+index 0000000..3b87e84
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_commit.py
+@@ -0,0 +1,166 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Atomic vLLM NUMA node transactions and inherited-marker validation."""
++
++from __future__ import annotations
++
++import os
++import threading
++from dataclasses import dataclass
++from typing import Any
++
++from vllm.plugins.kpaffinity.core.errors import AffinityDiscoveryError
++
++TRANSACTION_MARKER = "_kpaffinity_transaction"
++
++_COMMIT_LOCK = threading.RLock()
++
++
++def _invalid_transaction(
++    message: str,
++    *,
++    code: str = "INHERITED_RESULT_INVALID",
++) -> AffinityDiscoveryError:
++    return AffinityDiscoveryError(message, code=code)
++
++
++@dataclass
++class VllmConfigCommit:
++    """A node write that restores only values still owned by the plugin."""
++
++    parallel_config: Any
++    nodes: list[int]
++    previous_nodes: Any
++    had_nodes_attribute: bool
++    wrote_nodes: bool
++
++    def rollback(self) -> None:
++        if not self.wrote_nodes:
++            return
++        with _COMMIT_LOCK:
++            marker = getattr(self.parallel_config, TRANSACTION_MARKER, None)
++            if getattr(self.parallel_config, "numa_bind_nodes", None) == self.nodes:
++                if self.had_nodes_attribute:
++                    self.parallel_config.numa_bind_nodes = self.previous_nodes
++                else:
++                    delattr(self.parallel_config, "numa_bind_nodes")
++            if isinstance(marker, dict) and marker.get("nodes") == self.nodes:
++                delattr(self.parallel_config, TRANSACTION_MARKER)
++            self.wrote_nodes = False
++
++
++def commit_vllm_nodes(parallel_config: Any, nodes: list[int]) -> VllmConfigCommit:
++    """Compare and write the plugin-owned NUMA node list as one transaction."""
++    candidate = list(nodes)
++    with _COMMIT_LOCK:
++        had_nodes = hasattr(parallel_config, "numa_bind_nodes")
++        previous_nodes = getattr(parallel_config, "numa_bind_nodes", None)
++        if previous_nodes is not None and previous_nodes != candidate:
++            raise AffinityDiscoveryError(
++                f"NUMA nodes changed concurrently from resolved {candidate} "
++                f"to {previous_nodes}",
++                code="CONCURRENT_CONFIG_CONFLICT",
++            )
++
++        commit = VllmConfigCommit(
++            parallel_config=parallel_config,
++            nodes=candidate,
++            previous_nodes=previous_nodes,
++            had_nodes_attribute=had_nodes,
++            wrote_nodes=previous_nodes is None,
++        )
++        if not commit.wrote_nodes:
++            return commit
++
++        marker = {
++            "owner_pid": os.getpid(),
++            "nodes": list(candidate),
++            "previous_nodes": previous_nodes,
++            "previous_nodes_present": had_nodes,
++        }
++        try:
++            setattr(parallel_config, TRANSACTION_MARKER, marker)
++            parallel_config.numa_bind_nodes = list(candidate)
++        except (AttributeError, TypeError, ValueError) as exc:
++            commit.rollback()
++            raise AffinityDiscoveryError(
++                f"cannot commit NUMA nodes to vLLM configuration: {exc}",
++                code="CONFIG_COMMIT_FAILED",
++            ) from exc
++        return commit
++
++
++def release_invalid_vllm_transaction(parallel_config: Any) -> None:
++    """Release a marker and restore its node field only when ownership is proven."""
++    marker = getattr(parallel_config, TRANSACTION_MARKER, None)
++    if marker is None:
++        return
++    if isinstance(marker, dict):
++        nodes = marker.get("nodes")
++        if (
++            isinstance(nodes, list)
++            and getattr(parallel_config, "numa_bind_nodes", None) == nodes
++        ):
++            if marker.get("previous_nodes_present"):
++                parallel_config.numa_bind_nodes = marker.get("previous_nodes")
++            elif hasattr(parallel_config, "numa_bind_nodes"):
++                delattr(parallel_config, "numa_bind_nodes")
++    delattr(parallel_config, TRANSACTION_MARKER)
++
++
++@dataclass(frozen=True)
++class CommittedVllmMarker:
++    owner_pid: int
++    nodes: tuple[int, ...]
++    previous_nodes: Any
++    previous_nodes_present: bool
++
++
++def read_committed_vllm_marker(
++    parallel_config: Any,
++) -> CommittedVllmMarker | None:
++    marker = getattr(parallel_config, TRANSACTION_MARKER, None)
++    if marker is None:
++        return None
++    if not isinstance(marker, dict):
++        raise _invalid_transaction("vLLM affinity transaction marker is not a mapping")
++
++    owner_pid = marker.get("owner_pid")
++    if not isinstance(owner_pid, int) or isinstance(owner_pid, bool):
++        raise _invalid_transaction("vLLM affinity transaction has no owner PID")
++
++    nodes = marker.get("nodes")
++    if not isinstance(nodes, list) or not nodes:
++        raise _invalid_transaction("vLLM affinity transaction has no NUMA nodes")
++    if not all(
++        isinstance(node, int) and not isinstance(node, bool) and node >= 0
++        for node in nodes
++    ):
++        raise _invalid_transaction("vLLM affinity transaction has invalid NUMA nodes")
++    if getattr(parallel_config, "numa_bind_nodes", None) != nodes:
++        raise _invalid_transaction(
++            "vLLM affinity transaction field numa_bind_nodes was modified externally"
++        )
++
++    return CommittedVllmMarker(
++        owner_pid=owner_pid,
++        nodes=tuple(nodes),
++        previous_nodes=marker.get("previous_nodes"),
++        previous_nodes_present=bool(marker.get("previous_nodes_present", False)),
++    )
++
++
++def validate_inherited_vllm_transaction(
++    parallel_config: Any,
++    *,
++    local_rank: int | None = None,
++    **_: Any,
++) -> None:
++    """Accept a committed marker only when it fits the child's visible rank."""
++    marker = read_committed_vllm_marker(parallel_config)
++    if marker is None or marker.owner_pid == os.getpid():
++        return
++    if local_rank is not None and not 0 <= local_rank < len(marker.nodes):
++        raise _invalid_transaction(
++            f"inherited vLLM NUMA nodes do not cover local rank {local_rank}"
++        )
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_devices.py b/vllm/plugins/kpaffinity/adapters/vllm_devices.py
+new file mode 100644
+index 0000000..99a5348
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_devices.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Build vLLM-visible device contexts and identity providers."""
++
++from __future__ import annotations
++
++import os
++from pathlib import Path
++from typing import Any
++
++from vllm.plugins.kpaffinity.core.errors import AffinityDiscoveryError
++from vllm.plugins.kpaffinity.core.models import DeviceContext
++from vllm.plugins.kpaffinity.providers import (
++    IluvatarRuntimeProvider,
++    ProviderRegistry,
++    VllmPlatformProvider,
++)
++
++VLLM_PROVIDER_NAMES = frozenset(
++    {
++        IluvatarRuntimeProvider.name,
++        VllmPlatformProvider.name,
++    }
++)
++
++
++def vllm_device_count(platform: Any) -> int:
++    """Read and validate the framework-visible accelerator count."""
++    method = getattr(platform, "device_count", None)
++    if not callable(method):
++        raise AffinityDiscoveryError(
++            "vLLM platform does not expose device_count",
++            code="PROVIDER_UNAVAILABLE",
++        )
++    try:
++        count = method()
++    except (NotImplementedError, RuntimeError, OSError, ValueError) as exc:
++        raise AffinityDiscoveryError(
++            f"vLLM platform device count query failed: {exc}",
++            code="PROVIDER_UNAVAILABLE",
++        ) from exc
++    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
++        raise AffinityDiscoveryError(
++            f"vLLM platform returned invalid device count {count!r}",
++            code="DEVICE_COUNT_INVALID",
++        )
++    return count
++
++
++def create_vllm_provider_registry(
++    platform: Any,
++    *,
++    requested_provider: str | None = None,
++    sysfs_root: Path | str = Path("/sys"),
++) -> ProviderRegistry:
++    """Build identity providers, preferring direct platform BDF support."""
++    registry = ProviderRegistry()
++    if requested_provider == IluvatarRuntimeProvider.name:
++        provider = _iluvatar_provider(platform)
++    elif requested_provider == VllmPlatformProvider.name:
++        provider = VllmPlatformProvider(platform)
++    elif requested_provider not in {None, "auto"}:
++        raise AffinityDiscoveryError(
++            f"provider {requested_provider!r} is not registered for vLLM",
++            code="PROVIDER_NOT_FOUND",
++        )
++    else:
++        platform_provider = VllmPlatformProvider(platform)
++        if _has_direct_bdf(platform, platform_provider):
++            provider = platform_provider
++        else:
++            provider = _iluvatar_provider(platform)
++    registry.register(provider)
++    return registry
++
++
++def _iluvatar_provider(platform: Any) -> IluvatarRuntimeProvider:
++    return IluvatarRuntimeProvider(
++        platform,
++        ixsmi=os.environ.get("KPAFFINITY_IXSMI", "ixsmi"),
++    )
++
++
++def _has_direct_bdf(platform: Any, provider: VllmPlatformProvider) -> bool:
++    try:
++        contexts = build_vllm_device_contexts(platform)
++    except AffinityDiscoveryError:
++        return False
++    return bool(provider.probe(contexts).supported)
++
++
++def build_vllm_device_contexts(
++    platform: Any,
++    *,
++    process_kind: str = "worker",
++    local_rank: int | None = None,
++    dp_local_rank: int | None = None,
++    allowed_cpus: frozenset[int] | set[int] | None = None,
++) -> tuple[DeviceContext, ...]:
++    """Build one ordered context for every framework-visible device."""
++    count = vllm_device_count(platform)
++    if allowed_cpus is not None:
++        effective_allowed = frozenset(allowed_cpus)
++    else:
++        try:
++            effective_allowed = frozenset(os.sched_getaffinity(0))
++        except (AttributeError, OSError):
++            effective_allowed = frozenset()
++    return tuple(
++        DeviceContext(
++            framework="vllm",
++            logical_device_id=device_id,
++            process_kind=process_kind,
++            local_rank=local_rank,
++            dp_local_rank=dp_local_rank,
++            allowed_cpus=effective_allowed,
++        )
++        for device_id in range(count)
++    )
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_lifecycle.py b/vllm/plugins/kpaffinity/adapters/vllm_lifecycle.py
+new file mode 100644
+index 0000000..574dbc0
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_lifecycle.py
+@@ -0,0 +1,295 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""vLLM subprocess lifecycle and affinity decision orchestration."""
++
++from __future__ import annotations
++
++import logging
++import os
++import sys
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager
++from dataclasses import dataclass
++from typing import Any
++
++from vllm.plugins.kpaffinity.adapters.vllm_commit import TRANSACTION_MARKER
++from vllm.plugins.kpaffinity.config import PluginMode
++from vllm.plugins.kpaffinity.core.errors import (
++    AffinityDiscoveryError,
++    AffinityIntegrationError,
++)
++
++DEFAULT_PARAMETER_NAMES = (
++    "vllm_config",
++    "local_rank",
++    "dp_local_rank",
++    "process_kind",
++)
++
++
++def should_resolve(parallel_config: Any, process_kind: str) -> bool:
++    if parallel_config is None or not getattr(parallel_config, "numa_bind", False):
++        return False
++    if getattr(parallel_config, "numa_bind_nodes", None) is not None:
++        return False
++    return process_kind in {"worker", "EngineCore"}
++
++
++def strict_failure(error: AffinityDiscoveryError) -> AffinityIntegrationError:
++    return AffinityIntegrationError(
++        f"strict vLLM affinity discovery failed [{error.code}]: {error}",
++        code=error.code,
++    )
++
++
++@dataclass(frozen=True)
++class VllmCall:
++    """Arguments and process metadata for one configure_subprocess call."""
++
++    args: tuple[Any, ...]
++    kwargs: dict[str, Any]
++    parallel_config: Any
++    process_kind: str
++    local_rank: int | None
++    dp_local_rank: int | None
++
++    @classmethod
++    def from_invocation(
++        cls,
++        args: tuple[Any, ...],
++        kwargs: dict[str, Any],
++        parameter_names: tuple[str, ...] = DEFAULT_PARAMETER_NAMES,
++    ) -> VllmCall:
++        bound = dict(zip(parameter_names, args))
++        bound.update(kwargs)
++        vllm_config = bound.get("vllm_config")
++        return cls(
++            args=args,
++            kwargs=kwargs,
++            parallel_config=getattr(vllm_config, "parallel_config", None),
++            local_rank=bound.get("local_rank"),
++            dp_local_rank=bound.get("dp_local_rank"),
++            process_kind=bound.get("process_kind", "worker"),
++        )
++
++    @property
++    def numa_bind(self) -> Any:
++        return getattr(self.parallel_config, "numa_bind", "unknown")
++
++
++@contextmanager
++def automatic_affinity_context(
++    *,
++    current: Any,
++    numa_utils: Any,
++    mode: PluginMode,
++    force_generic: bool,
++    requested_provider: str | None,
++    call: VllmCall,
++    platform_factory: Callable[[], Any],
++    resolver: Callable[..., Any],
++    visibility_validator: Callable[..., None],
++    commit_nodes: Callable[..., Any],
++    logger: logging.Logger,
++) -> Iterator[None]:
++    """Resolve, commit, and delegate one automatic-affinity subprocess call."""
++    platform = platform_factory()
++    resolution: Any | None = None
++    commit: Any | None = None
++    fallback_to_current: bool | None = None
++    try:
++        resolution = resolver(
++            numa_utils,
++            platform,
++            force_generic=force_generic,
++            requested_provider=requested_provider,
++            process_kind=call.process_kind,
++            local_rank=call.local_rank,
++            dp_local_rank=call.dp_local_rank,
++        )
++        visibility_validator(
++            resolution,
++            platform,
++            process_kind=call.process_kind,
++            local_rank=call.local_rank,
++            dp_local_rank=call.dp_local_rank,
++        )
++        if resolution.source != "native":
++            commit = commit_nodes(call.parallel_config, list(resolution.nodes))
++    except AffinityDiscoveryError as exc:
++        if force_generic or mode is PluginMode.STRICT:
++            logger.error(
++                "[kpaffinity] decision=fail source=generic "
++                "generic_attempted=true fallback=none code=%s "
++                "process_kind=%s local_rank=%s: %s",
++                exc.code,
++                call.process_kind,
++                call.local_rank,
++                exc,
++            )
++            raise strict_failure(exc) from exc
++        fallback_to_current = (
++            getattr(call.parallel_config, "numa_bind_cpus", None) is not None
++        )
++        if fallback_to_current:
++            logger.warning(
++                "[kpaffinity] decision=fallback source=generic "
++                "generic_attempted=true fallback=framework_cpu code=%s: %s",
++                exc.code,
++                exc,
++            )
++        else:
++            logger.warning(
++                "[kpaffinity] decision=skip source=generic "
++                "generic_attempted=true fallback=none code=%s: %s; "
++                "launching without additional binding",
++                exc.code,
++                exc,
++            )
++
++    # Yield exactly once, outside the discovery try block, so an exception from
++    # the delegated context cannot be mistaken for a discovery failure.
++    if fallback_to_current is not None:
++        if fallback_to_current:
++            with current(*call.args, **call.kwargs):
++                yield
++        else:
++            yield
++        return
++
++    if resolution.source == "native":
++        logger.warning(
++            "[kpaffinity] decision=delegate source=native "
++            "generic_attempted=false process_kind=%s local_rank=%s nodes=%s",
++            call.process_kind,
++            call.local_rank,
++            list(resolution.nodes),
++        )
++        with current(*call.args, **call.kwargs):
++            yield
++        return
++
++    logger.warning(
++        "[kpaffinity] selected NUMA nodes=%s source=%s%s",
++        list(resolution.nodes),
++        resolution.source,
++        "; native GPU NUMA query bypassed" if force_generic else "",
++    )
++    try:
++        manager = current(*call.args, **call.kwargs)
++        manager.__enter__()
++    except BaseException:
++        commit.rollback()
++        raise
++
++    logger.warning(
++        "[kpaffinity] decision=commit source=generic "
++        "generic_attempted=true process_kind=%s local_rank=%s nodes=%s",
++        call.process_kind,
++        call.local_rank,
++        list(resolution.nodes),
++    )
++
++    try:
++        yield
++    except BaseException:
++        if not manager.__exit__(*sys.exc_info()):
++            raise
++    else:
++        manager.__exit__(None, None, None)
++
++
++@dataclass(frozen=True)
++class VllmAffinityAdapter:
++    """Run vLLM subprocess calls through the affinity decision pipeline."""
++
++    current: Any
++    numa_utils: Any
++    mode: PluginMode
++    force_generic: bool
++    requested_provider: str | None
++    detected_version: str
++    platform_factory: Callable[[], Any]
++    resolver: Callable[..., Any]
++    visibility_validator: Callable[..., None]
++    commit_nodes: Callable[..., Any]
++    inherited_validator: Callable[..., None]
++    release_transaction: Callable[[Any], None]
++    logger: logging.Logger
++    parameter_names: tuple[str, ...] = DEFAULT_PARAMETER_NAMES
++
++    @contextmanager
++    def configure_subprocess(self, *args: Any, **kwargs: Any) -> Iterator[None]:
++        call = VllmCall.from_invocation(args, kwargs, self.parameter_names)
++        self.logger.warning(
++            "[kpaffinity] pid=%s vllm=%s process_kind=%s local_rank=%s "
++            "dp_local_rank=%s numa_bind=%s",
++            os.getpid(),
++            self.detected_version,
++            call.process_kind,
++            call.local_rank,
++            call.dp_local_rank,
++            call.numa_bind,
++        )
++
++        if getattr(call.parallel_config, TRANSACTION_MARKER, None) is not None:
++            try:
++                self.inherited_validator(
++                    call.parallel_config,
++                    local_rank=call.local_rank,
++                    dp_local_rank=call.dp_local_rank,
++                    process_kind=call.process_kind,
++                )
++            except AffinityDiscoveryError as exc:
++                if self.mode is PluginMode.STRICT:
++                    raise strict_failure(exc) from exc
++                self.logger.warning(
++                    "[kpaffinity] inherited transaction released code=%s: %s",
++                    exc.code,
++                    exc,
++                )
++                self.release_transaction(call.parallel_config)
++            else:
++                self.logger.warning(
++                    "[kpaffinity] decision=delegate source=generic "
++                    "generic_attempted=false transaction=reused process_kind=%s "
++                    "local_rank=%s nodes=%s",
++                    call.process_kind,
++                    call.local_rank,
++                    getattr(call.parallel_config, "numa_bind_nodes", None),
++                )
++            with self.current(*args, **kwargs):
++                yield
++            return
++
++        if (
++            call.numa_bind
++            and getattr(call.parallel_config, "numa_bind_nodes", None) is not None
++        ):
++            self.logger.warning(
++                "[kpaffinity] decision=delegate source=explicit "
++                "generic_attempted=false process_kind=%s local_rank=%s nodes=%s",
++                call.process_kind,
++                call.local_rank,
++                call.parallel_config.numa_bind_nodes,
++            )
++
++        if should_resolve(call.parallel_config, call.process_kind):
++            with automatic_affinity_context(
++                current=self.current,
++                numa_utils=self.numa_utils,
++                mode=self.mode,
++                force_generic=self.force_generic,
++                requested_provider=self.requested_provider,
++                call=call,
++                platform_factory=self.platform_factory,
++                resolver=self.resolver,
++                visibility_validator=self.visibility_validator,
++                commit_nodes=self.commit_nodes,
++                logger=self.logger,
++            ):
++                yield
++            return
++
++        with self.current(*args, **kwargs):
++            yield
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_native.py b/vllm/plugins/kpaffinity/adapters/vllm_native.py
+new file mode 100644
+index 0000000..9480e7f
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_native.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Validation of vLLM's native NUMA discovery result."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from vllm.plugins.kpaffinity.adapters.vllm_devices import vllm_device_count
++from vllm.plugins.kpaffinity.core.errors import AffinityDiscoveryError
++from vllm.plugins.kpaffinity.core.models import NativeOutcome, NativeStatus
++
++
++def classify_vllm_native_result(numa_utils: Any, platform: Any) -> NativeOutcome:
++    """Classify the native query without converting errors into fallback."""
++    query = getattr(numa_utils, "get_auto_numa_nodes", None)
++    if not callable(query):
++        return NativeOutcome(
++            status=NativeStatus.FALLBACK_ALLOWED,
++            failure_code="NATIVE_QUERY_UNAVAILABLE",
++        )
++    try:
++        raw_nodes = query()
++    except Exception as exc:
++        return NativeOutcome(
++            status=NativeStatus.ERROR,
++            failure_code="NATIVE_QUERY_FAILED",
++            original_error=exc,
++        )
++    if raw_nodes is None or raw_nodes == []:
++        return NativeOutcome(
++            status=NativeStatus.FALLBACK_ALLOWED,
++            failure_code="NATIVE_QUERY_UNAVAILABLE",
++        )
++    if not isinstance(raw_nodes, list):
++        return NativeOutcome(
++            status=NativeStatus.INVALID,
++            failure_code="NATIVE_RESULT_INVALID",
++        )
++    try:
++        count = vllm_device_count(platform)
++    except AffinityDiscoveryError as exc:
++        return NativeOutcome(
++            status=NativeStatus.ERROR,
++            failure_code=exc.code,
++            original_error=exc,
++        )
++    if len(raw_nodes) != count:
++        return NativeOutcome(
++            status=NativeStatus.INVALID,
++            failure_code="DEVICE_COUNT_MISMATCH",
++        )
++    if any(
++        not isinstance(node, int) or isinstance(node, bool) or node < 0
++        for node in raw_nodes
++    ):
++        return NativeOutcome(
++            status=NativeStatus.INVALID,
++            failure_code="NATIVE_RESULT_INVALID",
++        )
++    return NativeOutcome(
++        status=NativeStatus.VALID,
++        nodes=tuple(raw_nodes),
++    )
+diff --git a/vllm/plugins/kpaffinity/adapters/vllm_resolution.py b/vllm/plugins/kpaffinity/adapters/vllm_resolution.py
+new file mode 100644
+index 0000000..ae1fcaf
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/adapters/vllm_resolution.py
+@@ -0,0 +1,288 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Resolve vLLM native or generic NUMA affinity candidates."""
++
++from __future__ import annotations
++
++import logging
++import shutil
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from vllm.plugins.kpaffinity.adapters.vllm_devices import (
++    build_vllm_device_contexts,
++    create_vllm_provider_registry,
++)
++from vllm.plugins.kpaffinity.adapters.vllm_native import (
++    classify_vllm_native_result,
++)
++from vllm.plugins.kpaffinity.core.errors import (
++    AffinityDiscoveryError,
++    NativeContractError,
++)
++from vllm.plugins.kpaffinity.core.models import BatchAffinityResult, NativeStatus
++from vllm.plugins.kpaffinity.policy import GenericAffinityProvider
++from vllm.plugins.kpaffinity.providers import ProviderRegistry
++
++logger = logging.getLogger(__name__)
++
++
++@dataclass(frozen=True)
++class AutomaticAffinityResolution:
++    """Complete NUMA result produced before vLLM configuration is changed."""
++
++    nodes: tuple[int, ...]
++    source: str
++    visibility_fingerprint: str | None
++    registry: Any | None
++    requested_provider: str | None = None
++
++
++def _nodes_from_generic_batch(batch: Any) -> list[int]:
++    nodes: list[int] = []
++    for resolution in batch.ordered_results:
++        node = resolution.affinity.numa_node
++        if node is None:
++            raise AffinityDiscoveryError(
++                "generic NUMA resolution produced a result without a node",
++                code="NUMA_UNKNOWN",
++            )
++        nodes.append(node)
++    return nodes
++
++
++def check_vllm_generic_eligibility(
++    numa_utils: Any,
++    *,
++    sysfs_root: Path | str = Path("/sys"),
++) -> None:
++    """Check framework execution prerequisites before candidate generation."""
++    node_root = Path(sysfs_root) / "devices/system/node"
++    nodes = tuple(path for path in node_root.glob("node[0-9]*") if path.is_dir())
++    if len(nodes) < 2:
++        raise AffinityDiscoveryError(
++            "automatic NUMA binding requires more than one NUMA node",
++            code="NUMA_NOT_AVAILABLE",
++        )
++    can_set_mempolicy = getattr(numa_utils, "_can_set_mempolicy", None)
++    if not callable(can_set_mempolicy) or not can_set_mempolicy():
++        raise AffinityDiscoveryError(
++            "NUMA memory policy is unavailable in the current process",
++            code="MEMPOLICY_UNAVAILABLE",
++        )
++    if shutil.which("numactl") is None:
++        raise AffinityDiscoveryError(
++            "numactl is not available on PATH",
++            code="BIND_EXECUTOR_MISSING",
++        )
++
++
++def resolve_vllm_visibility_fingerprint(
++    platform: Any,
++    *,
++    registry: ProviderRegistry | None = None,
++    requested_provider: str | None = None,
++    process_kind: str = "worker",
++    local_rank: int | None = None,
++    dp_local_rank: int | None = None,
++    allowed_cpus: frozenset[int] | set[int] | None = None,
++    include_topology: bool = False,
++    sysfs_root: Path | str = Path("/sys"),
++) -> str:
++    """Capture the ordered visibility, optionally including Linux evidence."""
++    # Mapping-only mode is useful for framework identity checks. Commit paths
++    # request the full topology fingerprint through the same resolver.
++    contexts = build_vllm_device_contexts(
++        platform,
++        process_kind=process_kind,
++        local_rank=local_rank,
++        dp_local_rank=dp_local_rank,
++        allowed_cpus=allowed_cpus,
++    )
++    active_registry = registry or create_vllm_provider_registry(
++        platform,
++        requested_provider=requested_provider,
++        sysfs_root=sysfs_root,
++    )
++    mapper = active_registry.select(contexts, requested=requested_provider)
++    resolver = GenericAffinityProvider(
++        mapper,
++        sysfs_root=sysfs_root,
++        allowed_cpus=allowed_cpus,
++    )
++    if not include_topology:
++        _, fingerprint = resolver.mapping_snapshot(contexts)
++        return fingerprint
++    batch = resolver.resolve_all(contexts)
++    if not batch.committable or batch.visibility_fingerprint is None:
++        summary = "; ".join(batch.failure_summary) or "snapshot is not committable"
++        raise AffinityDiscoveryError(
++            f"cannot revalidate vLLM affinity snapshot: {summary}",
++            code="SNAPSHOT_CHANGED",
++        )
++    return batch.visibility_fingerprint
++
++
++def resolve_vllm_generic_affinity(
++    platform: Any,
++    *,
++    sysfs_root: Path | str = Path("/sys"),
++    allowed_cpus: frozenset[int] | set[int] | None = None,
++    registry: ProviderRegistry | None = None,
++    requested_provider: str | None = None,
++    process_kind: str = "worker",
++    local_rank: int | None = None,
++    dp_local_rank: int | None = None,
++) -> BatchAffinityResult:
++    """Resolve every vLLM-visible device through BDF and Linux sysfs."""
++    # Build contexts, select one complete Provider mapping, and run the shared
++    # batch resolver. No framework configuration is mutated in this function.
++    contexts = build_vllm_device_contexts(
++        platform,
++        process_kind=process_kind,
++        local_rank=local_rank,
++        dp_local_rank=dp_local_rank,
++        allowed_cpus=allowed_cpus,
++    )
++    active_registry = registry or create_vllm_provider_registry(
++        platform,
++        requested_provider=requested_provider,
++        sysfs_root=sysfs_root,
++    )
++    batch = GenericAffinityProvider(
++        registry=active_registry,
++        requested_provider=requested_provider,
++        sysfs_root=sysfs_root,
++        allowed_cpus=allowed_cpus,
++    ).resolve_all(contexts)
++    return batch
++
++
++def resolve_generic_nodes(
++    numa_utils: Any,
++    platform: Any,
++    registry: Any,
++    *,
++    requested_provider: str | None,
++    process_kind: str,
++    local_rank: int | None,
++    dp_local_rank: int | None,
++    sysfs_root: Path | str = Path("/sys"),
++) -> AutomaticAffinityResolution:
++    """Resolve a complete generic NUMA result through the provider pipeline."""
++    check_vllm_generic_eligibility(numa_utils, sysfs_root=sysfs_root)
++
++    # Resolve every visible device as one batch so a partial result cannot be used.
++    batch = resolve_vllm_generic_affinity(
++        platform,
++        registry=registry,
++        requested_provider=requested_provider,
++        process_kind=process_kind,
++        local_rank=local_rank,
++        dp_local_rank=dp_local_rank,
++        sysfs_root=sysfs_root,
++    )
++    if not batch.committable:
++        summary = "; ".join(batch.failure_summary) or "incomplete topology result"
++        raise AffinityDiscoveryError(
++            f"generic vLLM affinity resolution is not committable: {summary}",
++            code=batch.status.value.upper(),
++        )
++    if batch.visibility_fingerprint is None:
++        raise AffinityDiscoveryError(
++            "generic NUMA resolution did not produce a visibility fingerprint",
++            code="VISIBILITY_UNAVAILABLE",
++        )
++    return AutomaticAffinityResolution(
++        nodes=tuple(_nodes_from_generic_batch(batch)),
++        source="generic",
++        visibility_fingerprint=batch.visibility_fingerprint,
++        registry=registry,
++        requested_provider=requested_provider,
++    )
++
++
++def resolve_automatic_nodes(
++    numa_utils: Any,
++    platform: Any,
++    *,
++    force_generic: bool,
++    requested_provider: str | None = None,
++    process_kind: str = "worker",
++    local_rank: int | None = None,
++    dp_local_rank: int | None = None,
++    sysfs_root: Path | str = Path("/sys"),
++) -> AutomaticAffinityResolution:
++    """Select native NUMA results or resolve a complete generic candidate."""
++    if not force_generic:
++        # Classify the native result before deciding whether fallback is legal.
++        outcome = classify_vllm_native_result(numa_utils, platform)
++        if outcome.status is NativeStatus.ERROR:
++            assert outcome.original_error is not None
++            raise outcome.original_error
++        if outcome.status is NativeStatus.INVALID:
++            raise NativeContractError(
++                "vLLM native NUMA result violates its return contract: "
++                + (outcome.failure_code or "NATIVE_RESULT_INVALID"),
++                code=outcome.failure_code or "NATIVE_RESULT_INVALID",
++            )
++        if outcome.status is NativeStatus.VALID:
++            return AutomaticAffinityResolution(
++                nodes=tuple(outcome.nodes),
++                source="native",
++                visibility_fingerprint=None,
++                registry=None,
++                requested_provider=requested_provider,
++            )
++        logger.warning(
++            "[kpaffinity] native NUMA result unavailable code=%s; "
++            "trying generic Linux topology",
++            outcome.failure_code,
++        )
++
++    # Native discovery was unavailable or explicitly bypassed; only now build
++    # the provider registry and inspect device identity.
++    registry = create_vllm_provider_registry(
++        platform,
++        requested_provider=requested_provider,
++        sysfs_root=sysfs_root,
++    )
++    return resolve_generic_nodes(
++        numa_utils,
++        platform,
++        registry,
++        requested_provider=requested_provider,
++        process_kind=process_kind,
++        local_rank=local_rank,
++        dp_local_rank=dp_local_rank,
++        sysfs_root=sysfs_root,
++    )
++
++
++def revalidate_visibility(
++    resolution: AutomaticAffinityResolution,
++    platform: Any,
++    *,
++    process_kind: str,
++    local_rank: int | None,
++    dp_local_rank: int | None,
++) -> None:
++    """Ensure device identity and topology stayed stable before commit."""
++    if resolution.visibility_fingerprint is None:
++        return
++
++    current = resolve_vllm_visibility_fingerprint(
++        platform,
++        registry=resolution.registry,
++        requested_provider=resolution.requested_provider,
++        process_kind=process_kind,
++        local_rank=local_rank,
++        dp_local_rank=dp_local_rank,
++        include_topology=True,
++    )
++    if current != resolution.visibility_fingerprint:
++        raise AffinityDiscoveryError(
++            "vLLM device visibility changed between resolution and commit",
++            code="VISIBILITY_CHANGED",
++        )
+diff --git a/vllm/plugins/kpaffinity/policy/__init__.py b/vllm/plugins/kpaffinity/policy/__init__.py
+new file mode 100644
+index 0000000..04bbec4
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/policy/__init__.py
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Policies that turn device mappings into commit-ready results."""
++
++from vllm.plugins.kpaffinity.policy.batch import GenericAffinityProvider
++
++__all__ = ["GenericAffinityProvider"]
+diff --git a/vllm/plugins/kpaffinity/policy/batch.py b/vllm/plugins/kpaffinity/policy/batch.py
+new file mode 100644
+index 0000000..1f9ae24
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/policy/batch.py
+@@ -0,0 +1,252 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""All-or-nothing batch resolution on top of the Linux topology analyzer."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import replace
++from pathlib import Path
++from typing import Any
++
++from vllm.plugins.kpaffinity.core.errors import (
++    AffinityDiscoveryError,
++    DeviceMappingError,
++    PluginContractError,
++    ProviderSelectionError,
++)
++from vllm.plugins.kpaffinity.core.identity import (
++    affinity_fingerprint,
++    mapping_fingerprint,
++)
++from vllm.plugins.kpaffinity.core.models import (
++    BatchAffinityResult,
++    BatchStatus,
++    DeviceContext,
++    DeviceMapping,
++    DeviceResolution,
++)
++from vllm.plugins.kpaffinity.providers.base import DeviceMapper
++from vllm.plugins.kpaffinity.topology.analyzer import analyze_bdf, normalize_bdf
++
++_PROVIDER_FAILURE_STATUS = {
++    "PROVIDER_NOT_FOUND": BatchStatus.UNSUPPORTED_PROVIDER,
++    "PROVIDER_PROBE_FAILED": BatchStatus.PROVIDER_PROBE_FAILED,
++}
++
++
++def _failed_batch(
++    count: int,
++    status: BatchStatus,
++    summary: str,
++) -> BatchAffinityResult:
++    return BatchAffinityResult(
++        ordered_results=(),
++        expected_device_count=count,
++        visibility_fingerprint=None,
++        committable=False,
++        status=status,
++        failure_summary=(summary,),
++    )
++
++
++class GenericAffinityProvider:
++    """Resolve an ordered device batch without executing any binding."""
++
++    def __init__(
++        self,
++        mapper: DeviceMapper | None = None,
++        *,
++        registry: Any | None = None,
++        requested_provider: str | None = None,
++        sysfs_root: Path | str = Path("/sys"),
++        allowed_cpus: frozenset[int] | set[int] | None = None,
++    ) -> None:
++        if mapper is None and registry is None:
++            raise PluginContractError(
++                "generic affinity provider requires a mapper or registry",
++                code="MAPPER_UNAVAILABLE",
++            )
++        if mapper is not None and registry is not None:
++            raise PluginContractError(
++                "generic affinity provider accepts either mapper or registry",
++                code="MAPPER_AMBIGUOUS",
++            )
++        self.mapper = mapper
++        self.registry = registry
++        self.requested_provider = requested_provider
++        self.sysfs_root = Path(sysfs_root)
++        self.allowed_cpus = allowed_cpus
++
++    def resolve_all(self, contexts: Sequence[DeviceContext]) -> BatchAffinityResult:
++        ordered_contexts = tuple(contexts)
++        if not ordered_contexts:
++            raise PluginContractError(
++                "generic affinity resolution requires a non-empty device batch",
++                code="EMPTY_DEVICE_BATCH",
++            )
++        try:
++            mapper = self.mapper
++            if mapper is None:
++                try:
++                    mapper = self.registry.select(
++                        ordered_contexts, requested=self.requested_provider
++                    )
++                except ProviderSelectionError as exc:
++                    return _failed_batch(
++                        len(ordered_contexts),
++                        _PROVIDER_FAILURE_STATUS.get(
++                            exc.code, BatchStatus.PROVIDER_PROBE_FAILED
++                        ),
++                        f"{exc.code}: {exc}",
++                    )
++            # Obtain and validate one ordered mapping before touching sysfs.
++            mappings, mapping_digest = self.mapping_snapshot(
++                ordered_contexts, mapper=mapper
++            )
++        except AffinityDiscoveryError as exc:
++            return _failed_batch(
++                len(ordered_contexts),
++                BatchStatus.MAPPING_FAILED,
++                f"{exc.code}: {exc}",
++            )
++
++        result_fingerprint = mapping_digest
++
++        resolutions: list[DeviceResolution] = []
++        failures: list[str] = []
++        failure_statuses: list[BatchStatus] = []
++
++        # Analyze each mapped BDF, but commit nothing until every device succeeds.
++        for context, mapping in zip(ordered_contexts, mappings, strict=True):
++            try:
++                affinity = analyze_bdf(
++                    mapping.pci_bdf,
++                    sysfs_root=self.sysfs_root,
++                    allowed_cpus=self.allowed_cpus,
++                    mapping_source=mapping.source,
++                )
++            except (AffinityDiscoveryError, OSError) as exc:
++                # Environment failures are a normal batch failure, not a
++                # violation of the analyzer's result contract.
++                failures.append(
++                    f"logical device {context.logical_device_id}: "
++                    f"{getattr(exc, 'code', 'TOPOLOGY_FAILED')}: {exc}"
++                )
++                failure_statuses.append(BatchStatus.TOPOLOGY_FAILED)
++                continue
++            resolutions.append(
++                DeviceResolution(context=context, mapping=mapping, affinity=affinity)
++            )
++            if not affinity.bindable:
++                failures.append(
++                    f"logical device {context.logical_device_id}: "
++                    f"{affinity.failure_code or 'TOPOLOGY_FAILED'}: "
++                    f"topology result is {affinity.status.value}"
++                )
++                failure_statuses.append(
++                    BatchStatus.CPUSET_FAILED
++                    if affinity.failure_code == "CPUSET_INVALID"
++                    else BatchStatus.TOPOLOGY_FAILED
++                )
++
++        # A single failed or incomplete device invalidates the entire batch.
++        committable = len(resolutions) == len(ordered_contexts) and not failures
++        if committable:
++            status = BatchStatus.COMMITTABLE
++            result_fingerprint = affinity_fingerprint(resolutions)
++        elif failure_statuses and all(
++            item is BatchStatus.CPUSET_FAILED for item in failure_statuses
++        ):
++            status = BatchStatus.CPUSET_FAILED
++        else:
++            status = BatchStatus.TOPOLOGY_FAILED
++        return BatchAffinityResult(
++            ordered_results=tuple(resolutions),
++            expected_device_count=len(ordered_contexts),
++            visibility_fingerprint=result_fingerprint,
++            committable=committable,
++            status=status,
++            failure_summary=tuple(failures),
++        )
++
++    def mapping_snapshot(
++        self,
++        contexts: Sequence[DeviceContext],
++        *,
++        mapper: DeviceMapper | None = None,
++    ) -> tuple[tuple[DeviceMapping, ...], str]:
++        """Capture and validate one ordered provider visibility snapshot."""
++        # Canonicalize and validate the provider output before generating its digest.
++        ordered_contexts = tuple(contexts)
++        active_mapper = mapper or self.mapper
++        if active_mapper is None:
++            raise PluginContractError(
++                "mapping snapshot requires a selected mapper",
++                code="MAPPER_UNAVAILABLE",
++            )
++        try:
++            raw_mappings = active_mapper.map_all(ordered_contexts)
++            mappings = tuple(
++                self._canonicalize_mapping(mapping) for mapping in raw_mappings
++            )
++        except (AffinityDiscoveryError, PluginContractError):
++            raise
++        except Exception as exc:
++            raise PluginContractError(
++                "provider map_all violated its contract",
++                code="PROVIDER_CONTRACT_VIOLATION",
++            ) from exc
++        self._validate_mappings(ordered_contexts, mappings, mapper=active_mapper)
++        return mappings, mapping_fingerprint(mappings)
++
++    @staticmethod
++    def _canonicalize_mapping(mapping: DeviceMapping) -> DeviceMapping:
++        if not isinstance(mapping, DeviceMapping):
++            raise PluginContractError(
++                "provider returned a non-DeviceMapping value",
++                code="PROVIDER_CONTRACT_VIOLATION",
++            )
++        try:
++            bdf = normalize_bdf(mapping.pci_bdf)
++        except (TypeError, ValueError) as exc:
++            raise DeviceMappingError(
++                f"provider returned an invalid BDF: {mapping.pci_bdf!r}",
++                code="BDF_INVALID",
++            ) from exc
++        if bdf == mapping.pci_bdf:
++            return mapping
++        return replace(mapping, pci_bdf=bdf)
++
++    def _validate_mappings(
++        self,
++        contexts: Sequence[DeviceContext],
++        mappings: Sequence[DeviceMapping],
++        *,
++        mapper: DeviceMapper | None = None,
++    ) -> None:
++        if len(mappings) != len(contexts):
++            raise DeviceMappingError(
++                f"provider returned {len(mappings)} mappings "
++                f"for {len(contexts)} devices",
++                code="DEVICE_COUNT_MISMATCH",
++            )
++        expected_ids = tuple(context.logical_device_id for context in contexts)
++        actual_ids = tuple(mapping.logical_device_id for mapping in mappings)
++        if actual_ids != expected_ids:
++            raise DeviceMappingError(
++                f"provider returned device order {actual_ids}, expected {expected_ids}",
++                code="DEVICE_ORDER_MISMATCH",
++            )
++        bdfs = [mapping.pci_bdf for mapping in mappings]
++        active_mapper = mapper or self.mapper
++        if active_mapper is None:
++            raise PluginContractError(
++                "mapping validation requires a selected mapper",
++                code="MAPPER_UNAVAILABLE",
++            )
++        if not active_mapper.supports_shared_bdf and len(set(bdfs)) != len(bdfs):
++            raise DeviceMappingError(
++                "provider returned duplicate BDFs without shared-instance support",
++                code="DEVICE_MAPPING_CONFLICT",
++            )
+diff --git a/vllm/plugins/kpaffinity/vllm_plugin.py b/vllm/plugins/kpaffinity/vllm_plugin.py
+new file mode 100644
+index 0000000..f012840
+--- /dev/null
++++ b/vllm/plugins/kpaffinity/vllm_plugin.py
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""vLLM general-plugin entry point."""
++
++from __future__ import annotations
++
++from vllm.plugins.kpaffinity.config import PluginMode, load_plugin_mode
++
++
++def register() -> None:
++    """Load and install the vLLM framework adapter."""
++    mode = load_plugin_mode()
++    if mode is PluginMode.OFF:
++        return
++
++    from vllm.plugins.kpaffinity.adapters.vllm_adapter import install
++
++    install(mode=mode)
