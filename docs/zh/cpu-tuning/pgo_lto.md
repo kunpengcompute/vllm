@@ -61,9 +61,21 @@ CPython 默认测试集与 vLLM 实际推理场景的执行路径存在差异，
 
 构建方式：插桩编译、业务 Profile 采集、反馈优化编译。
 
-插桩版与反馈优化版使用独立的构建目录和安装目录，避免对象文件与构建配置相互污染。
+插桩版与反馈优化版使用独立的源码副本和安装目录，避免对象文件与构建配置相互污染。先准备两份源码副本：
+
+```bash
+cp -a /path/to/cpython-3.11.6 /path/to/cpython-3.11.6-instrumented
+cp -a /path/to/cpython-3.11.6 /path/to/cpython-3.11.6-optimized
+```
 
 ### 1. 插桩版 CPython
+
+进入插桩版源码目录并设置安装前缀：
+
+```bash
+cd /path/to/cpython-3.11.6-instrumented
+export INSTALL_PREFIX=/opt/cpython-pgo-instrumented
+```
 
 基础配置：
 
@@ -104,6 +116,8 @@ LDFLAGS_NODIST = -fprofile-generate -fprofile-update=atomic -v
 
 另外，为了实现运行期间的 Profile Reset/Dump，在 CPython 构建过程中增加独立的桥接对象 `gcov_bridge.o`，并将其加入 `libpython` 的 `LIBRARY_OBJS`。
 
+`gcov_bridge.c`、Makefile 中 `LIBRARY_OBJS` 的追加改动以及 Reset/Dump 桥接接口属于 CPython 定制构建的配套交付内容，不在本仓库内。构建前需从优化交付方取得 `gcov_bridge.c` 和 CPython 侧补丁：将 `gcov_bridge.c` 放入 CPython 源码根目录，并按补丁在 Makefile 中把 `gcov_bridge.o` 追加到 `LIBRARY_OBJS`。桥接接口的符号名与调用方式以交付包中的接口说明为准，供“Profile 采集”一节调用。
+
 桥接对象单独编译，不参与 PGO 和 LTO：
 
 ```bash
@@ -127,7 +141,12 @@ make -j$(nproc) altinstall
 
 ### 2. 业务反馈优化版 CPython
 
-基础配置与插桩版保持一致，使用独立的构建目录和安装目录：
+进入反馈优化版源码目录并设置独立的安装前缀；基础配置与插桩版保持一致：
+
+```bash
+cd /path/to/cpython-3.11.6-optimized
+export INSTALL_PREFIX=/opt/cpython-pgo-optimized
+```
 
 ```bash
 ./configure \
@@ -174,10 +193,10 @@ make -j$(nproc) altinstall
 
 最终版本不再包含插桩阶段的 `-fprofile-generate` 和 Reset/Dump 桥接对象。
 
-实际构建通过 `sysconfig` 中的 `PY_CFLAGS_NODIST` 和 `PY_LDFLAGS_NODIST` 检查 PGO、LTO 参数是否生效：
+实际构建通过构建目录中 `./python` 的 `sysconfig` 检查 `PY_CFLAGS_NODIST` 和 `PY_LDFLAGS_NODIST` 是否生效（不要使用系统 `python3`，否则读到的是系统解释器的配置）：
 
 ```bash
-python3 -c "import sysconfig; print(sysconfig.get_config_var('PY_CFLAGS_NODIST')); print(sysconfig.get_config_var('PY_LDFLAGS_NODIST'))"
+./python -c "import sysconfig; print(sysconfig.get_config_var('PY_CFLAGS_NODIST')); print(sysconfig.get_config_var('PY_LDFLAGS_NODIST'))"
 ```
 
 ## Profile 采集
@@ -191,8 +210,8 @@ python3 -c "import sysconfig; print(sysconfig.get_config_var('PY_CFLAGS_NODIST')
 采集环境：
 
 ```bash
-UMD_MAXCOMMANDBUFFERSIZE=65536
-PYTHONHASHSEED=0
+export UMD_MAXCOMMANDBUFFERSIZE=65536
+export PYTHONHASHSEED=0
 ```
 
 其中 UMD 参数设置在服务端环境，保证训练环境与后续性能测试环境一致。
@@ -224,7 +243,7 @@ grep libpython /proc/<PID>/maps | head
 - 默认 PGO + LTO：使用 CPython 默认测试负载生成 Profile。
 - 业务 PGO + LTO：使用实际 vLLM 推理负载生成 Profile。
 
-采用 LiteHost H 作为 HOST 侧主要评价指标，H = T - S。
+采用 LiteHost H 作为 HOST 侧主要评价指标，H = T - S：T 为完整 worker span 的 wall 时间，S 为其中已截获的同步 API 时间，H 为扣除同步等待后的 HOST 侧残差。该 H 与同目录 [Compact Greedy 与独立输出头小图](compact_greedy_token_graph.md) 中的 H+G 口径不同，数值不可直接比较。
 
 独立配对确认实验结果：
 
