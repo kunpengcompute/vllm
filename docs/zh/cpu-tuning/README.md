@@ -38,13 +38,19 @@ git apply         "$PATCH_DIR/0003-vllm_0.23.0-optimize-compact-greedy-head-grap
 
 转测需求见 [Issue #12](https://gitcode.com/boostkit/vllm/issues/12)。
 
-## CPython PGO + LTO
+## 构建与运行时优化
 
-除上述补丁外，CPython 解释器还可使用基于实际 vLLM 推理负载采集 Profile 的 PGO + LTO 优化构建。该优化在 CPython 编译阶段完成，不修改 vLLM 代码，也不需要运行时开关。适用基线、构建、Profile 采集与性能验证见 [CPython 特定工作负载 PGO + LTO](pgo_lto.md)。
+以下优化在构建或运行时阶段使能，不修改 vLLM 代码，也不需要 vLLM 补丁：
+
+| 优化 | 内容 | 文档 |
+| --- | --- | --- |
+| CPython PGO + LTO | 基于实际 vLLM 推理负载采集 Profile 的 CPython PGO + LTO 构建 | [CPython 特定工作负载 PGO + LTO](pgo_lto.md) |
+| mimalloc | 使用 mimalloc 替换 CPU 侧默认内存分配器 | [mimalloc 内存分配器调优](mimalloc.md) |
+| 代码段透明大页 | 将 libpython、libtorch 等共享库代码段迁移到匿名 2 MiB 大页映射 | [代码段透明大页（hugetext）](hugetext.md) |
 
 ## 修订记录
 
 | 日期 | 修订内容 |
 | --- | --- |
 | 2026-12-09 | 统一补丁索引与文档标题。 |
-| 2026-12-17 | 新增 CPython 特定工作负载 PGO + LTO 文档索引。 |
+| 2026-12-17 | 新增 CPython 特定工作负载 PGO + LTO、mimalloc 与代码段透明大页文档索引。 |
