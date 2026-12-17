@@ -38,8 +38,13 @@ git apply         "$PATCH_DIR/0003-vllm_0.23.0-optimize-compact-greedy-head-grap
 
 转测需求见 [Issue #12](https://gitcode.com/boostkit/vllm/issues/12)。
 
+## CPython PGO + LTO
+
+除上述补丁外，CPython 解释器还可使用基于实际 vLLM 推理负载采集 Profile 的 PGO + LTO 优化构建。该优化在 CPython 编译阶段完成，不修改 vLLM 代码，也不需要运行时开关。适用基线、构建、Profile 采集与性能验证见 [CPython 特定工作负载 PGO + LTO](pgo_lto.md)。
+
 ## 修订记录
 
 | 日期 | 修订内容 |
 | --- | --- |
 | 2026-12-09 | 统一补丁索引与文档标题。 |
+| 2026-12-17 | 新增 CPython 特定工作负载 PGO + LTO 文档索引。 |
