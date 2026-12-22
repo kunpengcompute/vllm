@@ -6,7 +6,7 @@
 
 ## 项目介绍
 
-vLLM 是面向鲲鹏920新型号处理器作为机头并搭载天数天垓150 GPU时进行的推理性能提升，采用了鲲鹏亲和性绑核、vLLM host 侧优化、ILU Attention 元数据主机侧快路径、Compact Greedy 与独立输出头小图、CPython 特定工作负载 PGO + LTO、mimalloc 内存分配器调优、代码段透明大页等手段。本项目针对社区版 vLLM 0.23.0 及天数 CoreX 5.0.0 vLLM 0.23 输出优化补丁与配套文档。
+vLLM-ops 是面向鲲鹏920新型号处理器作为机头并搭载天数天垓150 GPU的 vLLM 性能优化补丁与配套文档集合，采用了鲲鹏亲和性绑核、vLLM host 侧优化、ILU Attention 元数据主机侧快路径、Compact Greedy 与独立输出头小图、CPython 特定工作负载 PGO + LTO、mimalloc 内存分配器调优、代码段透明大页等手段。本项目针对社区版 vLLM 0.23.0 及天数 CoreX 5.0.0 vLLM 0.23 输出优化补丁与配套文档。
 
 ## 目录结构
 

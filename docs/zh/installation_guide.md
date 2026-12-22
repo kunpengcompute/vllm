@@ -64,7 +64,7 @@ cd boostkit-vllm
 
 ### 准备 vLLM 0.23.0 源码树
 
-社区版场景需要准备与补丁匹配的 vLLM 0.23.0 源码工作树，本文以 `/path/to/vllm-0.23.0` 为例。CoreX 5.0.0 分发版以已安装的 Python 包形式提供 vLLM 0.23.0+corex.5.0.0，不涉及上游源码树。
+社区版场景需要准备与补丁匹配的 vLLM 0.23.0 源码工作树，本文以 `/path/to/vllm-0.23.0` 为例。CoreX 5.0.0 分发版以已安装的 Python 包形式提供 vLLM 0.23.0+corex.5.0.0；使用 CoreX 分发版时仍需在 vLLM 0.23.0 源码树中应用补丁 0002 以生成 `adaptations/CoreX-5.0.0/` 适配目录，但不要用该源码树覆盖已安装的 vLLM 包。
 
 ### 补丁说明
 
@@ -131,13 +131,16 @@ adaptations/CoreX-5.0.0/
 └── tests/      CPU 回归测试
 ```
 
-以下步骤在 `adaptations/CoreX-5.0.0/` 目录下执行，使用实际运行 vLLM 的解释器。
+使用 CoreX 5.0.0 分发版时，适配目录来自上一步在 vLLM 0.23.0 源码树中应用补丁 0002；若目标环境只安装了 CoreX 分发版，可另取一份 vLLM 0.23.0 源码树仅应用补丁 0002 生成该目录，不要在分发版环境中执行 `pip install -e .` 覆盖已安装的 vLLM 包。
+
+以下步骤在 `adaptations/CoreX-5.0.0/` 目录下执行，使用实际运行 vLLM 的解释器，例如目标 venv 中的 `python3`。
 
 #### 构建并安装扩展
 
 ```bash
+PY=$(python3 -c 'import sys; print(sys.executable)')
 cd /path/to/vllm-0.23.0/adaptations/CoreX-5.0.0
-cmake -S native -B native/build -DPython_EXECUTABLE="$(command -v python)"
+cmake -S native -B native/build -DPython_EXECUTABLE="$PY"
 cmake --build native/build
 cmake --install native/build
 ```
@@ -149,7 +152,8 @@ cmake --install native/build
 补丁路径相对于 vLLM 包所在的 `site-packages` 目录：
 
 ```bash
-SP=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__))")
+PY=$(python3 -c 'import sys; print(sys.executable)')
+SP=$("$PY" -c "import os, vllm; print(os.path.dirname(vllm.__file__))")
 patch -p1 -d "$SP" < patches/0001-corex-host-opt-metadata-ilu.patch
 ```
 

@@ -38,7 +38,7 @@ numactl -H | head
    cd boostkit-vllm
    ```
 
-2. 准备与补丁匹配的 vLLM 0.23.0 源码工作树，本文以 `/path/to/vllm-0.23.0` 为例。CoreX 5.0.0 分发版以已安装的 Python 包形式提供 vLLM，可跳过本步骤。
+2. 准备与补丁匹配的 vLLM 0.23.0 源码工作树，本文以 `/path/to/vllm-0.23.0` 为例。社区版使用该源码树完成后续构建；CoreX 5.0.0 分发版以已安装的 Python 包形式提供 vLLM，仍需通过该源码树应用补丁 0002 以获取 `adaptations/CoreX-5.0.0/` 适配目录，但不要用该源码树覆盖已安装的 vLLM 包。
 
 3. 设置补丁目录变量，后续步骤均使用该变量。
 
@@ -67,31 +67,30 @@ numactl -H | head
    done
    ```
 
-   应用补丁 0002 后会生成 `adaptations/CoreX-5.0.0/` 目录。
+    应用补丁 0002 后会生成 `adaptations/CoreX-5.0.0/` 目录，社区版与 CoreX 5.0.0 分发版均通过该目录获取适配补丁与原生扩展源码。
 
-2. 安装已打补丁的 vLLM 源码树。
+2. 社区版源码树路径：安装已打补丁的 vLLM 源码树，并确认原生扩展可以导入。
 
    ```bash
+   cd /path/to/vllm-0.23.0
    python3 -m pip install --no-deps --no-build-isolation -e .
-   ```
-
-3. 确认原生扩展可以导入。
-
-   ```bash
    python3 -c "import vllm, vllm._host_opt_native; print(vllm.__version__)"
    ```
 
-4. 使用 CoreX 5.0.0 分发版时，在 `adaptations/CoreX-5.0.0/` 目录下构建并安装 ILU 元数据原生扩展，并应用适配补丁。
+3. CoreX 5.0.0 分发版路径：不重装 vLLM 源码树，使用实际运行 vLLM 的解释器在 `adaptations/CoreX-5.0.0/` 目录下构建并安装 ILU 元数据原生扩展，并向已安装的 vLLM 包应用适配补丁。
 
    ```bash
+   PY=$(python3 -c 'import sys; print(sys.executable)')
    cd /path/to/vllm-0.23.0/adaptations/CoreX-5.0.0
-   cmake -S native -B native/build -DPython_EXECUTABLE="$(command -v python)"
+   cmake -S native -B native/build -DPython_EXECUTABLE="$PY"
    cmake --build native/build
    cmake --install native/build
 
-   SP=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__))")
+   SP=$("$PY" -c "import os, vllm; print(os.path.dirname(vllm.__file__))")
    patch -p1 -d "$SP" < patches/0001-corex-host-opt-metadata-ilu.patch
    ```
+
+   其中 `PY` 为实际运行 vLLM 的解释器路径，例如目标 venv 中的 `python3`。
 
 ### 启动推理服务
 
@@ -118,9 +117,10 @@ numactl -H | head
      --numa-bind \
      --distributed-executor-backend mp \
      --compilation-config '{"compact_greedy":true,"sample_logits_cudagraph":true,"sample_logits_cudagraph_scope":"all_admitted"}' \
-     --host 127.0.0.1 --port 8000 \
-     --trust-remote-code
+     --host 127.0.0.1 --port 8000
    ```
+
+   若模型需要加载仓库中的自定义模型代码，再按需添加 `--trust-remote-code`；该选项会执行模型仓库中的代码，仅可用于可信模型。
 
 3. 确认服务可用。
 

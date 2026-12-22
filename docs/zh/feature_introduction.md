@@ -182,7 +182,7 @@ context-parallel world size 为 1 时，slot-mapping kernel 的本地性判断�
 | 全关 | 4.067 | 0.00% | 330.28 | 0.00% | 21.835 | 214.946 |
 | 仅开启 ILU 元数据 | 3.888 | −4.40% | 331.18 | +0.27% | 21.767 | 215.610 |
 
-以上为单对观测，吞吐和时延变化的重复性尚待验证。实卡 `verify` 结果为四个 rank 一致，`calls=1536 fast=1535 fallback=0`，请求全部完成（100/100）。CPU 测试覆盖 decode、prefill 和混合形状、int32/int64 镜像、Graph 选择标志、打包布局、溢出拒绝、镜像准入和开关配置。
+以上为单对观测，吞吐和时延变化的重复性尚待验证。实卡 `verify` 结果为四个 rank 一致、`fallback=0`，请求全部完成（100/100）；原始周期快照记录为 `calls=1536`、`fast=1535`、`fallback=0`，其中 `calls` 与 `fast` 的 1 次差异来自快照边界，未发生回退。CPU 测试覆盖 decode、prefill 和混合形状、int32/int64 镜像、Graph 选择标志、打包布局、溢出拒绝、镜像准入和开关配置。
 
 ## Compact Greedy 与独立输出头小图
 
