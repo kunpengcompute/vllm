@@ -22,16 +22,11 @@ vllm/
 ├── docs
 │   ├── LICENSE
 │   └── zh
-│       └── cpu-tuning
-│           ├── README.md
-│           ├── compact_greedy_token_graph.md
-│           ├── host_opt_design.md
-│           ├── host_opt_usage.md
-│           ├── hugetext.md
-│           ├── ilu_metadata.md
-│           ├── ilu_metadata_usage.md
-│           ├── mimalloc.md
-│           └── pgo_lto.md
+│       ├── menu.md
+│       ├── feature_introduction.md
+│       ├── release_notes.md
+│       ├── quick_start.md
+│       └── installation_guide.md
 ├── CC-BY
 ├── LICENSE
 └── README.md
@@ -41,10 +36,11 @@ vllm/
 
 | 资源名称 | 资源简介 |
 | --- | --- |
-| [vLLM 0.23.0 CoreX CPU 优化转测指南](./docs/zh/cpu-tuning/README.md) | 补丁索引、应用步骤、配置验证与各项优化文档入口。 |
-| [CPython 特定工作负载 PGO + LTO](./docs/zh/cpu-tuning/pgo_lto.md) | CPython 基于实际 vLLM 推理负载的 PGO + LTO 构建与验证。 |
-| [mimalloc 内存分配器调优](./docs/zh/cpu-tuning/mimalloc.md) | mimalloc 的构建、使能与验证。 |
-| [代码段透明大页（hugetext）](./docs/zh/cpu-tuning/hugetext.md) | 代码段透明大页的原理、使能与验证。 |
+| [vLLM 0.23.0 CoreX CPU 优化文档清单](./docs/zh/menu.md) | 特性介绍、版本说明书、快速入门、安装指南的统一入口。 |
+| [特性介绍](./docs/zh/feature_introduction.md) | 七项优化特性的基本概念、软件架构、规格、应用场景与原理描述。 |
+| [版本说明书](./docs/zh/release_notes.md) | 版本配套信息、兼容性说明、使用注意事项与特性变更信息。 |
+| [快速入门](./docs/zh/quick_start.md) | 补丁应用、服务启动与优化特性验证的快速操作指导。 |
+| [安装指南](./docs/zh/installation_guide.md) | 环境准备、补丁安装、组件构建、验证与卸载的完整操作指导。 |
 
 ## 贡献声明
 
