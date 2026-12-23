@@ -1,0 +1,2612 @@
+diff --git a/tests/ut/kvaf/__init__.py b/tests/ut/kvaf/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/tests/ut/kvaf/test_ddr_layout.py b/tests/ut/kvaf/test_ddr_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f5864732c6dd48a4a78fb0ea63768a4399435fb
+--- /dev/null
++++ b/tests/ut/kvaf/test_ddr_layout.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: Apache-2.0
++"""DDR allocation locality, fragmentation fallback and reservation ownership."""
++
++import importlib
++import unittest
++
++from . import test_adapter as helpers
++from . import test_prefill as fixture
++
++Pool = importlib.import_module(f"{helpers.PACKAGE.__name__}.state").DDRSlotPool
++
++
++class TestExtents(unittest.TestCase):
++    def test_layer_regions_and_decode_extension(self):
++        pool = Pool(120)
++        pool.partition({0: 1, 1: 1, None: 1})
++        self.assertEqual(pool.take(10, region=0), list(range(10)))
++        self.assertEqual(pool.take(10, region=1), list(range(40, 50)))
++        self.assertEqual(pool.take(10), list(range(80, 90)))
++        self.assertEqual(pool.take(2, region=0, after=10), [10, 11])
++
++    def test_fragmentation_and_region_exhaustion_do_not_lose_capacity(self):
++        pool = Pool(12)
++        pool.partition({0: 1, 1: 1})
++        keys = pool.take(12)
++        retired = pool.release(keys[::2])
++        pool.recycle(retired)
++        self.assertEqual(set(pool.take(6, region=1)), set(retired))
++        with self.assertRaisesRegex(RuntimeError, "slots exhausted"):
++            pool.take(1)
++
++    def test_shared_keys_cannot_recycle_before_final_native_free(self):
++        pool = Pool(8)
++        keys = pool.take(8)
++        pool.retain(keys)
++        self.assertEqual(pool.release(keys), [])
++        retired = pool.release(keys)
++        with self.assertRaises(RuntimeError):
++            pool.take(1)
++        pool.recycle(retired)
++        self.assertEqual(pool.extents, [(0, 8)])
++        self.assertEqual(pool.take(8), keys)
++
++    def test_coalesce_out_of_order_free_and_atomic_exhaustion(self):
++        pool = Pool(10)
++        keys = pool.take(10)
++        pool.recycle(pool.release(keys[4:8]))
++        snapshot = list(pool.extents)
++        with self.assertRaises(RuntimeError):
++            pool.take(5)
++        self.assertEqual(pool.extents, snapshot)
++        pool.recycle(pool.release(keys[:4] + keys[8:]))
++        self.assertEqual(pool.extents, [(0, 10)])
++
++
++class TestServingReservation(unittest.TestCase):
++    setUp = fixture.TestWindow.setUp
++    run_chunk = fixture.TestWindow.run_chunk
++
++    def test_chunked_prompt_stays_contiguous_and_only_written_pages_publish(self):
++        self.run_chunk([("a", 0, 128, 512)])
++        state = self.writer.requests["a"][0]
++        reserved = list(state.reserved)
++        self.assertEqual(len(reserved), 3)
++        self.assertEqual(len(state.addresses), 1)
++        self.run_chunk([("b", 0, 128, 512)])
++        for start in (128, 256, 384):
++            self.run_chunk([("a", start, 128, 512)])
++        self.assertEqual(state.keys, list(range(state.keys[0], state.keys[0] + 4)))
++        self.assertEqual(state.keys[1:], reserved)
++        self.assertFalse(state.reserved)
++
++    def test_cancel_returns_unwritten_reservation_without_native_free(self):
++        self.run_chunk([("a", 0, 128, 512)])
++        pool = self.writer.slots[(656, 128)]
++        state = self.writer.requests["a"][0]
++        self.assertEqual(len(state.reserved), 3)
++        self.writer.release_requests(["a"])
++        self.assertFalse(self.runtime.pages)
++        self.assertFalse(pool.references)
++        self.assertEqual(pool.extents, [(0, pool.capacity)])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/ut/kvaf/test_layout.py b/tests/ut/kvaf/test_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cdc71872eee93b1a3134e1bb409678689526368
+--- /dev/null
++++ b/tests/ut/kvaf/test_layout.py
+@@ -0,0 +1,99 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Host-only layout checks; run directly without vLLM/NPU dependencies."""
++
++import importlib.util
++import sys
++import unittest
++from pathlib import Path
++from types import SimpleNamespace as NS
++
++MODULE_PATH = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kvaf/layout.py"
++SPEC = importlib.util.spec_from_file_location("kvaf_layout_under_test", MODULE_PATH)
++layout = importlib.util.module_from_spec(SPEC)
++sys.modules[SPEC.name] = layout
++SPEC.loader.exec_module(layout)
++
++
++def tensor(width, pointer, *, item_bytes=1, strides=None):
++    return NS(
++        shape=(8, 128, 1, width),
++        dtype=f"int{item_bytes * 8}",
++        device="npu:0",
++        stride=lambda: strides or (128 * width, width, width, 1),
++        element_size=lambda: item_bytes,
++        data_ptr=lambda: pointer,
++    )
++
++
++def config(specs):
++    return NS(kv_cache_groups=[NS(layer_names=list(specs), kv_cache_spec=NS(kv_cache_specs=specs))])
++
++
++class TestKVAFLayout(unittest.TestCase):
++    def test_lifetch_history_accepts_512k_model_context(self):
++        limit = 512 * 1024
++        self.assertEqual(layout.fused_history_capacity(limit), limit)
++        self.assertEqual(layout.fused_history_capacity(limit - 3), limit)
++        self.assertEqual(layout.fused_history_capacity(128 * 1024), 128 * 1024)
++        with self.assertRaisesRegex(ValueError, "524288"):
++            layout.fused_history_capacity(limit + 1)
++
++    def test_packed_target_shared_with_draft_is_recorded_once(self):
++        spec = NS(block_size=128, page_size_bytes=128 * 640, cache_sparse_sfa_c8=True)
++        cache = tensor(640, 4096)
++        result = layout.describe_cache_layouts(
++            {"target": (cache,), "draft_alias": (cache,)},
++            config({"target": spec, "draft_alias": spec}),
++            ("draft_alias",),
++        )
++        self.assertEqual(len(result), 1)
++        self.assertEqual(result[0].roles, ("draft", "target"))
++        self.assertEqual(result[0].cache_kind, "main")
++        self.assertEqual(result[0].layer_names, ("target", "draft_alias"))
++        self.assertTrue(result[0].packed_c8)
++        self.assertEqual(result[0].planes[0].token_bytes, 640)
++
++    def test_indexer_keeps_key_and_scale_separate(self):
++        spec = NS(block_size=128, page_size_bytes=128 * 132, sfa_dcp_replicated_indexer_size=1)
++        result = layout.describe_cache_layouts(
++            {"index": (tensor(128, 4096), tensor(1, 8192, item_bytes=4))}, config({"index": spec})
++        )[0]
++        self.assertEqual(result.roles, ("indexer",))
++        self.assertEqual(result.cache_kind, "indexer")
++        self.assertEqual([plane.token_bytes for plane in result.planes], [128, 4])
++        self.assertEqual(sum(plane.page_bytes for plane in result.planes), result.page_bytes)
++
++    def test_draft_indexer_retains_its_cache_kind(self):
++        spec = NS(block_size=128, page_size_bytes=128 * 128, sfa_dcp_replicated_indexer_size=1)
++        result = layout.describe_cache_layouts(
++            {"draft_index": tensor(128, 4096)}, config({"draft_index": spec}), ("draft_index",)
++        )[0]
++        self.assertEqual(result.roles, ("draft",))
++        self.assertEqual(result.cache_kind, "indexer")
++
++    def test_noncontiguous_token_is_not_direct_readable(self):
++        spec = NS(block_size=128, page_size_bytes=128 * 16)
++        result = layout.describe_cache_layouts(
++            {"target": tensor(16, 4096, strides=(4096, 32, 32, 2))}, config({"target": spec})
++        )[0]
++        self.assertFalse(result.planes[0].direct_token_read)
++        self.assertIsNone(result.planes[0].token_bytes)
++        self.assertEqual(result.planes[0].page_stride_bytes, 4096)
++
++    def test_live_layer_spec_overrides_group(self):
++        group_spec = NS(block_size=128, page_size_bytes=128 * 16)
++        index_spec = NS(block_size=128, page_size_bytes=128 * 16, sfa_dcp_replicated_indexer_size=1)
++        result = layout.describe_cache_layouts(
++            {"index": tensor(16, 4096)}, config({"index": group_spec}), layer_specs={"index": index_spec}
++        )[0]
++        self.assertEqual(result.roles, ("indexer",))
++
++    def test_shared_views_cannot_disagree_about_page_size(self):
++        cache = tensor(16, 4096)
++        specs = {name: NS(block_size=128, page_size_bytes=size) for name, size in (("a", 2048), ("b", 4096))}
++        with self.assertRaisesRegex(ValueError, "incompatible specs"):
++            layout.describe_cache_layouts({"a": cache, "b": cache}, config(specs))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/ut/kvaf/test_owner_layout.py b/tests/ut/kvaf/test_owner_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d149e674a39d0e87356121a8824e168d3b391396
+--- /dev/null
++++ b/tests/ut/kvaf/test_owner_layout.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks for sharing offloaded hot pages across equal-width HBM groups."""
++
++import importlib
++
++import numpy as np
++import pytest
++import torch
++
++from .test_adapter import PACKAGE
++
++hbm = importlib.import_module(f"{PACKAGE.__name__}.hbm_layout")
++BLOCK = hbm.BLOCK_SIZE
++
++
++def test_charged_history_by_physical_width():
++    # A single-layer group cannot borrow half a four-layer group's spare page.
++    sizes = (1, 1, 4, 1, 1, 1, 1)
++    groups = ((0,), (1,), (2,), (3, 4, 5, 6))
++    assert hbm.charged_history(sizes, groups, (BLOCK, BLOCK, BLOCK, 4 * BLOCK)) == 3 * BLOCK
++    assert hbm.charged_history(sizes, groups, (4 * BLOCK, 3 * BLOCK, BLOCK, BLOCK)) == 4 * BLOCK
++    with pytest.raises(ValueError, match="one entry"):
++        hbm.charged_history(sizes, groups, (BLOCK,))
++    with pytest.raises(ValueError, match="multiples"):
++        hbm.charged_history(sizes, groups, (BLOCK, BLOCK, BLOCK, BLOCK + 1))
++
++
++@pytest.mark.parametrize("packed_ddr", [True, False])
++def test_owner_pages_keep_hot_and_abc_disjoint(packed_ddr):
++    # The first and second owners borrow from their matching neighbours.
++    sizes = (4,) * 5 if packed_ddr else (1,) * 20
++    groups = None if packed_ddr else tuple(tuple(range(i, i + 4)) for i in range(0, 20, 4))
++    hot = tuple(n * BLOCK for n in (6, 5, 3, 2, 4))
++    pages = (1, 9, 4, 2, 6, 11)
++    other = (7, 8, 5, 10, 3, 12)
++    blocks = 14  # guard, 2 x (4 hot + 2 ABC), staging
++    layout = hbm.HBMLayout(sizes, groups, blocks * BLOCK, BLOCK, "cpu", hot)
++    original = hbm.HBMLayout(sizes, groups, blocks * BLOCK, BLOCK, "cpu")
++    assert layout.nbytes == original.nbytes
++    assert layout.history_capacity == 4 * BLOCK
++    assert layout.history_by_layer == tuple(h for h in hot for _ in range(len(sizes) // len(hot)))
++    assert layout.read_buffers[-1] is layout.buffers[-1]
++    assert layout.buffers[-1].untyped_storage().data_ptr() != layout.buffers[0].untyped_storage().data_ptr()
++    assert layout.owner_pages(0, pages).tolist() == [1, 9, 4, 2, 4 + blocks, 2 + blocks, 6, 11]
++    assert original.owner_pages(0, pages).tolist() == list(pages)
++    with pytest.raises(ValueError, match="shorter"):
++        layout.owner_pages(0, pages[:3])
++
++    source, offsets = layout.put_source(0, [pages[-1] * BLOCK * sizes[0] * hbm.TOKEN_BYTES])
++    assert source.numel() == (layout.buffers[0].numel() if packed_ddr else BLOCK * hbm.TOKEN_BYTES)
++    assert offsets == ([pages[-1] * BLOCK * sizes[0] * hbm.TOKEN_BYTES] if packed_ddr else [0])
++
++    def resolve(bound):
++        addresses = set()
++        for layer, rows in enumerate(layout.layer_rows):
++            table = layout.owner_pages(layer, bound)
++            assert table.dtype == np.int32
++            assert len(table) == layout.history_by_layer[layer] // BLOCK + 2
++            assert table[-2:].tolist() == list(bound[-2:])
++            for page in table:
++                row = rows[int(page) * BLOCK]
++                address = row.data_ptr()
++                assert address not in addresses
++                addresses.add(address)
++                # Get, SFA and seed must address the exact same storage and lane.
++                target, offset = layout.get_target(layer, shared_registration=True)
++                assert target[int(page) * BLOCK * layout.strides[layer] + offset].data_ptr() == address
++                assert layout.read_buffers[layer].data_ptr() == layout.buffers[layer].data_ptr()
++        return addresses
++
++    first = resolve(pages)
++    assert first.isdisjoint(resolve(other))
++    assert first == resolve(tuple(reversed(pages)))  # same physical set after rebinding
++    assert first == resolve(pages)
++
++
++def test_equal_history_and_resident_buffers_keep_original_layout():
++    layout = hbm.HBMLayout((1, 1), None, 6 * BLOCK, BLOCK, "cpu", (BLOCK, BLOCK))
++    assert all(a is b for a, b in zip(layout.buffers, layout.read_buffers))
++    pages = np.array([3, 2], dtype=np.int32)
++    assert layout.owner_pages(0, pages) is pages
++    for layer, rows in enumerate(layout.layer_rows):
++        rows[5 * BLOCK].fill_(layer + 1)
++    layout.copy_slots(5 * BLOCK, BLOCK, 1)
++    for layer, rows in enumerate(layout.layer_rows):
++        assert torch.all(rows[BLOCK] == layer + 1)
++
++
++def test_glm_tiered_layout_bounds_output_offsets_and_reuses_donor_suffixes():
++    # 78 physical layers. Three 16K groups borrow a total of 15K from five 8K groups.
++    hot = tuple((8 if i in (2, 5, 6, 13, 19) else 16 if i in (7, 17, 20) else 11) * 1024 for i in range(21))
++    groups = ((0,), (1,)) + tuple(tuple(range(i, i + 4)) for i in range(2, 78, 4))
++    rows = 4180 * BLOCK
++    layout = hbm.HBMLayout((1,) * 78, groups, rows, BLOCK, "meta", hot)
++    assert layout.history_capacity == 11264
++    assert max(t.numel() for t in layout.outputs) == 2 * rows * 4 * hbm.TOKEN_BYTES < 2**32
++    table = np.arange(1, 1 + layout.history_capacity // BLOCK + 4, dtype=np.int32)
++    seen = set()
++    shared, _ = layout.get_target(groups[7][0], shared_registration=True)
++    assert shared.numel() == 8 * rows * 4 * hbm.TOKEN_BYTES
++    for group, capacity in zip(groups, hot):
++        for member in group:
++            target, lane = layout.get_target(member, shared_registration=True)
++            if capacity != layout.history_capacity:
++                assert target is shared
++            local, offset = layout.get_target(member, shared_registration=False)
++            assert offset == 0 and local is layout.outputs[member]
++            assert local.storage_offset() == target.storage_offset() + lane * hbm.TOKEN_BYTES
++        layer = group[0]
++        pages = layout.owner_pages(layer, table)
++        assert pages.size == capacity // BLOCK + 4
++        assert np.array_equal(pages[-4:], table[-4:])
++        assert max(pages) < len(layout.layer_rows[layer]) // BLOCK
++        buf = layout.buffers[layer]
++        for page in pages:
++            address = (
++                buf.untyped_storage()._cdata,
++                buf.storage_offset() + int(page) * BLOCK * len(group) * hbm.TOKEN_BYTES,
++            )
++            assert address not in seen
++            seen.add(address)
++    assert len(seen) == len(table) * len(groups)
++
++
++def test_unaddressable_neighbours_fail_at_allocation():
++    with pytest.raises(ValueError, match="4 GiB"):
++        hbm.HBMLayout((4, 4), None, 8192 * BLOCK, BLOCK, "meta", (3 * BLOCK, BLOCK))
++    with pytest.raises(ValueError, match="adjacent HBM groups"):
++        hbm.HBMLayout((4,) * 3, None, 32 * BLOCK, BLOCK, "meta", (10 * BLOCK, BLOCK, BLOCK))
++
++
++def test_hot_tokens_accepts_scalars_or_validated_owner_lists():
++    config = importlib.import_module(f"{PACKAGE.__name__}.config").KVAFConfig
++    options = {"enabled": True, "build_dir": "build-npu"}
++    scalar = config.from_dict({**options, "hot_tokens": 16384})
++    assert scalar.hot_tokens == scalar.max_hot_tokens == 16384
++    for backend in ("batch_get", "li_fetch"):
++        cfg = config.from_dict({**options, "hot_tokens": [8192, 16384], "decode_backend": backend})
++        assert cfg.max_hot_tokens == 16384 and cfg.hot_tokens == (8192, 16384)
++    for value in ([], [4096], [8193], [True], ["8192"], None):
++        with pytest.raises(ValueError, match="hot_tokens"):
++            config.from_dict({**options, "hot_tokens": value})
++    with pytest.raises(ValueError, match="shared Target pages"):
++        config.from_dict({**options, "hot_tokens": [8192, 16384], "resident_threshold": 0})
+diff --git a/tests/ut/kvaf/test_prefix_cache.py b/tests/ut/kvaf/test_prefix_cache.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d5fd48c4b35f4d0d8931b7b31cdebcf0073e76a
+--- /dev/null
++++ b/tests/ut/kvaf/test_prefix_cache.py
+@@ -0,0 +1,318 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Host checks for native prefix binding, admission and TP acknowledgements."""
++
++import importlib
++import logging
++import sys
++import unittest
++from pathlib import Path
++from types import ModuleType
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++
++package = ModuleType("kvaf_catalog_under_test")
++package.__path__ = [str(Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kvaf")]
++sys.modules[package.__name__] = package
++
++
++def load_connector():
++    class Base:
++        def __init__(self, config, role, cache):
++            self._kv_cache_manager = None
++
++        def bind_kv_cache_manager(self, manager):
++            self._kv_cache_manager = manager
++
++        def _get_connector_metadata(self):
++            return self._connector_metadata
++
++    base = ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.base")
++    base.KVConnectorBase_V1 = Base
++    for name in ("KVConnectorHandshakeMetadata", "KVConnectorMetadata", "KVConnectorWorkerMetadata", "SupportsHMA"):
++        setattr(base, name, type(name, (), {}))
++    logger = ModuleType("vllm.logger")
++    logger.init_logger = logging.getLogger
++    with patch.dict(sys.modules, {base.__name__: base, logger.__name__: logger}):
++        return importlib.import_module(f"{package.__name__}.prefix_cache")
++
++
++connector = catalog = load_connector()
++GEOMETRY = (4, 128)
++
++
++def capacity(slots=20):
++    return catalog.Capacity(128, {GEOMETRY: slots}, {GEOMETRY: 1})
++
++
++def request(name="a", tokens=512, computed=512, in_flight=0):
++    return NS(
++        request_id=name,
++        num_prompt_tokens=tokens,
++        num_tokens=tokens + 1,
++        max_tokens=128,
++        num_computed_tokens=computed,
++        num_in_flight_tokens=in_flight,
++        block_hashes=tuple(f"h{i}" for i in range(tokens // 128)),
++    )
++
++
++class TestNativeConnector(unittest.TestCase):
++    def setUp(self):
++        config = NS(
++            parallel_config=NS(tensor_parallel_size=2),
++            model_config=NS(max_model_len=4096),
++            speculative_config=None,
++        )
++        self.connector = connector.KVAFConnector(config, None, None)
++        self.blocks = [NS(block_id=i, block_hash=None, is_null=False) for i in range(13)]
++        self.block_tables = {
++            "a": (self.blocks[1:5], self.blocks[5:9], self.blocks[9:13]),
++        }
++        self.hit = ((), (), ())
++        self.evicted = []
++        self.free_blocks = []
++        pool = NS(
++            blocks=self.blocks,
++            _maybe_evict_cached_block=self.evict,
++            reset_prefix_cache=lambda: True,
++            free_block_queue=NS(get_all_free_blocks=lambda: self.free_blocks),
++        )
++        coordinator = NS(
++            single_type_managers=[NS(enable_caching=True, block_size=128)] * 3,
++            get_blocks=self.block_tables.__getitem__,
++            cache_blocks=self.cache_blocks,
++        )
++        self.manager = NS(
++            enable_caching=True,
++            block_pool=pool,
++            coordinator=coordinator,
++            get_computed_blocks=lambda req: (NS(blocks=self.hit), len(self.hit[0]) * 128, 0),
++            truncate_computed_blocks=lambda blocks, count: NS(
++                blocks=tuple(group[: count // 128] for group in blocks.blocks)
++            ),
++            evict_blocks=lambda ids: [pool._maybe_evict_cached_block(self.blocks[i]) for i in ids],
++        )
++        self.connector.bind_kv_cache_manager(self.manager)
++        self.set_capacity(20)
++
++    def set_capacity(self, slots):
++        handshake = connector.ArchiveHandshake(capacity(slots))
++        self.connector.set_xfer_handshake_metadata({0: handshake, 1: handshake})
++
++    def evict(self, block):
++        if block.block_hash is not None:
++            self.evicted.append(block.block_id)
++            block.block_hash = None
++            return True
++        return False
++
++    def cache_blocks(self, req, tokens):
++        for group_id, group in enumerate(self.block_tables[req.request_id]):
++            for page, block in enumerate(group[: tokens // 128]):
++                block.block_hash = (group_id, page)
++
++    def schedule(self, req, computed=0):
++        result = self.manager.get_computed_blocks(req)
++        self.assertEqual(result[1], computed)
++        self.assertEqual(self.connector.get_num_new_matched_tokens(req, computed), (0, False))
++        self.assertTrue(self.connector.admit_target_ddr(req))
++        return result[0]
++
++    def worker_ack(self, **kwargs):
++        self.connector.update_connector_output(NS(kv_connector_worker_meta=connector.ArchiveWorkerMetadata(**kwargs)))
++
++    def step(self, scheduled=(), preempted=()):
++        return self.connector.build_connector_meta(
++            NS(num_scheduled_tokens=dict.fromkeys(scheduled, 128), preempted_req_ids=set(preempted))
++        )
++
++    def publish_source(self):
++        source = request()
++        self.schedule(source)
++        self.manager.coordinator.cache_blocks(source, 512)
++        self.connector.update_state_after_alloc(source, None, 0)
++        jobs = self.step(("a",))
++        pages = jobs.retain_after["a"]
++        self.assertEqual(list(pages), [0, 1, 2, 3])
++        self.assertEqual(jobs.retain_before, {})
++        return source, pages
++
++    def test_native_lookup_waits_for_all_target_workers_and_borrows_only_native_hits(self):
++        source, pages = self.publish_source()
++        self.hit = tuple(group[:3] for group in self.block_tables["a"])
++        borrower = request("b")
++        self.worker_ack(ready={binding: {0} for binding in pages.values()})
++        self.assertEqual(self.manager.get_computed_blocks(borrower)[1], 0)
++        self.worker_ack(ready={binding: {1} for binding in pages.values()})
++        self.schedule(borrower, 384)
++        self.block_tables["b"] = self.hit
++        self.manager.coordinator.cache_blocks(borrower, 384)
++        self.connector.update_state_after_alloc(borrower, None, 0)
++        jobs = self.step(("b",))
++        self.assertEqual(jobs.borrow, {"b": tuple(pages[i] for i in range(3))})
++        self.assertEqual(jobs.retain_after, {})
++
++        self.assertEqual(self.connector.request_finished_all_groups(source, ()), (False, None))
++        self.assertEqual(self.step().drop, ("a",))
++        self.assertEqual(self.evicted, [])
++        self.worker_ack(dropped={"a": {0, 1}})
++        self.assertEqual(self.manager.get_computed_blocks(borrower)[1], 384)
++
++    def test_native_reuse_invalidates_siblings_and_accounts_until_all_workers_release(self):
++        source, pages = self.publish_source()
++        self.worker_ack(ready={binding: {0, 1} for binding in pages.values()})
++        self.connector.request_finished_all_groups(source, ())
++        self.step()
++        self.worker_ack(dropped={"a": {0, 1}})
++        self.manager.block_pool._maybe_evict_cached_block(self.blocks[5])
++        self.assertEqual(set(self.evicted), {1, 5, 9})
++        self.assertEqual(self.step().evict, (pages[0],))
++        self.worker_ack(evicted={pages[0]: {0}})
++        self.assertEqual(self.connector._usage_pages("b", 0, ()), 4)
++        self.worker_ack(evicted={pages[0]: {1}})
++        self.assertEqual(self.connector._usage_pages("b", 0, ()), 3)
++
++    def test_ddr_pressure_evicts_native_free_blocks_in_pool_order(self):
++        self.set_capacity(9)
++        source, pages = self.publish_source()
++        self.worker_ack(ready={binding: {0, 1} for binding in pages.values()})
++        self.connector.request_finished_all_groups(source, ())
++        self.step()
++        self.worker_ack(dropped={"a": {0, 1}})
++        self.free_blocks.extend((self.blocks[10], self.blocks[9]))
++        self.assertFalse(self.connector.admit_target_ddr(request("b")))
++        jobs = self.step()
++        self.assertEqual(jobs.evict, (pages[0], pages[1]))
++        self.assertEqual(self.evicted[2], 10)
++        self.worker_ack(evicted={binding: {0, 1} for binding in jobs.evict})
++        self.assertTrue(self.connector.admit_target_ddr(request("b")))
++
++    def test_worker_acknowledges_publish_after_forward_and_borrows_before_eviction(self):
++        _, pages = self.publish_source()
++        config = NS(
++            parallel_config=NS(tensor_parallel_size=2),
++            model_config=NS(max_model_len=4096),
++            speculative_config=None,
++        )
++        worker = connector.KVAFConnector(config, None, None)
++        calls = []
++        worker.bind_archive(
++            NS(
++                retain_pages=lambda req, mapping: calls.append(("retain", req, dict(mapping))) or tuple(mapping),
++                borrow_pages=lambda req, ids: calls.append(("borrow", req, ids)),
++                release_pages=lambda ids: calls.append(("evict", ids)) if ids else None,
++                writer=NS(release_requests=lambda reqs: calls.append(("drop", reqs)) if reqs else None),
++            ),
++            rank=1,
++        )
++        first_step = connector.ArchiveMetadata({}, {"a": pages}, {}, (), ())
++        worker.handle_preemptions(first_step)
++        self.assertIsNone(worker.build_connector_worker_meta())
++        self.assertEqual(calls, [])
++        output = NS(kv_connector_worker_meta=None)
++        worker.publish_prefix_pages(first_step, output)
++        self.assertEqual(output.kv_connector_worker_meta.ready, {binding: {1} for binding in pages.values()})
++        self.assertEqual(calls, [("retain", "a", pages)])
++
++        page = pages[0]
++        next_step = connector.ArchiveMetadata({}, {}, {"b": (page,)}, (page,), ("a",))
++        worker.handle_preemptions(next_step)
++        worker.handle_preemptions(next_step)
++        self.assertEqual(calls[1:], [("drop", ("a",)), ("borrow", "b", (page,)), ("evict", (page,))])
++        metadata = worker.build_connector_worker_meta()
++        self.assertEqual(metadata.evicted, {page: {1}})
++        self.assertEqual(metadata.dropped, {"a": {1}})
++
++    def test_unpublished_worker_bindings_wait_for_the_existing_put(self):
++        state_module = importlib.import_module(f"{connector.__package__}.state")
++        pool = state_module.DDRSlotPool(8)
++        keys = pool.take(2)
++        state = NS(keys=keys, addresses=[101])
++        put_calls = []
++        writer = NS(
++            groups=[NS(geometry=GEOMETRY, runtime_key=GEOMETRY)],
++            slots={GEOMETRY: pool},
++            runtimes={GEOMETRY: NS(batch_free=lambda keys: None)},
++            requests={"a": [state]},
++            pending_put=None,
++            policy=NS(publish=lambda *args: put_calls.append(args)),
++            release_requests=lambda ids: None,
++        )
++        worker = self.connector
++        worker.bind_archive(connector.RequestSnapshotStore(writer))
++        first = connector.ArchiveMetadata({}, {"a": {0: 10, 1: 11}}, {}, (), ())
++        later = connector.ArchiveMetadata({}, {}, {}, (), ())
++        output = NS(kv_connector_worker_meta=None)
++        worker.publish_prefix_pages(first, output)
++        self.assertEqual(output.kv_connector_worker_meta.ready, {10: {0}})
++        for _ in range(31):
++            output = NS(kv_connector_worker_meta=None)
++            worker.publish_prefix_pages(later, output)
++            self.assertIsNone(output.kv_connector_worker_meta)
++        self.assertEqual(put_calls, [])
++        self.assertEqual(pool.references[keys[1]], 1)
++
++        state.addresses.append(102)  # Original batched Put completed.
++        worker.publish_prefix_pages(later, output)
++        self.assertEqual(output.kv_connector_worker_meta.ready, {11: {0}})
++        self.assertEqual(pool.references[keys[1]], 2)
++        self.assertEqual(put_calls, [])
++
++        state.addresses.clear()
++        worker.publish_prefix_pages(
++            connector.ArchiveMetadata({}, {"a": {2: 12, 3: 13}}, {}, (), ()),
++            NS(kv_connector_worker_meta=None),
++        )
++        worker.handle_preemptions(connector.ArchiveMetadata({}, {}, {}, (12,), ("a",)))
++        ack = worker.build_connector_worker_meta()
++        self.assertEqual(ack.evicted, {12: {0}})
++        self.assertEqual(ack.unavailable, {13})
++        self.assertEqual(put_calls, [])
++
++    def test_unavailable_target_page_invalidates_native_binding(self):
++        _, pages = self.publish_source()
++        missing = pages[0]
++        self.worker_ack(unavailable={missing}, ready={missing: {0, 1}})
++        self.assertEqual(set(self.evicted), {1, 5, 9})
++        self.assertEqual(self.step().evict, (missing,))
++
++    def test_lookup_and_cancelled_admission_do_not_charge_ddr(self):
++        req = request("tentative")
++        self.set_capacity(7)
++        self.manager.get_computed_blocks(req)
++        self.assertEqual(self.connector.get_num_new_matched_tokens(req, 0), (0, False))
++        self.assertEqual(self.connector._usage_pages("other", 0, ()), 0)
++        self.assertTrue(self.connector.admit_target_ddr(req))
++        self.assertEqual(self.connector._usage_pages("other", 0, ()), 7)
++        self.connector.cancel_target_ddr_admission(req.request_id)
++        self.assertEqual(self.connector._usage_pages("other", 0, ()), 0)
++
++    def test_resident_and_offload_share_fragmented_pages(self):
++        cap = catalog.Capacity(128, {GEOMETRY: 100}, {GEOMETRY: 1}, 12, 3, 512)
++        handshake = connector.ArchiveHandshake(cap)
++        self.connector.set_xfer_handshake_metadata({0: handshake, 1: handshake})
++        for name in ("a", "b", "c", "d"):
++            self.assertTrue(self.connector.admit_target_ddr(request(name, 256)))
++        self.connector.cancel_target_ddr_admission("a")
++        self.connector.cancel_target_ddr_admission("c")
++        short = request("short", 384)
++        self.assertTrue(self.connector.admit_target_ddr(short))
++        self.connector.update_state_after_alloc(short, None, 0)
++        long = request("long", 512)
++        self.assertFalse(self.connector.admit_target_ddr(long))
++        self.connector.cancel_target_ddr_admission("d")
++        self.assertTrue(self.connector.admit_target_ddr(long))
++        self.connector.update_state_after_alloc(long, None, 0)
++        bindings = self.step(("short", "long")).hbm_bindings
++        self.assertEqual(bindings, {"short": (True, (1, 2, 3, 7)), "long": (False, (8, 9, 10))})
++        self.assertEqual(self.step(("short", "long")).hbm_bindings, {})
++
++    def test_preempted_request_waits_for_cleanup_before_rebinding(self):
++        source, _ = self.publish_source()
++        source.num_preemptions = 1
++        self.assertFalse(self.connector.admit_target_ddr(source))
++        self.assertEqual(self.step(preempted=("a",)).drop, ("a",))
++        self.worker_ack(dropped={"a": {0}})
++        self.assertFalse(self.connector.admit_target_ddr(source))
++        self.worker_ack(dropped={"a": {1}})
++        self.assertTrue(self.connector.admit_target_ddr(source))
+diff --git a/tests/ut/kvaf/test_single_prefill.py b/tests/ut/kvaf/test_single_prefill.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4e2d3700c65c28c801f1515b9c303db26ee93af
+--- /dev/null
++++ b/tests/ut/kvaf/test_single_prefill.py
+@@ -0,0 +1,237 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Execute production scheduling loops with CPU-only resource/queue doubles."""
++
++import ast
++import time
++import unittest
++from collections import deque
++from contextlib import nullcontext
++from functools import wraps
++from pathlib import Path
++from types import SimpleNamespace as NS
++from unittest.mock import MagicMock
++
++ROOT = Path(__file__).resolve().parents[3]
++SOURCE = ROOT / "vllm_ascend/patch/platform/patch_balance_schedule.py"
++
++
++class Queue(deque):
++    def peek_request(self):
++        return self[0]
++
++    def pop_request(self):
++        return self.popleft()
++
++    def prepend_request(self, request):
++        self.appendleft(request)
++
++    def prepend_requests(self, requests):
++        self.extendleft(reversed(requests))
++
++
++STATUS = NS(WAITING="waiting", RUNNING="running", PREEMPTED="preempted", WAITING_FOR_REMOTE_KVS="remote")
++
++
++class Request(NS):
++    __hash__ = object.__hash__
++
++
++def request(name, computed=0, prompt=512):
++    return Request(
++        request_id=name,
++        num_computed_tokens=computed,
++        num_prompt_tokens=prompt,
++        num_tokens=max(prompt, computed + 1),
++        num_tokens_with_spec=max(prompt, computed + 1),
++        num_output_placeholders=0,
++        max_tokens=512,
++        next_decode_eligible_step=0,
++        is_prefill_chunk=computed < prompt,
++        has_encoder_inputs=False,
++        spec_token_ids=[],
++        lora_request=None,
++        status=STATUS.WAITING,
++        num_preemptions=0,
++        priority=0,
++        arrival_time=0,
++        mm_features=[],
++        prefill_stats=None,
++    )
++
++
++def scheduling_loops():
++    tree = ast.parse(SOURCE.read_text())
++    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BalanceScheduler")
++    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "schedule")
++    # Keep both complete admission loops; omit output serialization, not policy.
++    end = next(
++        i
++        for i, n in enumerate(method.body)
++        if isinstance(n, ast.Assign)
++        and any(isinstance(t, ast.Name) and t.id == "total_num_scheduled_tokens" for t in n.targets)
++    )
++    method.body = method.body[:end] + [ast.Return(value=ast.Name(id="num_scheduled_tokens", ctx=ast.Load()))]
++    method.returns = None
++    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
++    env = dict(
++        time=time,
++        PauseState=NS(PAUSED_ALL=1, UNPAUSED=0),
++        RequestStatus=STATUS,
++        SchedulingPolicy=NS(PRIORITY="priority"),
++        create_request_queue=lambda _: Queue(),
++        record_function_or_nullcontext=lambda _: nullcontext(),
++        logger=MagicMock(),
++        _upstream_schedule=lambda *_: "upstream",
++    )
++    exec(compile(module, str(SOURCE), "exec"), env)
++    return env["schedule"]
++
++
++class TestSinglePrefill(unittest.TestCase):
++    def scheduler(self, running=(), waiting=(), enabled=True):
++        s = NS(
++            vllm_config=NS(additional_config={"kvaf_config": {"enabled": enabled}}),
++            _balance_enabled=False,
++            current_step=0,
++            running=list(running),
++            waiting=Queue(waiting),
++            skipped_waiting=Queue(),
++            max_num_scheduled_tokens=4096,
++            _pause_state=0,
++            max_num_encoder_input_tokens=0,
++            prefill_capacity_bound=False,
++            scheduler_config=NS(long_prefill_token_threshold=0, enable_chunked_prefill=True),
++            max_model_len=131072,
++            num_sampled_tokens_per_step=1,
++            use_eagle=False,
++            need_mamba_block_aligned_split=False,
++            policy="fcfs",
++            lora_config=None,
++            max_num_running_reqs=16,
++            connector=None,
++            num_lookahead_tokens=3,
++            has_mamba_layers=False,
++            ec_connector=None,
++            connector_prefix_cache_stats=None,
++            scheduler_reserve_full_isl=False,
++            is_encoder_decoder=False,
++            log_stats=False,
++            _inflight_prefills=set(),
++            kv_cache_manager=MagicMock(),
++        )
++        s.kv_cache_manager.get_computed_blocks.return_value = (MagicMock(), 0, None)
++        s._select_waiting_queue_for_scheduling = lambda: s.skipped_waiting if s.skipped_waiting else s.waiting
++        s._is_blocked_waiting_status = lambda _: False
++        s._inflight_prefill_reserved_blocks = lambda: 0
++        s._preempt_request = lambda r, _: setattr(r, "num_computed_tokens", 0)
++        return s
++
++    def test_running_prefills_do_not_block_decode(self):
++        s = self.scheduler([request("p1", 128), request("p2", 128), request("d", 512)])
++        self.assertEqual(scheduling_loops()(s), {"p1": 384, "d": 1})
++
++    def test_waiting_prefix_tails_share_one_prefill_admission(self):
++        s = self.scheduler(waiting=[request("p1", 384), request("p2", 384), request("d", 512)])
++        self.assertEqual(scheduling_loops()(s), {"p1": 128, "d": 1})
++        self.assertEqual([r.request_id for r in s.skipped_waiting], ["p2"])
++        self.assertEqual(scheduling_loops()(s).get("p2"), None)  # p1 still prefilling in this double
++
++    def test_running_prefill_and_waiting_tail_share_limit(self):
++        s = self.scheduler([request("p1", 128)], [request("p2", 384)])
++        self.assertEqual(scheduling_loops()(s), {"p1": 384})
++
++    def test_new_local_prefix_hits_are_limited(self):
++        s = self.scheduler(waiting=[request("p1"), request("p2")])
++        s.kv_cache_manager.get_computed_blocks.return_value = (MagicMock(), 384, None)
++        s._record_prefix_cache_metrics = MagicMock()
++        self.assertEqual(scheduling_loops()(s), {"p1": 128})
++
++    def test_kvaf_only_reserves_for_the_prefix_tail_that_passes_the_prefill_limit(self):
++        class Connector:
++            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
++            admit_target_ddr = MagicMock(return_value=True)
++            cancel_target_ddr_admission = MagicMock()
++            update_state_after_alloc = MagicMock()
++
++        requests = [request(str(i)) for i in range(20)]
++        s = self.scheduler(waiting=requests)
++        s.connector = Connector()
++        s.kv_cache_manager.get_computed_blocks.return_value = (MagicMock(), 384, None)
++        s._record_prefix_cache_metrics = MagicMock()
++        self.assertEqual(scheduling_loops()(s), {"0": 128})
++        self.assertEqual(s.connector.get_num_new_matched_tokens.call_count, 20)
++        s.connector.admit_target_ddr.assert_called_once_with(s.connector, requests[0])
++        s.connector.cancel_target_ddr_admission.assert_not_called()
++
++    def test_kvaf_returns_ddr_reservation_on_failed_hbm_allocation(self):
++        class Connector:
++            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
++            admit_target_ddr = MagicMock(return_value=True)
++            cancel_target_ddr_admission = MagicMock()
++            update_state_after_alloc = MagicMock()
++
++        s = self.scheduler(waiting=[request("a")])
++        s.connector = Connector()
++        s.kv_cache_manager.allocate_slots.return_value = None
++        self.assertEqual(scheduling_loops()(s), {})
++        s.connector.cancel_target_ddr_admission.assert_called_once_with("a")
++        s.connector.update_state_after_alloc.assert_not_called()
++
++    def test_remote_loads_do_not_consume_compute_slot(self):
++        p1, p2 = request("p1"), request("p2")
++        s = self.scheduler([request("running", 128)], [p1, p2])
++        s.connector = MagicMock()
++        s.connector.get_num_new_matched_tokens.return_value = (384, True)
++        s._record_prefix_cache_metrics = MagicMock()
++        self.assertEqual(scheduling_loops()(s), {"running": 384})
++        self.assertEqual([p1.status, p2.status], [STATUS.WAITING_FOR_REMOTE_KVS] * 2)
++        self.assertEqual(s.connector.update_state_after_alloc.call_count, 2)
++
++    def test_no_work_does_not_consume_slot(self):
++        empty = request("empty", 128)
++        empty.num_tokens_with_spec = 128
++        s = self.scheduler([empty, request("p2", 128)])
++        self.assertEqual(scheduling_loops()(s), {"p2": 384})
++
++    def test_decode_batch_is_not_reduced(self):
++        s = self.scheduler([request(str(i), 512) for i in range(16)])
++        self.assertEqual(len(scheduling_loops()(s)), 16)
++
++    def test_preempted_prefill_returns_its_slot(self):
++        prefill = request("p1", 128)
++        prefill.priority = 10
++        s = self.scheduler([prefill, request("decode", 512), request("p2", 128)])
++        s.policy = "priority"
++        s.kv_cache_manager.allocate_slots.side_effect = [MagicMock(), None, MagicMock(), MagicMock()]
++        self.assertEqual(scheduling_loops()(s), {"decode": 1, "p2": 384})
++
++    def test_already_imported_async_base_uses_limit(self):
++        class Base:
++            def schedule(self, throttle_prefills=False):
++                return "upstream"
++
++        class Async(Base):
++            def _update_after_schedule(self, output):
++                return output
++
++        update = Async._update_after_schedule
++        tree = ast.parse(SOURCE.read_text())
++        wrapper = next(
++            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_schedule_with_kvaf_prefill_limit"
++        )
++        env = dict(wraps=wraps, _upstream_schedule=Base.schedule, BalanceScheduler=NS(schedule=scheduling_loops()))
++        exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(SOURCE), "exec"), env)
++        Base.schedule = env[wrapper.name]
++        scheduler = Async()
++        scheduler.__dict__.update(vars(self.scheduler([request("a", 128), request("b", 128)])))
++        self.assertEqual(scheduler.schedule(), {"a": 384})
++        self.assertIs(Async._update_after_schedule, update)
++        scheduler.vllm_config.additional_config = {}
++        self.assertEqual(scheduler.schedule(), "upstream")
++
++    def test_disabled_delegates_to_upstream(self):
++        self.assertEqual(scheduling_loops()(self.scheduler(enabled=False)), "upstream")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/ut/patch/platform/test_patch_balance_schedule.py b/tests/ut/patch/platform/test_patch_balance_schedule.py
+index fa3fbae2fd4546e5fea9014fc73459e7f5d6b002..55f848d81f4ebfd9c34aefcab5010a5493623808 100644
+--- a/tests/ut/patch/platform/test_patch_balance_schedule.py
++++ b/tests/ut/patch/platform/test_patch_balance_schedule.py
+@@ -371,7 +371,7 @@ def _schedule_body_ast(source: str) -> str:
+         def visit_If(self, node: ast.If):  # noqa: N802
+             test = ast.dump(node.test)
+             # delta 1: disabled-path early return.
+-            if "_balance_enabled" in test:
++            if any(name in test for name in ("_balance_enabled", "single_prefill", "prefill_request_id")):
+                 return None
+             # delta 2: the balance admission gate inside the WAITING loop.
+             if "balance_queue" in test and "max_num_running_reqs" in test:
+@@ -381,6 +381,14 @@ def _schedule_body_ast(source: str) -> str:
+                 return None
+             return self.generic_visit(node)
+
++        def visit_Assign(self, node: ast.Assign):  # noqa: N802
++            if any(
++                isinstance(t, ast.Name) and t.id in {"single_prefill", "balance_enabled", "prefill_request_id"}
++                for t in node.targets
++            ):
++                return None
++            return self.generic_visit(node)
++
+         def visit_Assert(self, node: ast.Assert):  # noqa: N802
+             test = ast.dump(node.test)
+             # delta 3 (upstream): assert request_queue is not None.
+@@ -466,8 +474,8 @@ def test_balance_deltas_present_in_schedule():
+     src = inspect.getsource(BalanceScheduler.schedule)
+
+     # delta 1: disabled-path early return delegates to super().schedule().
+-    assert "if not self._balance_enabled:" in src
+-    assert "super().schedule(throttle_prefills)" in src
++    assert "if not balance_enabled and not single_prefill:" in src
++    assert "_upstream_schedule(self, throttle_prefills)" in src
+
+     # delta 2: the balance_flag admission gate (leader-at-cap => global freeze).
+     assert "max(t.item() for t in self.balance_queue)" in src
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index c49b4f8ca7097df64d8d9be9ee24f932a4ab3fd5..f6fd98964fd0af0cacabb32b1a94abcefac1b100 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -30,6 +30,7 @@ from vllm.utils.math_utils import cdiv
+
+ from vllm_ascend.config_utils import config
+ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
++from vllm_ascend.distributed.kv_transfer.kvaf.config import KVAFConfig
+
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -634,6 +635,7 @@ class AscendConfig:
+     # Still factory-injected: construction depends on vllm_config.
+     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
+     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
++    kvaf_config: Any = dataclasses.field(default_factory=KVAFConfig, kw_only=True)
+
+     # ---- derived fields: sentinel default, after-validator overwrites ----
+     enable_shared_expert_dp: bool = False
+@@ -683,6 +685,8 @@ class AscendConfig:
+     # the max_num_batched_tokens that sequence-parallel writeback corrected).
+     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
+         vc = vllm_config
++        if self.kvaf_config.enabled and vc.use_v2_model_runner:
++            raise ValueError("KVAF step 1 is integrated with Model Runner V1 only.")
+         engram_config = getattr(vc, "engram_config", None)
+         if (
+             engram_config is not None
+@@ -1837,6 +1841,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+         vllm_config, additional_config.get("sparse_kv_offload_config", {})
+     )
+     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
++    kvaf_config = KVAFConfig.from_dict(additional_config.get("kvaf_config", {}))
+     # dump_config: keep the mutual-exclusion / materialize logic as a factory
+     # pre-step; the resolved path is passed as the dump_config_path field.
+     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
+@@ -1863,6 +1868,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+         # Factory-injected: derived from additional_config.enable_kvpp + TP.
+         "enable_kvpp",
+         "kvpp_config",
++        "kvaf_config",
+         # Factory-only input: materialized by _resolve_dump_config_path and
+         # replaced with the validated dump_config_path field below.
+         "dump_config",
+@@ -1907,6 +1913,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+         scheduler_config=sched,
+         sparse_kv_offload_config=sparse_kv,
+         kvpp_config=kvpp_config,
++        kvaf_config=kvaf_config,
+         dump_config_path=dump_config_path,
+         **kwargs,
+     )
+diff --git a/vllm_ascend/distributed/kv_transfer/__init__.py b/vllm_ascend/distributed/kv_transfer/__init__.py
+index 4b9060130a211608ecacfebdd904ef657db4134b..8d98e3ff00830f8198003f8cd1ff9624907882cf 100644
+--- a/vllm_ascend/distributed/kv_transfer/__init__.py
++++ b/vllm_ascend/distributed/kv_transfer/__init__.py
+@@ -15,15 +15,21 @@
+ # limitations under the License.
+ #
+
+-from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+-
+
+ def register_connector():
++    # KVAF config is imported during platform discovery. Defer distributed
++    # imports until registration to avoid re-entering current_platform setup.
++    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
++
+     # Override vLLM KV offloading specs with Ascend NPU handlers. The
+     # scheduler-side managers stay upstream; only worker-side transfers use
+     # torch.npu streams and the Ascend batched memcpy op.
+     from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
++    KVConnectorFactory.register_connector(
++        "KVAFConnector", "vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache", "KVAFConnector"
++    )
++
+     for name, class_name in (
+         ("CPUOffloadingSpec", "NPUOffloadingSpec"),
+         ("TieringOffloadingSpec", "NPUTieringOffloadingSpec"),
+diff --git a/vllm_ascend/distributed/kv_transfer/kvaf/__init__.py b/vllm_ascend/distributed/kv_transfer/kvaf/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f5b07e25537671186fe5b64fc33256dc398dcd1
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/kvaf/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Optional KVAF connection and cache-layout integration."""
+diff --git a/vllm_ascend/distributed/kv_transfer/kvaf/config.py b/vllm_ascend/distributed/kv_transfer/kvaf/config.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..09f78ba5f5f16ee046c1e67b9dcc93fe9686883d
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/kvaf/config.py
+@@ -0,0 +1,186 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Connection settings; DDR budget is per vLLM worker, not per TP group."""
++
++from dataclasses import dataclass, field
++from math import isfinite
++from typing import Any
++
++
++@dataclass(frozen=True)
++class KVAFConfig:
++    enabled: bool = False
++    cpu_address: str = "127.0.0.1:28999"
++    cpu_addresses: dict[str, str] = field(default_factory=dict)  # Physical NPU ID -> host:port; overrides cpu_address.
++    build_dir: str = ""
++    ddr_size_gb: float = 1.0
++    logical_history_to_target_ratio: int = 0  # Logical history tokens per Target HBM token slot.
++    resident_threshold: int = 0  # 0 keeps fixed Target slots.
++    hot_tokens: int | tuple[int, ...] = 8192  # Per request/layer; excludes the computed ABC tail.
++    physical_group_size: int = 4  # 1: per-layer KV; 4: pack complete native four-layer sharing groups.
++    hbm_group_size: int | None = None  # None follows DDR grouping; 4 retains native interleaved HBM with per-layer DDR.
++    decode_index_share_group_size: int = 1  # 1: original selection; 4: reuse the group's logical TopK in decode.
++    # Legacy name: with group size 4, prefetch each next layer during SFA (1→2, 2→3, 3→4).
++    decode_prefetch_second_layer: bool = False
++    dual_runtime: bool = False  # AIV owners + AICPU followers, with separate DDR/Put/Get ownership.
++    put_interval_steps: int = 32
++    put_overlap_steps: int = 8
++    batch_get_backend: str | None = None  # Legacy BatchGet-only setting.
++    transport_backend: str | None = None  # Main decode transport. None keeps AIV Direct.
++    autotune_backends: tuple[str, ...] | None = None  # None tests every supported backend for this decode path.
++    decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
++    verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
++
++    @property
++    def max_hot_tokens(self):
++        return self.hot_tokens if isinstance(self.hot_tokens, int) else max(self.hot_tokens)
++
++    @property
++    def main_transport(self):
++        if self.decode_backend == "li_fetch":
++            return self.transport_backend
++        return self.transport_backend or self.batch_get_backend
++
++    def __post_init__(self) -> None:
++        if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
++            raise ValueError("KVAF logical_history_to_target_ratio must be a nonnegative integer")
++        if self.logical_history_to_target_ratio and not self.resident_threshold:
++            raise ValueError("KVAF logical_history_to_target_ratio requires shared HBM pages (resident_threshold > 0)")
++        if type(self.resident_threshold) is not int or self.resident_threshold < 0:
++            raise ValueError("KVAF resident_threshold must be a nonnegative token count")
++        if self.decode_backend not in ("batch_get", "li_fetch"):
++            raise ValueError("kvaf_config.decode_backend must be batch_get or li_fetch")
++        if self.batch_get_backend is not None and self.transport_backend is not None:
++            raise ValueError("Specify only transport_backend or legacy batch_get_backend")
++        if (
++            self.batch_get_backend is not None
++            or self.transport_backend is not None
++            or self.autotune_backends is not None
++        ):
++            from .autotune import BACKEND_ALIASES, supported_backends
++
++            for field_name in ("transport_backend", "batch_get_backend"):
++                name = getattr(self, field_name)
++                if isinstance(name, str) and name in BACKEND_ALIASES:
++                    object.__setattr__(self, field_name, BACKEND_ALIASES[name])
++
++            # Older launch scripts supplied BatchGet settings even for Direct-only LI.
++            supported = supported_backends("batch_get" if self.batch_get_backend is not None else self.decode_backend)
++            if self.transport_backend not in (None, "auto", *supported) or self.batch_get_backend not in (
++                None,
++                "auto",
++                *supported,
++            ):
++                raise ValueError("kvaf_config.transport_backend must be auto or one of " + ", ".join(supported))
++            candidates = self.autotune_backends
++            if candidates is not None:
++                if isinstance(candidates, (tuple, list)):
++                    candidates = tuple(
++                        BACKEND_ALIASES.get(name, name) if isinstance(name, str) else name for name in candidates
++                    )
++                if (
++                    not isinstance(candidates, (tuple, list))
++                    or not candidates
++                    or any(not isinstance(name, str) or name not in supported for name in candidates)
++                    or len(set(candidates)) != len(candidates)
++                ):
++                    raise ValueError(
++                        "kvaf_config.autotune_backends must list distinct backends from " + ", ".join(supported)
++                    )
++                object.__setattr__(self, "autotune_backends", tuple(candidates))
++        if type(self.enabled) is not bool:
++            raise ValueError("kvaf_config.enabled must be true or false")
++        if type(self.verify_put) is not bool:
++            raise ValueError("kvaf_config.verify_put must be true or false")
++        if type(self.physical_group_size) is not int or self.physical_group_size not in (1, 4):
++            raise ValueError("kvaf_config.physical_group_size must be 1 or 4")
++        if self.hbm_group_size is not None and (
++            type(self.hbm_group_size) is not int or self.hbm_group_size not in (1, 4)
++        ):
++            raise ValueError("kvaf_config.hbm_group_size must be null, 1 or 4")
++        if self.physical_group_size == 4 and self.hbm_group_size == 1:
++            raise ValueError("Packed four-layer DDR requires hbm_group_size=4 or null")
++        if (
++            self.physical_group_size == 1
++            and self.hbm_group_size == 4
++            and self.decode_backend == "li_fetch"
++            and not self.decode_prefetch_second_layer
++        ):
++            raise ValueError("Independent DDR with interleaved HBM requires +1 prefetch for li_fetch")
++        if type(self.decode_index_share_group_size) is not int or self.decode_index_share_group_size not in (1, 4):
++            raise ValueError("kvaf_config.decode_index_share_group_size must be 1 or 4")
++        if type(self.decode_prefetch_second_layer) is not bool:
++            raise ValueError("kvaf_config.decode_prefetch_second_layer must be true or false")
++        if self.decode_prefetch_second_layer and (
++            self.physical_group_size != 1 or self.decode_index_share_group_size != 4
++        ):
++            raise ValueError("decode prefetch requires physical_group_size=1 and decode_index_share_group_size=4")
++        if type(self.dual_runtime) is not bool:
++            raise ValueError("kvaf_config.dual_runtime must be true or false")
++        if self.dual_runtime and (self.physical_group_size != 1 or self.decode_index_share_group_size != 4):
++            raise ValueError("dual_runtime requires physical_group_size=1 and decode_index_share_group_size=4")
++        if (
++            self.decode_backend == "li_fetch"
++            and self.decode_index_share_group_size != 1
++            and not (self.dual_runtime and self.decode_prefetch_second_layer)
++        ):
++            raise ValueError("shared li_fetch requires the +1 prefetch configuration")
++        if not isinstance(self.build_dir, str) or (self.enabled and not self.build_dir.strip()):
++            raise ValueError("kvaf_config.build_dir must name the KVAF build-npu directory")
++        if not isinstance(self.cpu_addresses, dict) or any(
++            not isinstance(key, str) or not key.isdecimal() or str(int(key)) != key for key in self.cpu_addresses
++        ):
++            raise ValueError("kvaf_config.cpu_addresses must map physical NPU IDs (e.g. '4') to host:port")
++        for address in (self.cpu_address, *self.cpu_addresses.values()):
++            if not isinstance(address, str):
++                raise ValueError("KVAF CPU addresses must be host:port strings")
++            host, separator, port = address.rpartition(":")
++            if not separator or not host or not port.isdigit() or not 0 < int(port) <= 65535:
++                raise ValueError("KVAF CPU addresses must be host:port with port in 1..65535")
++        if type(self.ddr_size_gb) not in (int, float) or not isfinite(self.ddr_size_gb) or self.ddr_size_gb <= 0:
++            raise ValueError("kvaf_config.ddr_size_gb must be finite and positive (per worker)")
++        hot = self.hot_tokens
++        if isinstance(hot, (tuple, list)):
++            if not hot or not self.resident_threshold:
++                raise ValueError("KVAF per-owner hot_tokens requires a nonempty list and shared Target pages")
++            object.__setattr__(self, "hot_tokens", tuple(hot))
++        else:
++            hot = (hot,)
++        if any(type(size) is not int or size < 8192 or size % 128 for size in hot):
++            raise ValueError("kvaf_config.hot_tokens must contain integers >= 8192 and multiples of 128")
++        for name in ("put_interval_steps", "put_overlap_steps"):
++            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
++                raise ValueError(f"kvaf_config.{name} must be a positive integer")
++
++    def abc_tokens(self, max_queries):
++        from .layout import BLOCK_SIZE, TAIL
++
++        tokens = TAIL + max_queries * (self.put_interval_steps + self.put_overlap_steps)
++        return (tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
++
++    @classmethod
++    def from_dict(cls, values: Any) -> "KVAFConfig":
++        if not isinstance(values, dict):
++            raise ValueError("additional_config.kvaf_config must be an object")
++        values = values.copy()
++        next_layer = values.pop("decode_prefetch_next_layer", False)
++        if type(next_layer) is not bool:
++            raise ValueError("kvaf_config.decode_prefetch_next_layer must be true or false")
++        if next_layer:
++            for name, required in {
++                "physical_group_size": 1,
++                "hbm_group_size": 4,
++                "decode_index_share_group_size": 4,
++                "decode_prefetch_second_layer": True,
++                "dual_runtime": True,
++            }.items():
++                if name in values and (type(values[name]) is not type(required) or values[name] != required):
++                    raise ValueError(f"decode_prefetch_next_layer requires {name}={required}")
++                values[name] = required
++        unknown = values.keys() - cls.__dataclass_fields__.keys()
++        if unknown:
++            raise ValueError(f"Unknown kvaf_config settings: {sorted(unknown)}")
++        if values.get("enabled") is True:
++            values.setdefault("resident_threshold", 32 * 1024)
++            if values["resident_threshold"]:
++                values.setdefault("logical_history_to_target_ratio", 5)
++        return cls(**values)
+diff --git a/vllm_ascend/distributed/kv_transfer/kvaf/hbm_layout.py b/vllm_ascend/distributed/kv_transfer/kvaf/hbm_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b4fde60ccf091ab1841849d7c728f31433c265f
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/kvaf/hbm_layout.py
+@@ -0,0 +1,261 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Keep resident KV layout independent of the DDR transfer groups."""
++
++import numpy as np
++import torch
++
++from .layout import BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES
++
++# ACLGraph, KVAF registrations and lazy runtime allocations happen after
++# activation profiling. Reserve 4 GiB until Ascend can measure these costs
++# in a disposable graph capture pass.
++ACLGRAPH_STARTUP_HEADROOM_BYTES = 4 << 30
++# V2 and Get address destination bytes relative to each group base.
++OUTPUT_OFFSET_LIMIT = 1 << 32
++
++
++def reserve_kvaf_startup_memory(available_bytes: int, *, captures_graphs: bool) -> tuple[int, int]:
++    reserve = ACLGRAPH_STARTUP_HEADROOM_BYTES if captures_graphs else 0
++    if reserve and available_bytes <= reserve:
++        raise ValueError(
++            f"KVAF ACLGraph startup reserve requires {reserve} bytes; "
++            f"only {available_bytes} bytes available before allocating KV pools"
++        )
++    return available_bytes - reserve, reserve
++
++
++def plan_shared_hbm_pages(available_bytes, target_page_bytes, auxiliary_block_bytes, blocks_per_history_page, ratio):
++    """Return usable Target pages and physical auxiliary blocks, including its guard."""
++    auxiliary_per_target = blocks_per_history_page * ratio
++    target_pages = max(0, available_bytes - auxiliary_block_bytes) // (
++        target_page_bytes + auxiliary_per_target * auxiliary_block_bytes
++    )
++    return target_pages, 1 + target_pages * auxiliary_per_target
++
++
++def history_token_budget(blocks, block_sizes, requests=0, lookahead=0):
++    """Conservative total token budget across scheduler groups and page rounding."""
++    if not block_sizes:
++        return 0
++    lo, hi = 0, blocks * min(block_sizes)
++    while lo < hi:
++        tokens = (lo + hi + 1) // 2
++        needed = sum((tokens + requests * (lookahead + size - 1) + size - 1) // size for size in block_sizes)
++        if needed <= blocks:
++            lo = tokens
++        else:
++            hi = tokens - 1
++    return lo
++
++
++def _group_widths(storage_widths, groups):
++    if groups is None:
++        groups = tuple((i,) for i in range(len(storage_widths)))
++    if tuple(i for group in groups for i in group) != tuple(range(len(storage_widths))):
++        raise ValueError("HBM groups must partition DDR groups in model order")
++    widths = tuple(sum(storage_widths[i] for i in group) for group in groups)
++    for width, group in zip(widths, groups):
++        if width not in (1, GROUP_WIDTH) or (len(group) > 1 and any(storage_widths[i] != 1 for i in group)):
++            raise ValueError("HBM groups require one original DDR group or four independent layers")
++    return widths
++
++
++def charged_history(storage_widths, groups, hot_tokens):
++    """Pages charged per request (in tokens). Only equal-width groups can lend pages."""
++    return _charged_history(_group_widths(storage_widths, groups), hot_tokens)
++
++
++def _charged_history(widths, hot_tokens):
++    if len(hot_tokens) != len(widths) or not widths:
++        raise ValueError("KVAF hot slots require one entry per HBM group")
++    if any(h <= 0 or h % BLOCK_SIZE for h in hot_tokens):
++        raise ValueError(f"KVAF hot slots must be positive multiples of {BLOCK_SIZE}")
++    budget = 0
++    for width in set(widths):
++        pages = sum(h // BLOCK_SIZE for w, h in zip(widths, hot_tokens) if w == width)
++        count = widths.count(width)
++        budget = max(budget, (pages + count - 1) // count)
++    return budget * BLOCK_SIZE
++
++
++class HBMLayout:
++    def __init__(self, storage_widths, groups, rows, put_capacity, device, hot_tokens=None):
++        self.storage_widths = tuple(storage_widths)
++        layers = len(self.storage_widths)
++        groups = tuple(tuple(group) for group in groups) if groups is not None else tuple((i,) for i in range(layers))
++        widths = _group_widths(self.storage_widths, groups)
++        self.history_capacity = None if hot_tokens is None else _charged_history(widths, hot_tokens)
++        if hot_tokens is None:
++            hot_tokens = (None,) * len(groups)
++        self.history_by_layer = tuple(h for group, h in zip(groups, hot_tokens) for _ in group)
++        self.widths = [0] * layers
++        self.offsets = [0] * layers
++        self.owners = [0] * layers
++        self.buffers = [None] * layers
++        self.read_buffers = [None] * layers
++        self._borrowed = {}
++        self._shared_targets = {}
++        for group, width in zip(groups, widths):
++            offset = 0
++            for i in group:
++                self.widths[i], self.offsets[i], self.owners[i] = width, offset, group[0]
++                offset += self.storage_widths[i]
++        for width in set(widths):
++            same_width = [group for group, w in zip(groups, widths) if w == width]
++            self._allocate(same_width, width, rows, device)
++        self.strides = tuple(width // stored for width, stored in zip(self.widths, self.storage_widths))
++        self.layer_rows = [
++            self.read_buffers[i].view(-1, self.widths[i] * TOKEN_BYTES)[
++                :, self.offsets[i] * TOKEN_BYTES : (self.offsets[i] + stored) * TOKEN_BYTES
++            ]
++            for i, stored in enumerate(self.storage_widths)
++        ]
++        # A shifted contiguous output view encodes the layer offset for Get.
++        # Only destination indices need scaling; no per-follower Add is needed.
++        self.outputs = [
++            self.read_buffers[i].view(torch.uint8).view(-1, stored * TOKEN_BYTES)[self.offsets[i] // stored :]
++            for i, stored in enumerate(self.storage_widths)
++        ]
++        self.put_capacity = put_capacity
++        self.put_buffer = None
++        self.put_token_offsets = {}
++        if any(stride > 1 for stride in self.strides):
++            self.put_buffer = torch.empty((put_capacity, TOKEN_BYTES), dtype=torch.uint8, device=device)
++            self.put_token_offsets = {
++                stride: torch.arange(BLOCK_SIZE, dtype=torch.int64, device=device) * stride
++                for stride in set(self.strides)
++                if stride > 1
++            }
++
++    def _page_chains(self, groups):
++        """Group equal-width owners so each one borrows only from its right neighbour."""
++        capacity = self.history_capacity
++        history = self.history_by_layer
++        borrowers = [g for g in groups if capacity and history[g[0]] > capacity]
++        donors = sorted((g for g in groups if capacity and history[g[0]] < capacity), key=lambda g: history[g[0]])
++        for group in groups:
++            if history[group[0]] == capacity:
++                yield [(group, 0)]
++        while borrowers:
++            group = borrowers.pop(0)
++            chain = []
++            owed = 0
++            while True:
++                # The preceding owner took the last 'owed' slots of our hot
++                # area. Keep our prefix and borrow any shortfall to the right.
++                owed = max(0, owed + history[group[0]] - capacity)
++                if owed > capacity:
++                    raise ValueError("KVAF hot slots exceed the capacity of two adjacent HBM groups")
++                chain.append((group, owed // BLOCK_SIZE))
++                if not owed:
++                    break
++                donor = next((g for g in donors if capacity - history[g[0]] <= owed), None)
++                if donor is None and borrowers:
++                    group = borrowers.pop(0)
++                else:
++                    group = donor or donors[-1]
++                    donors.remove(group)
++            yield chain
++        for group in donors:
++            yield [(group, 0)]
++
++    def _allocate(self, groups, width, rows, device):
++        shape = (rows * width // BLOCK_SIZE, BLOCK_SIZE, 1, TOKEN_BYTES)
++        for chain in self._page_chains(groups):
++            if len(chain) == 1:
++                buffer = torch.empty(shape, dtype=torch.int8, device=device)
++                buffer[0].zero_()
++                for layer in chain[0][0]:
++                    self.buffers[layer] = self.read_buffers[layer] = buffer
++                continue
++            if rows % BLOCK_SIZE:
++                raise ValueError("KVAF shared hot pages require block-aligned HBM rows")
++            if 2 * rows * width * TOKEN_BYTES >= OUTPUT_OFFSET_LIMIT:
++                raise ValueError("KVAF adjacent HBM groups require an output view smaller than 4 GiB")
++            shared = torch.empty((len(chain), *shape), dtype=torch.int8, device=device)
++            # PinBuffer disallows partially overlapping registrations. All Gather
++            # destinations in a chain register the same full byte range, while
++            # V2 retains a neighbour-sized view for its 32-bit byte offsets.
++            targets = {}
++            for index, (group, borrowed) in enumerate(chain):
++                buffer = shared[index]
++                buffer[0].zero_()
++                view = buffer
++                if borrowed:
++                    view = shared[index : index + 2].flatten(0, 1)
++                    self._borrowed[group[0]] = borrowed, rows // BLOCK_SIZE
++                for layer in group:
++                    self.buffers[layer] = buffer
++                    self.read_buffers[layer] = view
++                    stored = self.storage_widths[layer]
++                    if stored not in targets:
++                        targets[stored] = shared.view(torch.uint8).view(-1, stored * TOKEN_BYTES)
++                    lane = (index * rows * width + self.offsets[layer]) // stored
++                    self._shared_targets[layer] = targets[stored], lane
++
++    def owner_pages(self, layer, pages):
++        """Map an offloaded request's hot slots while retaining its original ABC pages."""
++        pages = np.asarray(pages, dtype=np.int32)
++        history = self.history_by_layer[layer]
++        if history == self.history_capacity:
++            return pages
++        charged = self.history_capacity // BLOCK_SIZE
++        if len(pages) < charged:
++            raise ValueError("KVAF offload page table is shorter than the charged history")
++        hot = history // BLOCK_SIZE
++        borrowed, stride = self._borrowed.get(self.owners[layer], (0, 0))
++        if not borrowed:
++            return np.concatenate((pages[:hot], pages[charged:]))
++        extra = pages[charged - borrowed : charged] + stride
++        return np.concatenate((pages[: hot - borrowed], extra, pages[charged:]))
++
++    @property
++    def nbytes(self):
++        buffers = [buffer for i, buffer in enumerate(self.buffers) if self.owners[i] == i]
++        if self.put_buffer is not None:
++            buffers.append(self.put_buffer)
++        return sum(t.numel() * t.element_size() for t in (*buffers, *self.put_token_offsets.values()))
++
++    def get_target(self, layer, shared_registration):
++        if shared_registration:
++            if layer in self._shared_targets:
++                return self._shared_targets[layer]
++            # Gather leases can share a covering memory registration, so
++            # always use the allocation base and encode the lane in indices.
++            return self.outputs[self.owners[layer]], self.offsets[layer] // self.storage_widths[layer]
++        return self.outputs[layer], 0
++
++    def attention_indices(self, layer, slots, local_layer=0):
++        width, offset = self.widths[layer], self.offsets[layer] + local_layer
++        if width == 1:
++            return slots
++        scaled = slots * width
++        if offset:
++            scaled = scaled + offset
++        return scaled.clamp_min(-1)
++
++    def copy_slots(self, source, destination, count):
++        for i, buffer in enumerate(self.buffers):
++            if self.owners[i] == i:
++                flat = buffer.view(-1, self.widths[i] * TOKEN_BYTES)
++                flat[destination : destination + count].copy_(flat[source : source + count])
++
++    def put_source(self, layer, offsets):
++        stride = self.strides[layer]
++        if stride == 1:
++            return self.buffers[layer].view(torch.uint8).view(-1), offsets
++        rows = len(offsets) * BLOCK_SIZE
++        if rows > self.put_capacity:
++            raise ValueError("KVAF packed Put exceeds the preallocated block capacity")
++        # Gather only selected layer/block rows from a contiguous source, not
++        # .contiguous() on the full strided layer view. Put calls are serialized
++        # and SDK BatchPut completes before this shared buffer can be reused.
++        page_bases = torch.tensor(
++            [offset // TOKEN_BYTES * stride + self.offsets[layer] for offset in offsets],
++            dtype=torch.int64,
++            device=self.buffers[layer].device,
++        )
++        indices = page_bases[:, None] + self.put_token_offsets[stride][None, :]
++        packed = self.put_buffer[:rows]
++        torch.index_select(self.buffers[layer].view(torch.uint8).view(-1, TOKEN_BYTES), 0, indices.view(-1), out=packed)
++        return packed.view(-1), [i * BLOCK_SIZE * TOKEN_BYTES for i in range(len(offsets))]
+diff --git a/vllm_ascend/distributed/kv_transfer/kvaf/layout.py b/vllm_ascend/distributed/kv_transfer/kvaf/layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bf505929acd201a170bb9b7f23df95435ffc882
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/kvaf/layout.py
+@@ -0,0 +1,259 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Describe bound cache views without importing torch or changing allocations."""
++
++from collections import Counter
++from dataclasses import dataclass, replace
++from math import prod
++from typing import Any
++
++RuntimeKey = tuple[int, int] | tuple[int, int, str]
++
++
++@dataclass(frozen=True)
++class KVCachePlane:
++    """One tensor view; page_bytes is payload, page_stride_bytes includes gaps.
++
++    direct_token_read means one token is contiguous within this plane. It does
++    not mean separate planes (such as indexer K and scale) can be read together.
++    """
++
++    shape: tuple[int, ...]
++    dtype: str
++    stride: tuple[int, ...]
++    device: str
++    data_ptr: int
++    page_bytes: int
++    page_stride_bytes: int
++    token_bytes: int | None
++    direct_token_read: bool
++
++
++@dataclass(frozen=True)
++class KVCacheLayout:
++    """One physical cache with all layer aliases; page_bytes comes from its spec."""
++
++    layer_names: tuple[str, ...]
++    group_ids: tuple[int, ...]
++    roles: tuple[str, ...]
++    cache_kind: str  # "main" or "indexer", independently of draft ownership.
++    block_size: int
++    page_bytes: int
++    packed_c8: bool
++    planes: tuple[KVCachePlane, ...]
++
++
++def _describe_plane(tensor: Any, block_size: int) -> KVCachePlane:
++    shape = tuple(int(size) for size in tensor.shape)
++    stride = tuple(int(size) for size in tensor.stride())
++    if len(shape) < 2 or any(size <= 0 for size in shape):
++        raise ValueError(f"KVAF requires nonempty block-first cache views, got {shape}")
++    item_bytes = int(tensor.element_size())
++    page_bytes = prod(shape[1:]) * item_bytes
++    # Current SFA caches use (blocks, tokens, heads, features). Other tensor
++    # layouts remain described, but are not advertised as directly readable.
++    direct = len(shape) >= 3 and shape[1] == block_size
++    expected_stride = 1
++    for size, actual_stride in reversed(tuple(zip(shape[2:], stride[2:]))):
++        direct = direct and (size == 1 or actual_stride == expected_stride)
++        expected_stride *= size
++    token_bytes = page_bytes // block_size if direct else None
++    direct = direct and stride[1] == expected_stride and stride[0] >= block_size * stride[1]
++    return KVCachePlane(
++        shape,
++        str(tensor.dtype),
++        stride,
++        str(tensor.device),
++        int(tensor.data_ptr()),
++        page_bytes,
++        stride[0] * item_bytes,
++        token_bytes if direct else None,
++        direct,
++    )
++
++
++def describe_cache_layouts(
++    kv_caches: dict[str, Any],
++    kv_cache_config: Any,
++    draft_layer_names: tuple[str, ...] = (),
++    *,
++    layer_specs: dict[str, Any] | None = None,
++) -> tuple[KVCacheLayout, ...]:
++    """Describe actual bound tensors and deduplicate identical shared views.
++
++    Pass the runner's resolved layer_specs to retain live indexer overrides.
++    Uniform groups retain per-layer specs. Draft names must come from the
++    runner's actual draft ownership; layer-name substrings are not sufficient.
++    Distinct views of one backing allocation remain distinct planes/layouts.
++    No tensors are retained and no device data is read.
++    """
++    specs = {}
++    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
++        group_spec = group.kv_cache_spec
++        group_layer_specs = getattr(group_spec, "kv_cache_specs", {})
++        for name in group.layer_names:
++            spec = (layer_specs or {}).get(name, group_layer_specs.get(name, group_spec))
++            specs[name] = (group_id, spec)
++    drafts = frozenset(draft_layer_names)
++    layouts: dict[tuple, KVCacheLayout] = {}
++    for name, cache in kv_caches.items():
++        if name not in specs:
++            raise ValueError(f"No KV cache spec for layer {name}")
++        group_id, spec = specs[name]
++        block_size, page_bytes = int(spec.block_size), int(spec.page_size_bytes)
++        if block_size <= 0 or page_bytes <= 0:
++            raise ValueError(f"Invalid KV cache spec for layer {name}")
++        tensors = cache if isinstance(cache, (tuple, list)) else (cache,)
++        if not tensors:
++            raise ValueError(f"No cache planes for layer {name}")
++        planes = tuple(_describe_plane(tensor, block_size) for tensor in tensors)
++        identity = tuple((plane.device, plane.data_ptr, plane.shape, plane.stride, plane.dtype) for plane in planes)
++        is_indexer = hasattr(spec, "sfa_dcp_replicated_indexer_size")
++        cache_kind = "indexer" if is_indexer else "main"
++        role = "draft" if name in drafts else "indexer" if is_indexer else "target"
++        packed_c8 = bool(getattr(spec, "cache_sparse_sfa_c8", False))
++        previous = layouts.get(identity)
++        if previous is None:
++            layouts[identity] = KVCacheLayout(
++                (name,), (group_id,), (role,), cache_kind, block_size, page_bytes, packed_c8, planes
++            )
++        else:
++            if (previous.block_size, previous.page_bytes, previous.packed_c8, previous.cache_kind) != (
++                block_size,
++                page_bytes,
++                packed_c8,
++                cache_kind,
++            ):
++                raise ValueError(f"Shared KV cache has incompatible specs: {previous.layer_names}, {name}")
++            layouts[identity] = replace(
++                previous,
++                layer_names=(*previous.layer_names, name),
++                group_ids=tuple(sorted(set((*previous.group_ids, group_id)))),
++                roles=tuple(sorted(set((*previous.roles, role)))),
++            )
++    return tuple(layouts.values())
++
++
++TOPK = 2048
++MAX_QUERIES = 4
++BLOCK_SIZE = 128
++FUSED_HISTORY_ALIGNMENT = BLOCK_SIZE  # LIFetchV2 score tile.
++FUSED_MAX_HISTORY = 512 * 1024
++NATIVE_SOURCE_CAPACITY = (1 << 20) + 20 * BLOCK_SIZE
++NATIVE_SLOT_CAPACITY = (1 << 17) + 20 * 128
++NATIVE_BITMAP_WORDS = 4176
++
++GROUP_WIDTH = 4
++
++
++def fused_history_capacity(max_model_len: int) -> int:
++    """Size V2 score history to the scheduler-visible model context."""
++    if not 0 < max_model_len <= FUSED_MAX_HISTORY:
++        raise ValueError(f"LIFetch V2 max_model_len must be between 1 and {FUSED_MAX_HISTORY}")
++    return (max_model_len + FUSED_HISTORY_ALIGNMENT - 1) // FUSED_HISTORY_ALIGNMENT * FUSED_HISTORY_ALIGNMENT
++
++
++def index_groups(names, forward_context, group_size=GROUP_WIDTH):
++    """Choose the physical KV layout without changing logical TopK sharing."""
++    if type(group_size) is not int or group_size not in (1, GROUP_WIDTH):
++        raise ValueError("KVAF physical group size must be 1 or 4")
++    if group_size == 1:
++        return tuple((name,) for name in names)
++    runs = []
++    for name in names:
++        impl = forward_context[name].impl
++        if not runs or not impl.skip_topk:
++            runs.append([])
++        runs[-1].append(name)
++    groups = []
++    for run in runs:
++        for start in range(0, len(run), group_size):
++            chunk = run[start : start + group_size]
++            groups.extend([tuple(chunk)] if len(chunk) == group_size else [(name,) for name in chunk])
++    return tuple(groups)
++
++
++def bind_decode_index_groups(indexed_impls, group_size):
++    """Bind backbone layers before capture, reusing the model's TopK buffers.
++
++    Preserve full layers before the checkpoint's first shared-index run. For
++    example, FFSSSFSSS keeps layer 0 independent and groups [1..4], [5..8].
++    A final partial group is allowed. MTP draft layers must be excluded by the
++    caller; their existing sharing rules are independent of backbone grouping.
++    """
++    if group_size == 1:
++        return
++    if type(group_size) is not int or group_size != 4:
++        raise ValueError("KVAF decode index share group size must be 1 or 4")
++    layers = sorted(indexed_impls, key=lambda item: item[0])
++    if not layers or [layer_id for layer_id, _ in layers] != list(range(len(layers))):
++        raise ValueError("KVAF decode index sharing requires contiguous, distinct backbone layers starting at 0")
++    first_shared = next((layer_id for layer_id, impl in layers if impl.skip_topk), None)
++    group_start = first_shared - 1 if first_shared is not None else 0
++    owner = None
++    bindings = []
++    for layer_id, impl in layers:
++        if layer_id < group_start or (layer_id - group_start) % group_size == 0:
++            owner = impl
++            if not owner.runtime_has_indexer or owner.skip_topk:
++                raise ValueError(f"KVAF decode index group must start with a computing Indexer: layer {layer_id}")
++            buffer = owner.topk_indices_buffer
++            if (
++                buffer is None
++                or buffer.ndim not in (2, 3)
++                or (buffer.ndim == 3 and buffer.shape[1] != 1)
++                or buffer.shape[-1] != TOPK
++            ):
++                raise ValueError(f"KVAF decode index owner needs a model TopK buffer of width {TOPK}: layer {layer_id}")
++        if owner is None:
++            raise ValueError("KVAF decode index sharing starts inside a group without its owner")
++        if impl.runtime_has_indexer and impl.indexer.topk_tokens != TOPK:
++            raise ValueError("KVAF decode index sharing requires the same TopK width in every group member")
++        bindings.append((impl, owner))
++    # Validate the entire topology before mutating any attention implementation.
++    for impl, owner in bindings:
++        impl.kvaf_index_owner = owner
++
++
++def grouped_layouts(layouts, groups):
++    targets = {name: layout for layout in layouts for name in layout.layer_names}
++    result = []
++    for names in groups:
++        first = targets[names[0]]
++        width = len(names)
++        for name in names:
++            other = targets[name]
++            if (other.block_size, other.group_ids, other.planes[0].token_bytes) != (
++                first.block_size,
++                first.group_ids,
++                first.planes[0].token_bytes,
++            ):
++                raise ValueError("Grouped KV layers require identical token geometry and scheduler block tables")
++        plane = first.planes[0]
++        packed = replace(
++            plane,
++            token_bytes=plane.token_bytes * width,
++            page_bytes=plane.page_bytes * width,
++            page_stride_bytes=plane.page_bytes * width,
++        )
++        result.append(replace(first, layer_names=names, page_bytes=first.page_bytes * width, planes=(packed,)))
++    return tuple(result)
++
++
++def runtime_weights(target_layouts, slot_alignment=4096, runtime_keys=None):
++    """Physical DDR demand for Target KV pages, including slot alignment."""
++    weights = Counter()
++    runtime_keys = runtime_keys or {}
++    for layout in target_layouts:
++        geometry = (layout.planes[0].token_bytes, layout.block_size)
++        weights[runtime_keys.get(layout.layer_names, geometry)] += layout.page_bytes / layout.block_size
++    for geometry in weights:
++        payload = geometry[0] * geometry[1]
++        allocated = (payload + slot_alignment - 1) // slot_alignment * slot_alignment
++        weights[geometry] *= allocated / payload
++    return weights
++
++
++HISTORY = MAX_QUERIES * TOPK
++TAIL = 3 * BLOCK_SIZE
++SLOTS = HISTORY + TAIL
++TOKEN_BYTES = 656
+diff --git a/vllm_ascend/distributed/kv_transfer/kvaf/prefix_cache.py b/vllm_ascend/distributed/kv_transfer/kvaf/prefix_cache.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e64ccdbe722364c637cd6ec277dc5878f50d27a6
+--- /dev/null
++++ b/vllm_ascend/distributed/kv_transfer/kvaf/prefix_cache.py
+@@ -0,0 +1,658 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bind Target DDR pages to the native vLLM prefix cache lifecycle."""
++
++from __future__ import annotations
++
++from collections import Counter
++from dataclasses import dataclass, field
++from math import lcm
++
++from vllm.distributed.kv_transfer.kv_connector.v1.base import (
++    KVConnectorBase_V1,
++    KVConnectorHandshakeMetadata,
++    KVConnectorMetadata,
++    KVConnectorWorkerMetadata,
++    SupportsHMA,
++)
++
++from .layout import RuntimeKey
++from .state import DDRSlotPool, RequestCacheState, RequestGroupState
++
++DDR_REQUEST_GUARD_PAGES = 2
++
++
++def _ceildiv(value, divisor):
++    return (value + divisor - 1) // divisor
++
++
++@dataclass(frozen=True)
++class Capacity:
++    block_size: int
++    capacities: dict[RuntimeKey, int]
++    slots_per_block: dict[RuntimeKey, int]
++    hbm_pages: int = 0
++    offload_pages: int = 0
++    resident_threshold: int = 0
++
++    @property
++    def logical_pages(self):
++        return min(self.capacities[geometry] // layers for geometry, layers in self.slots_per_block.items())
++
++    def cost(self, num_tokens):
++        blocks = _ceildiv(max(0, num_tokens), self.block_size)
++        return {geometry: blocks * count for geometry, count in self.slots_per_block.items()}
++
++
++@dataclass
++class PrefixBinding:
++    """Target DDR page generation owned by a set of native HBM cache blocks."""
++
++    binding_id: int
++    owner: str
++    page: int
++    members: frozenset[int]
++    ready: bool = False
++
++
++class NativePrefixBindings:
++    """Track resource ownership by native block ID, with no hash lookup."""
++
++    def __init__(self, pool):
++        self.pool = pool
++        self.by_block: dict[int, set[int]] = {}
++        self.entries: dict[int, PrefixBinding] = {}
++        self.retired: set[int] = set()
++        self.next_id = 0
++
++    def install(self):
++        # Scope the hooks to this connector's pool. Both allocation reuse and
++        # explicit invalidation enter the native eviction method.
++        evict = self.pool._maybe_evict_cached_block
++        reset = self.pool.reset_prefix_cache
++
++        def evict_with_binding(block):
++            siblings = self.invalidate((block.block_id,))
++            for block_id in siblings - {block.block_id}:
++                evict(self.pool.blocks[block_id])
++            return evict(block)
++
++        def reset_with_bindings():
++            if not reset():
++                return False
++            self.invalidate(self.by_block)
++            return True
++
++        self.pool._maybe_evict_cached_block = evict_with_binding
++        self.pool.reset_prefix_cache = reset_with_bindings
++
++    def select(self, members, page=0):
++        """Resolve the DDR owner for blocks already selected by vLLM."""
++        candidates = None
++        for block_id in members:
++            owners = self.by_block.get(block_id)
++            if not owners:
++                return None
++            candidates = set(owners) if candidates is None else candidates & owners
++            if not candidates:
++                return None
++        return next(
++            (
++                entry_id
++                for entry_id in sorted(candidates or ())
++                if self.entries[entry_id].ready and self.entries[entry_id].page == page
++            ),
++            None,
++        )
++
++    def attach(self, owner, page, members):
++        binding = PrefixBinding(self.next_id, owner, page, frozenset(members))
++        self.next_id += 1
++        self.entries[binding.binding_id] = binding
++        for block_id in binding.members:
++            self.by_block.setdefault(block_id, set()).add(binding.binding_id)
++        return binding
++
++    def invalidate(self, block_ids):
++        """Detach all linked pages before removing their native hash entries."""
++        pending = set(block_ids)
++        invalidated = set()
++        while pending:
++            block_id = pending.pop()
++            for binding_id in self.by_block.pop(block_id, ()):
++                binding = self.entries.pop(binding_id)
++                self.retired.add(binding_id)
++                invalidated.update(binding.members)
++                for sibling in binding.members - {block_id}:
++                    bindings = self.by_block[sibling]
++                    bindings.remove(binding_id)
++                    if not bindings:
++                        del self.by_block[sibling]
++                    else:
++                        pending.add(sibling)
++        return invalidated
++
++
++class RequestSnapshotStore:
++    def __init__(self, writer):
++        self.writer = writer
++        self.pages = {}
++        geometry = writer.groups[0].geometry
++        weights = Counter(
++            layer.runtime_key
++            for i, layer in enumerate(writer.groups)
++            if i not in getattr(writer, "packed_followers", ())
++        )
++        policy = getattr(writer, "policy", None)
++        threshold = getattr(policy, "resident_threshold", 0)
++        self.capacity = Capacity(
++            geometry[1],
++            {g: writer.slots[g].capacity for g in weights},
++            dict(weights),
++            ((policy.stage_start - geometry[1]) // geometry[1]) if threshold else 0,
++            (policy.slot_capacity // geometry[1]) if threshold else 0,
++            threshold,
++        )
++
++    def retain_pages(self, request_id, pages):
++        """Retain published Target pages once for their native prefix owners."""
++        states = self.writer.requests.get(request_id)
++        if not pages or not states:
++            return ()
++        published = min(len(state.addresses) for state in states)
++        pages = {page: binding for page, binding in pages.items() if page < published}
++        if not pages:
++            return ()
++        ordinals = tuple(pages)
++        targets = []
++        for layer, state in zip(self.writer.groups, states, strict=True):
++            keys = [state.keys[page] for page in ordinals]
++            addresses = [state.addresses[page] for page in ordinals]
++            self.writer.slots[layer.runtime_key].retain(keys)
++            targets.append(zip(keys, addresses, strict=True))
++        self.pages.update(zip(pages.values(), zip(*targets, strict=True), strict=True))
++        return tuple(pages)
++
++    def borrow_pages(self, request_id, binding_ids):
++        """Attach a native prefix hit to the request's Target address table."""
++        pages = [self.pages[binding_id] for binding_id in binding_ids]
++        if request_id in self.writer.requests:
++            raise RuntimeError(f"KVAF request {request_id!r} already has a Target binding")
++        states = []
++        for i, layer in enumerate(self.writer.groups):
++            keys = [page[i][0] for page in pages]
++            addresses = [page[i][1] for page in pages]
++            self.writer.slots[layer.runtime_key].retain(keys)
++            states.append(RequestGroupState(RequestCacheState(layer.geometry[1]), addresses, keys))
++        self.writer.requests[request_id] = states
++
++    def release_pages(self, binding_ids):
++        retired_by_geometry = {}
++        for binding_id in binding_ids:
++            for layer, (key, _) in zip(self.writer.groups, self.pages.pop(binding_id, ())):
++                retired = self.writer.slots[layer.runtime_key].release((key,))
++                retired_by_geometry.setdefault(layer.runtime_key, []).extend(retired)
++        for geometry, keys in retired_by_geometry.items():
++            if keys:
++                self.writer.runtimes[geometry].batch_free(keys)
++                self.writer.slots[geometry].recycle(keys)
++
++
++@dataclass
++class ArchiveMetadata(KVConnectorMetadata):
++    retain_before: dict[str, dict[int, int]]
++    retain_after: dict[str, dict[int, int]]
++    borrow: dict[str, tuple[int, ...]]
++    evict: tuple[int, ...]
++    drop: tuple[str, ...]
++    finish_tokens: dict[str, int] = field(default_factory=dict)
++    hbm_bindings: dict[str, tuple[bool, tuple[int, ...]]] = field(default_factory=dict)
++
++
++@dataclass
++class ArchiveHandshake(KVConnectorHandshakeMetadata):
++    capacity: Capacity
++
++
++@dataclass
++class ArchiveWorkerMetadata(KVConnectorWorkerMetadata):
++    ready: dict[int, set[int]] = field(default_factory=dict)
++    evicted: dict[int, set[int]] = field(default_factory=dict)
++    dropped: dict[str, set[int]] = field(default_factory=dict)
++    unavailable: set[int] = field(default_factory=set)
++
++    def aggregate(self, other):
++        for name in ("ready", "evicted", "dropped"):
++            target = getattr(self, name)
++            for ID, ranks in getattr(other, name).items():
++                target.setdefault(ID, set()).update(ranks)
++        self.unavailable.update(other.unavailable)
++        return self
++
++
++class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
++    def __init__(self, vllm_config, role, kv_cache_config):
++        super().__init__(vllm_config, role, kv_cache_config)
++        self.world_size = vllm_config.parallel_config.tensor_parallel_size
++        self.max_model_len = vllm_config.model_config.max_model_len
++        self.spec_tokens = getattr(vllm_config.speculative_config, "num_speculative_tokens", 0)
++        self.capacity = None
++        self.archive = None
++        self.rank = 0
++        self.bindings = None
++        self._reservations = {}
++        self._hbm_pool = None
++        self._hbm_bindings = {}
++        self._new_hbm_bindings = {}
++        self._request_pages = {}
++        self._admitted = {}
++        self._lookup = None
++        self._cursors = {}
++        self._retains = {}
++        self._borrows = {}
++        self._drops = set()
++        self._finish_tokens = {}
++        self._waiting_retains = {}
++        self._pending_drops = {}
++        self._pending_evictions = {}
++        self._ready_ranks = {}
++        self._dispatched = set()
++        self._processed_metadata = None
++        self._worker_meta = ArchiveWorkerMetadata()
++
++    def bind_kv_cache_manager(self, manager):
++        super().bind_kv_cache_manager(manager)
++        if not manager.enable_caching:
++            return
++        self.bindings = NativePrefixBindings(manager.block_pool)
++        self.bindings.install()
++        coordinator = manager.coordinator
++        self._groups = tuple(
++            (i, group.block_size) for i, group in enumerate(coordinator.single_type_managers) if group.enable_caching
++        )
++        cache_blocks = coordinator.cache_blocks
++        get_computed_blocks = manager.get_computed_blocks
++
++        def cache_with_target(request, num_tokens):
++            cache_blocks(request, num_tokens)
++            self._stage_bindings(request.request_id, coordinator.get_blocks(request.request_id), num_tokens)
++
++        def lookup_with_target(request):
++            blocks, tokens, boundary = get_computed_blocks(request)
++            matched, bindings = self._select_pages(blocks.blocks, tokens)
++            self._lookup = (request.request_id, bindings)
++            if matched < tokens:
++                blocks = manager.truncate_computed_blocks(blocks, matched)
++                boundary = 0
++            return blocks, matched, boundary
++
++        coordinator.cache_blocks = cache_with_target
++        manager.get_computed_blocks = lookup_with_target
++
++    def _members(self, blocks, start, stop):
++        return tuple(
++            block
++            for group, size in self._groups
++            for block in blocks[group][start // size : stop // size]
++            if not block.is_null
++        )
++
++    def _stage_bindings(self, request_id, blocks, tokens):
++        if self.capacity is None or request_id not in self._reservations:
++            return
++        step = self._binding_tokens
++        selected = self._lookup[1] if self._lookup and self._lookup[0] == request_id else ()
++        start = max(self._cursors.get(request_id, 0), len(selected) * self.capacity.block_size)
++        while start + step <= tokens:
++            stop = start + step
++            members = self._members(blocks, start, stop)
++            if not members or any(block.block_hash is None for block in members):
++                break
++            ids = tuple(block.block_id for block in members)
++            first = start // self.capacity.block_size
++            pages = self._request_pages[request_id]
++            for page in range(first, stop // self.capacity.block_size):
++                if page not in pages:
++                    entry = self.bindings.attach(request_id, page, ids)
++                    pages[page] = entry.binding_id
++                    self._retains.setdefault(request_id, {})[page] = entry.binding_id
++            start = stop
++        self._cursors[request_id] = start
++
++    def _select_pages(self, blocks, tokens):
++        bindings = []
++        if self.capacity is None:
++            return 0, ()
++        step = self._binding_tokens
++        for start in range(0, tokens - step + 1, step):
++            stop = start + step
++            members = self._members(blocks, start, stop)
++            ids = [block.block_id for block in members]
++            first = start // self.capacity.block_size
++            selected = [self.bindings.select(ids, page) for page in range(first, stop // self.capacity.block_size)]
++            if any(binding_id is None for binding_id in selected):
++                break
++            bindings.extend(selected)
++        return len(bindings) * self.capacity.block_size, tuple(bindings)
++
++    @property
++    def requires_kv_delivery(self):
++        return False
++
++    def bind_archive(self, archive, rank=0):
++        self.archive = archive
++        self.rank = rank
++
++    def get_handshake_metadata(self):
++        return ArchiveHandshake(self.archive.capacity)
++
++    def set_xfer_handshake_metadata(self, metadata):
++        if len(metadata) != self.world_size:
++            raise ValueError("KVAF capacity handshake must include every TP worker")
++        capacities = [value.capacity for value in metadata.values()]
++        first = capacities[0]
++        if any(
++            (
++                value.block_size,
++                value.slots_per_block,
++                value.capacities.keys(),
++                value.hbm_pages,
++                value.offload_pages,
++                value.resident_threshold,
++            )
++            != (
++                first.block_size,
++                first.slots_per_block,
++                first.capacities.keys(),
++                first.hbm_pages,
++                first.offload_pages,
++                first.resident_threshold,
++            )
++            for value in capacities
++        ):
++            raise ValueError("KVAF workers disagree on Target cache geometry")
++        self.capacity = Capacity(
++            first.block_size,
++            {geometry: min(value.capacities[geometry] for value in capacities) for geometry in first.capacities},
++            first.slots_per_block,
++            first.hbm_pages,
++            first.offload_pages,
++            first.resident_threshold,
++        )
++        if first.resident_threshold:
++            self._hbm_pool = DDRSlotPool(first.hbm_pages)
++
++        if self.bindings is not None:
++            self._binding_tokens = lcm(first.block_size, *(size for _, size in self._groups))
++
++    def _usage_pages(self, request_id, horizon, selected):
++        retained = set(self._dispatched)
++        if self.bindings is not None:
++            retained.update(self.bindings.entries)
++        pages = sum(self._reservations.values()) - self._reservations.get(request_id, 0)
++        for owner, attachments in self._request_pages.items():
++            if owner != request_id:
++                owned = set(attachments.values())
++                retained.update(owned)
++                pages -= len(owned)
++        retained.update(selected)
++        return pages + len(retained) + horizon - len(selected)
++
++    def get_num_new_matched_tokens(self, request, num_computed_tokens):
++        # Target pages are attached to the native local hit. This connector
++        # never supplies additional (external) computed tokens.
++        return 0, False
++
++    def admit_target_ddr(self, request):
++        capacity = self.capacity
++        if capacity is None:
++            raise RuntimeError("KVAF capacity handshake was not completed before scheduling")
++        request_id = request.request_id
++        if request_id in self._pending_drops or request_id in self._drops:
++            return False
++        generation = getattr(request, "num_preemptions", 0)
++        if request_id in self._admitted and self._admitted[request_id] != generation:
++            self._drops.add(request_id)
++            return False
++        selected = self._lookup[1] if self._lookup and self._lookup[0] == request_id else ()
++        horizon = (
++            _ceildiv(
++                min(request.num_prompt_tokens + request.max_tokens, self.max_model_len) + self.spec_tokens,
++                capacity.block_size,
++            )
++            + DDR_REQUEST_GUARD_PAGES
++        )
++        limit = capacity.logical_pages
++        if horizon > limit:
++            raise ValueError(f"KVAF DDR cannot hold request {request_id!r}: pages={horizon}, capacity={limit}")
++        needed = self._usage_pages(request_id, horizon, selected) - limit
++        if needed > 0:
++            if self.bindings is not None:
++                # The free queue is the native eviction order. Attached blocks
++                # in use by another request keep their physical DDR refs.
++                protected = set(selected)
++                for pages in self._request_pages.values():
++                    protected.update(pages.values())
++                needed -= len((self._dispatched - self.bindings.entries.keys()) - protected)
++                free_queue = self._kv_cache_manager.block_pool.free_block_queue
++                for block in free_queue.get_all_free_blocks() if needed > 0 else ():
++                    if needed <= 0:
++                        break
++                    related = self.bindings.by_block.get(block.block_id)
++                    if related and not related.intersection(protected):
++                        before = len(self.bindings.retired - protected)
++                        self._kv_cache_manager.evict_blocks({block.block_id})
++                        needed -= len(self.bindings.retired - protected) - before
++            return False
++        if self._hbm_pool is not None and request_id not in self._hbm_bindings:
++            length = min(request.num_prompt_tokens + request.max_tokens, self.max_model_len)
++            resident = length <= capacity.resident_threshold
++            count = _ceildiv(length + self.spec_tokens, capacity.block_size) if resident else capacity.offload_pages
++            if count > capacity.hbm_pages:
++                raise ValueError(f"KVAF request {request_id!r} needs {count} HBM pages, pool has {capacity.hbm_pages}")
++            if count > capacity.hbm_pages - len(self._hbm_pool.references):
++                return False
++            # Page zero stays reserved for invalid and padded lookups.
++            self._hbm_bindings[request_id] = (resident, tuple(page + 1 for page in self._hbm_pool.take(count)))
++        self._reservations[request_id] = horizon
++        self._request_pages.setdefault(request_id, {})
++        return True
++
++    def _release_hbm_binding(self, request_id):
++        binding = self._hbm_bindings.pop(request_id, None)
++        if binding is not None:
++            self._hbm_pool.recycle(self._hbm_pool.release(page - 1 for page in binding[1]))
++
++    def cancel_target_ddr_admission(self, request_id):
++        if request_id not in self._admitted:
++            self._release_hbm_binding(request_id)
++            self._reservations.pop(request_id, None)
++            self._request_pages.pop(request_id, None)
++
++    def update_state_after_alloc(self, request, blocks, num_external_tokens):
++        request_id = request.request_id
++        if request_id not in self._admitted and request_id in self._hbm_bindings:
++            self._new_hbm_bindings[request_id] = self._hbm_bindings[request_id]
++        self._admitted[request_id] = getattr(request, "num_preemptions", 0)
++        selected = self._lookup[1] if self._lookup and self._lookup[0] == request_id else ()
++        self._lookup = None
++        if selected:
++            self._request_pages[request_id].update(enumerate(selected))
++            self._borrows[request_id] = selected
++
++    def request_finished_all_groups(self, request, block_ids):
++        if request.request_id in self._reservations:
++            self._drops.add(request.request_id)
++            computed = max(0, request.num_computed_tokens - getattr(request, "num_in_flight_tokens", 0))
++            self._finish_tokens[request.request_id] = min(
++                computed, max(request.num_prompt_tokens, request.num_tokens - 1)
++            )
++        return False, None
++
++    def request_finished(self, request, block_ids):
++        return self.request_finished_all_groups(request, (block_ids,))
++
++    def build_connector_meta(self, scheduler_output):
++        for request_id in self._reservations.keys() - self._admitted.keys():
++            self.cancel_target_ddr_admission(request_id)
++        self._lookup = None
++        preempted = getattr(scheduler_output, "preempted_req_ids", None) or ()
++        self._drops.update(request_id for request_id in preempted if request_id in self._reservations)
++        before, after = {}, {}
++        for request_id, pages in self._retains.items():
++            live = {page: binding for page, binding in pages.items() if binding in self.bindings.entries}
++            if live:
++                target = after if request_id in scheduler_output.num_scheduled_tokens else before
++                target[request_id] = live
++                self._dispatched.update(live.values())
++        self._retains.clear()
++        evict = ()
++        if self.bindings is not None:
++            evict = tuple(sorted(self.bindings.retired & self._dispatched))
++            for binding_id in evict:
++                self._pending_evictions[binding_id] = set()
++            self.bindings.retired.clear()
++        drops = tuple(sorted(self._drops - self._pending_drops.keys()))
++        for request_id in drops:
++            self._pending_drops[request_id] = set()
++            self._cursors.pop(request_id, None)
++        self._drops.clear()
++        borrow, self._borrows = self._borrows, {}
++        finish_tokens, self._finish_tokens = self._finish_tokens, {}
++        hbm_bindings, self._new_hbm_bindings = self._new_hbm_bindings, {}
++        return ArchiveMetadata(before, after, borrow, evict, drops, finish_tokens, hbm_bindings)
++
++    def update_connector_output(self, connector_output):
++        metadata = connector_output.kv_connector_worker_meta
++        if metadata is None:
++            return
++        for binding_id in metadata.unavailable:
++            entry = self.bindings.entries.get(binding_id)
++            if entry is not None:
++                self._kv_cache_manager.evict_blocks(entry.members)
++        for binding_id, ranks in metadata.ready.items():
++            entry = self.bindings.entries.get(binding_id)
++            if entry is not None:
++                done = self._ready_ranks.setdefault(binding_id, set())
++                done.update(ranks)
++                if len(done) == self.world_size:
++                    entry.ready = True
++                    del self._ready_ranks[binding_id]
++        for binding_id, ranks in metadata.evicted.items():
++            done = self._pending_evictions[binding_id]
++            done.update(ranks)
++            if len(done) == self.world_size:
++                del self._pending_evictions[binding_id]
++                self._dispatched.remove(binding_id)
++                self._ready_ranks.pop(binding_id, None)
++        for request_id, ranks in metadata.dropped.items():
++            done = self._pending_drops[request_id]
++            done.update(ranks)
++            if len(done) == self.world_size:
++                del self._pending_drops[request_id]
++                self._reservations.pop(request_id, None)
++                self._request_pages.pop(request_id, None)
++                self._admitted.pop(request_id, None)
++                self._release_hbm_binding(request_id)
++
++    def has_pending_push_work(self):
++        return bool(
++            self._retains
++            or self._drops
++            or self._pending_drops
++            or self._pending_evictions
++            or (self.bindings is not None and self.bindings.retired)
++        )
++
++    def has_pending_block_frees(self):
++        return self.has_pending_push_work()
++
++    def reset_cache(self):
++        if self._reservations:
++            return False
++        return self.bindings is None or self.bindings.pool.reset_prefix_cache()
++
++    def _queue_retains(self, jobs):
++        for request_id, pages in jobs.items():
++            self._waiting_retains.setdefault(request_id, {}).update(pages)
++
++    def _retain_published(self, request_id, metadata):
++        pages = self._waiting_retains.get(request_id)
++        if not pages:
++            return
++        for page in self.archive.retain_pages(request_id, pages):
++            metadata.ready[pages.pop(page)] = {self.rank}
++        if not pages:
++            del self._waiting_retains[request_id]
++
++    def handle_preemptions(self, kv_connector_metadata):
++        metadata = kv_connector_metadata
++        if metadata is self._processed_metadata:
++            return
++        self._queue_retains(metadata.retain_before)
++        if metadata.evict:
++            evicted = set(metadata.evict)
++            for request_id, pages in tuple(self._waiting_retains.items()):
++                remaining = {page: binding for page, binding in pages.items() if binding not in evicted}
++                if remaining:
++                    self._waiting_retains[request_id] = remaining
++                else:
++                    del self._waiting_retains[request_id]
++        writer = self.archive.writer
++        for request_id in metadata.drop:
++            pages = self._waiting_retains.get(request_id)
++            if pages:
++                block_size = self.archive.capacity.block_size
++                valid_pages = metadata.finish_tokens.get(request_id, 0) // block_size
++                end = max((page + 1 for page in pages if page < valid_pages), default=0)
++                states = writer.requests.get(request_id)
++                # Preserve the old finish-time flush for finalized pages. A
++                # preemption can only keep pages already published by Put.
++                if end and states and any(len(state.addresses) < end for state in states):
++                    writer.policy.publish(request_id, end * block_size)
++                elif writer.pending_put is not None and request_id in writer.pending_put[1]:
++                    writer.poll_put(wait=True)
++                self._retain_published(request_id, self._worker_meta)
++                self._worker_meta.unavailable.update(self._waiting_retains.pop(request_id, {}).values())
++        writer.release_requests(metadata.drop)
++        if metadata.hbm_bindings:
++            writer.policy.hbm_bindings.update(metadata.hbm_bindings)
++        self._worker_meta.dropped.update({request_id: {self.rank} for request_id in metadata.drop})
++        for request_id, bindings in metadata.borrow.items():
++            self.archive.borrow_pages(request_id, bindings)
++        # Request references acquired by this step survive cache eviction.
++        self.archive.release_pages(metadata.evict)
++        self._worker_meta.evicted.update({binding_id: {self.rank} for binding_id in metadata.evict})
++        self._processed_metadata = metadata
++
++    def publish_prefix_pages(self, metadata, output):
++        self._queue_retains(metadata.retain_after)
++        if self._waiting_retains:
++            worker_meta = output.kv_connector_worker_meta or ArchiveWorkerMetadata()
++            for request_id in tuple(self._waiting_retains):
++                self._retain_published(request_id, worker_meta)
++            if worker_meta.ready:
++                output.kv_connector_worker_meta = worker_meta
++
++    def start_load_kv(self, forward_context, **kwargs):
++        self.handle_preemptions(self._get_connector_metadata())
++
++    def get_finished(self, finished_req_ids):
++        return None, None
++
++    def build_connector_worker_meta(self):
++        metadata, self._worker_meta = self._worker_meta, ArchiveWorkerMetadata()
++        return metadata if metadata.ready or metadata.evicted or metadata.dropped or metadata.unavailable else None
++
++    def register_kv_caches(self, kv_caches):
++        # The runner binds the finalized Target pools later.
++        pass
++
++    def wait_for_layer_load(self, layer_name):
++        pass
++
++    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
++        pass
++
++    def wait_for_save(self):
++        # Archive tasks finish before forward. No per-layer save or decode wait.
++        pass
+diff --git a/vllm_ascend/patch/platform/patch_balance_schedule.py b/vllm_ascend/patch/platform/patch_balance_schedule.py
+index dd3de6b03026b944ec3baa470091265b64de9000..0511a628d37b46700aa2c7d5799ef813880fccad 100644
+--- a/vllm_ascend/patch/platform/patch_balance_schedule.py
++++ b/vllm_ascend/patch/platform/patch_balance_schedule.py
+@@ -10,15 +10,20 @@ rank reaches that decision independently from the same gathered snapshot --
+ there is no leader. See ``docs/.../balance_schedule_refactor.md`` for the
+ design.
+
+-The ``schedule()`` body is a verbatim copy of the **v0.24.0** release tag's
+-``Scheduler.schedule()`` (the production pin), plus exactly three balance
++KVAF additionally limits each step to one prompt-computing request so its
++four-layer prefill history workspace can be shared across requests. Async
++receive-only jobs do not consume that slot. Both the original base entry
++point (used by AsyncScheduler) and this subclass reach the same policy.
++
++The ``schedule()`` body follows the pinned upstream release's
++``Scheduler.schedule()``, plus the KVAF prefill limit and three balance
+ deltas: (1) the disabled-path early return that delegates to ``super()``,
+ (2) the ``balance_flag`` break inside the WAITING loop
+ (``any-rank-at-cap => global freeze``), and (3) ``if request_queue is None:
+ break`` in place of upstream's ``assert request_queue is not None`` (so a
+ drained-rank schedule does not assert when balance defers admission). Both
+ supported vLLM refs expose ``schedule(throttle_prefills=False)``, so the
+-disabled fast path forwards that argument directly.
++disabled fast path forwards that argument to the original upstream method.
+
+ The engine-core side is NOT copied: ``BalanceDPEngineCoreProc`` hooks
+ ``_has_global_unfinished_reqs`` (called every iteration by upstream's
+@@ -57,6 +62,7 @@ touch configs that don't use it, e.g. PD-disaggregated recompute).
+ """
+
+ import time
++from functools import wraps
+
+ import torch
+ import torch.distributed as dist
+@@ -161,8 +167,12 @@ class BalanceScheduler(Scheduler):
+         dist.all_gather(self.balance_queue, running_tensor, group=self.dp_group)
+
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+-        if not self._balance_enabled:
+-            return super().schedule(throttle_prefills)
++        single_prefill = (self.vllm_config.additional_config or {}).get("kvaf_config", {}).get("enabled", False)
++        balance_enabled = getattr(self, "_balance_enabled", False)
++        if not balance_enabled and not single_prefill:
++            return _upstream_schedule(self, throttle_prefills)
++        admit_target_ddr = getattr(type(self.connector), "admit_target_ddr", None)
++        prefill_request_id = None
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+@@ -237,6 +247,14 @@ class BalanceScheduler(Scheduler):
+                 req_index += 1
+                 continue
+
++            if (
++                single_prefill
++                and prefill_request_id is not None
++                and request.num_computed_tokens < request.num_prompt_tokens
++            ):
++                req_index += 1
++                continue
++
+             num_new_tokens = (
+                 request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
+             )
+@@ -329,6 +347,8 @@ class BalanceScheduler(Scheduler):
+                     else:
+                         preempted_req = self.running.pop()
+
++                    if preempted_req.request_id == prefill_request_id:
++                        prefill_request_id = None
+                     self._preempt_request(preempted_req, scheduled_timestamp)
+                     preempted_reqs.append(preempted_req)
+                     if preempted_req == request:
+@@ -340,6 +360,8 @@ class BalanceScheduler(Scheduler):
+                 break
+
+             # Schedule the request.
++            if single_prefill and request.num_computed_tokens < request.num_prompt_tokens:
++                prefill_request_id = request.request_id
+             scheduled_running_reqs.append(request)
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+@@ -398,7 +420,7 @@ class BalanceScheduler(Scheduler):
+                 # Keep admission balanced across DP ranks: if any rank was at
+                 # the running cap after the previous step, stop admitting new
+                 # waiting requests on every rank.
+-                if max(t.item() for t in self.balance_queue) == self.max_num_running_reqs:
++                if balance_enabled and max(t.item() for t in self.balance_queue) == self.max_num_running_reqs:
+                     break
+
+                 request_queue = self._select_waiting_queue_for_scheduling()
+@@ -598,6 +620,16 @@ class BalanceScheduler(Scheduler):
+                 limit_lookahead_tokens = load_kv_async and self.use_eagle
+                 effective_lookahead_tokens = 0 if limit_lookahead_tokens else self.num_lookahead_tokens
+
++                if (
++                    single_prefill
++                    and prefill_request_id is not None
++                    and not load_kv_async
++                    and num_computed_tokens < request.num_prompt_tokens
++                ):
++                    request_queue.pop_request()
++                    step_skipped_waiting.prepend_request(request)
++                    continue
++
+                 # Determine if we need to allocate cross-attention blocks.
+                 num_encoder_tokens = 0
+                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
+@@ -611,6 +643,15 @@ class BalanceScheduler(Scheduler):
+                     # avoid deadlock and predictable preemptions.
+                     reserved_blocks = self._inflight_prefill_reserved_blocks()
+
++                # KVAF lookup is read-only. Reserve DDR only for a request
++                # that passed the prefill limit and all other scheduling gates.
++                if admit_target_ddr is not None and not admit_target_ddr(self.connector, request):
++                    if request.has_encoder_inputs:
++                        self.encoder_cache_manager.free(request)
++                    request_queue.pop_request()
++                    step_skipped_waiting.prepend_request(request)
++                    continue
++
+                 new_blocks = self.kv_cache_manager.allocate_slots(
+                     request,
+                     num_new_tokens,
+@@ -626,6 +667,8 @@ class BalanceScheduler(Scheduler):
+                 )
+
+                 if new_blocks is None:
++                    if admit_target_ddr is not None:
++                        self.connector.cancel_target_ddr_admission(request_id)
+                     # The request cannot be scheduled.
+
+                     # NOTE: we need to untouch the request from the encode cache
+@@ -687,6 +730,8 @@ class BalanceScheduler(Scheduler):
+                 if self.lora_config and request.lora_request:
+                     scheduled_loras.add(request.lora_request.lora_int_id)
+                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
++                if single_prefill and num_computed_tokens < request.num_prompt_tokens:
++                    prefill_request_id = request_id
+                 num_scheduled_tokens[request_id] = num_new_tokens
+                 token_budget -= num_new_tokens
+                 request.status = RequestStatus.RUNNING
+@@ -897,3 +942,19 @@ class BalanceDPEngineCoreProc(DPEngineCoreProc):
+ _sched_mod.Scheduler = BalanceScheduler
+
+ # The patch for engine core has been moved to patch_engine_core.py
++
++
++# AsyncScheduler may already have imported the original base class. Patch its
++# inherited entry point too; keep its _update_after_schedule implementation and
++# placeholder handling intact. Non-KVAF calls retain the upstream scheduler.
++_upstream_schedule = Scheduler.schedule
++
++
++@wraps(_upstream_schedule)
++def _schedule_with_kvaf_prefill_limit(self, throttle_prefills=False):
++    if (self.vllm_config.additional_config or {}).get("kvaf_config", {}).get("enabled", False):
++        return BalanceScheduler.schedule(self, throttle_prefills)
++    return _upstream_schedule(self, throttle_prefills)
++
++
++Scheduler.schedule = _schedule_with_kvaf_prefill_limit
+diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
+index e0051324eff6121d94bade2ac380e451e37bf9bf..a00c264b43f8a7fd23e9dbeeac1cc417a5210842 100644
+--- a/vllm_ascend/platform.py
++++ b/vllm_ascend/platform.py
+@@ -353,6 +353,11 @@ class NPUPlatform(Platform):
+     @classmethod
+     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+         """Apply Ascend-specific defaults."""
++        if (vllm_config.additional_config or {}).get("kvaf_config", {}).get("enabled", False):
++            from vllm.config.kv_transfer import KVTransferConfig
++
++            if vllm_config.kv_transfer_config is None:
++                vllm_config.kv_transfer_config = KVTransferConfig(kv_connector="KVAFConnector", kv_role="kv_both")
+
+         # TODO: Remove this memory-saving capture-size override and its ceiling
+         # restoration once MC2 is no longer used.

@@ -1,0 +1,2062 @@
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/CMakeLists.txt b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae3fb1e778aa7ab24e7eedc4f4e2262d0c44c262
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/CMakeLists.txt
+@@ -0,0 +1,75 @@
++cmake_minimum_required(VERSION 3.16)
++project(kvip_lifetch_ubmem LANGUAGES C CXX)
++set(CMAKE_BUILD_TYPE Release)
++set(CMAKE_POSITION_INDEPENDENT_CODE ON)
++set(RUN_MODE npu CACHE STRING "UBmem requires real NPU execution")
++set(SOC_VERSION "" CACHE STRING "Exact active Ascend950 SoC")
++set(ASCEND_CANN_PACKAGE_PATH "" CACHE PATH "Matching CANN installation")
++set(KVAF_INCLUDE "" CACHE PATH "KVAF access_operator/include")
++if(NOT RUN_MODE STREQUAL "npu" OR NOT SOC_VERSION MATCHES "^Ascend950[A-Za-z0-9_]+$")
++  message(FATAL_ERROR "UBmem fusion needs RUN_MODE=npu and explicit active Ascend950 SOC_VERSION")
++endif()
++if(NOT EXISTS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
++  message(FATAL_ERROR "Matching CANN AscendC CMake package is absent")
++endif()
++if(NOT EXISTS "${KVAF_INCLUDE}/ubmem/fused_batch_get_device.h")
++  message(FATAL_ERROR "KVAF UBmem device Get header is missing: ${KVAF_INCLUDE}")
++endif()
++include("${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
++set(KVIP_STREAMING_UBMEM ON)
++set(_streaming "${CMAKE_CURRENT_SOURCE_DIR}/../lightning_indexer_with_fetch")
++set(_definitions
++  TOKEN_BYTES=656 SIM_Q=4 SIM_CAPTURE_HITS=1
++  V9_UBMEM=1 V9_UBPIPE_DEPTH=8 V9_UBPIPE_ROWS=4 V9_WINDOW_UBPIPE_DEPTH=8
++  V9_WINDOW_COPY_ENGINE=0 V9_WINDOW_SCAN_FUSED=0 V9_WINDOW_PREPARED_GROUPS=0
++  V9_PHASE_PROFILING=0 V9_INTERMEDIATE_PROFILING=0 V9_FUSED_LIFECYCLE=0
++  V9_DEDICATED_SERVICE=0 V9_SIMULATION=0 V9_LI2_PREFETCH=0 V9_BATCH_POST=2
++  V9_PARTIAL_SCAN_SIMD=1 V9_USER_UB_BYTES=223232 ROTATION_PUBLISH_TILES=1)
++if(KVIP_STREAMING_UBMEM)
++ list(APPEND _definitions KVIP_STREAMING_LI=1 KVIP_STREAMING_UBMEM=1 KVIP_FUSE_QUERY_WORK=1 KVIP_OUTPUT_WORKER=1)
++endif()
++set(_device_options)
++foreach(_definition IN LISTS _definitions)
++  list(APPEND _device_options "-D${_definition}")
++endforeach()
++# Compile the two fixed KV row pipelines into the same library. The LI
++# geometry and host launches remain runtime-driven; only row-copy tiling differs.
++set(_kernel_libraries)
++foreach(_width IN ITEMS 656 2624)
++  set(_target "kvip_ubmem_kernel_${_width}")
++  set(_width_options ${_device_options})
++  list(FILTER _width_options EXCLUDE REGEX "^-DTOKEN_BYTES=")
++  list(APPEND _width_options "-DTOKEN_BYTES=${_width}")
++  foreach(_name IN ITEMS init)
++    list(APPEND _width_options "-Dkvip_ubmem_${_name}_kernel=kvip_ubmem_${_width}_${_name}_kernel")
++  endforeach()
++  set(_sources op_kernel/lifecycle.cpp)
++  if(KVIP_STREAMING_UBMEM)
++    list(APPEND _sources "${_streaming}/op_kernel/indexer.cpp" "${_streaming}/op_kernel/streaming.cpp")
++    foreach(_suffix IN ITEMS "" _1 _2 _3)
++      list(APPEND _width_options "-Dv9_li_kernel${_suffix}=kvip_ubmem_${_width}_li_kernel${_suffix}")
++    endforeach()
++    foreach(_entry IN ITEMS v9_streaming_resolve_update v9_counter_calibration v9_query_fetch_only)
++      list(APPEND _width_options "-D${_entry}=${_entry}_${_width}")
++    endforeach()
++  endif()
++  ascendc_library(${_target} STATIC ${_sources})
++  if(KVIP_STREAMING_UBMEM)
++    ascendc_include_directories(${_target} PRIVATE "${_streaming}/op_kernel" "${_streaming}/op_kernel/indexer"
++      "${CMAKE_CURRENT_SOURCE_DIR}/../lightning_indexer_with_fetch/op_kernel")
++  endif()
++  ascendc_include_directories(${_target} PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel"
++    "${CMAKE_CURRENT_SOURCE_DIR}/../lightning_indexer_with_fetch/op_kernel/indexer"
++    "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/controller"
++    "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/copy"
++    "${KVAF_INCLUDE}"
++    "${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/asc/include")
++  ascendc_compile_options(${_target} PRIVATE ${_width_options} -O2 -g --cce-auto-sync=off
++    -mllvm -user-reserved-ub-size=223232)
++  list(APPEND _kernel_libraries ${_target})
++endforeach()
++add_library(kvip_lifetch_ubmem SHARED op_host/launch.cpp)
++target_include_directories(kvip_lifetch_ubmem PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
++target_compile_definitions(kvip_lifetch_ubmem PRIVATE ${_definitions})
++target_link_libraries(kvip_lifetch_ubmem PRIVATE ${_kernel_libraries} host_intf_pub ascendcl)
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/api.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/api.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..15810d5c0d6e040114b26a30b26c6a6b4e452364
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/api.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include <stdint.h>
++#include "../../lightning_indexer_with_fetch/include/runtime_shape.h"
++
++// All pointers refer to caller-owned, persistent NPU buffers. forward only
++// enqueues work on stream. The caller holds its arena lease until stream work
++// completes and every captured graph referring to these addresses is gone.
++// bindings: 15 uint64 words, same LI tensor order as the KVIP LI/Fetch API.
++// update: 26 uint64 words; UBmem replaces the transport fields at 12 and 13
++// with ubmemStatus and UbmemRegion, respectively. No queue handle is accepted.
++extern "C" {
++uint32_t kvip_lifetch_streaming_forward(void* bindings, void* update, void* workspace, void* stream, const rotating::RuntimeShape* shape, uint32_t workers);
++
++uint32_t kvip_ubmem_abi_version();
++uint32_t kvip_ubmem_context_bytes();
++uint32_t kvip_ubmem_region_bytes();
++uint32_t kvip_ubmem_status_bytes();
++uint32_t v9_init(void* bindings,void* stream,const rotating::RuntimeShape* shape);
++uint32_t v9_li(void* bindings,void* stream,const rotating::RuntimeShape* shape);
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/context.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/context.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..434a42120d9adbfe4f287e6917180bead5486b4f
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/context.h
+@@ -0,0 +1,91 @@
++#pragma once
++#include <stdint.h>
++static_assert(V9_UBPIPE_DEPTH == 1 || V9_UBPIPE_DEPTH == 8, "Invalid UBmem pipeline depth");
++static_assert(V9_UBPIPE_ROWS == 1 || V9_UBPIPE_ROWS == 4, "Invalid UBmem rows per pipeline stage");
++static_assert(V9_UBPIPE_DEPTH != 1 || V9_UBPIPE_ROWS == 1, "Serial UBmem requires one row per stage");
++#include "ubmem_abi.h"
++#include "../../lightning_indexer_with_fetch/include/runtime_shape.h"
++namespace rotating {
++constexpr uint32_t kTop = 2048, kSlots = 8192, kTokenBytes = TOKEN_BYTES;
++constexpr uint32_t kMaxRounds = 32, kRowStatusWords = 32, kFinalStateWords = 288;
++struct alignas(128) FinalPost {
++    uint32_t count, pending, error, deferred, descriptor;
++    uint32_t nonconflicting;
++    uint64_t head;
++};
++
++static_assert(sizeof(FinalPost)==128,"Final post must own a cache line");
++struct alignas(128) Progress { uint32_t end[32]; };
++struct alignas(128) Row {
++    uint64_t reserved0, reserved1, addresses, output; // former transport slots; always zero
++    uint32_t slots, requests, suppressed, error;
++    uint32_t consumed[4];
++    uint32_t epochCount[kMaxRounds], epochSuppressed[kMaxRounds];
++    uint32_t snapshot[kMaxRounds][4];
++    uint32_t limit, prefetchLimit, copyLimit, pending;
++    uint64_t reserved2;
++    uint32_t epochOrder[kMaxRounds], sequence;
++    uint32_t finalRequests, finalPending;
++    union { uint64_t finalCompleted; uint64_t finalHead; };
++    uint64_t finalBegin, finalEnd;
++};
++struct alignas(128) Event {
++    uint64_t begin, end;
++    uint32_t core, epoch, complete, skipped;
++    uint64_t waitBegin;
++    uint64_t scanTicks, candidateTicks, postTicks, bitmapBytes, candidateCount, postedCount;
++    uint32_t pad[10];
++};
++struct Context {
++    uint64_t progress, rows, mapping, locations, events, hits, selected, owners;
++    uint64_t reservedArgs, sourceBlocks, sourceOffsets, destinations, count, rowStatus, reservedFinalStatus;
++    uint32_t prefetchLimit, windowLimit;
++    uint64_t ubmemRegion, ubmemStatus;
++    uint64_t lruSlots, reservedHot, changes, queryEnds;
++    uint64_t fallbackAddresses, reservedFallbackValid, hotValid;
++    uint64_t rowOwners, tokenAddresses, addressStride, outputStride, tailBounds;
++    uint64_t changeSlots, changeCount;
++    RuntimeShape shape;
++};
++static_assert(sizeof(Row) == 1024 && sizeof(Event) == 128 && sizeof(Context) == 336,
++              "V9 ABI layout changed");
++#if defined(__CCE_AICORE__)
++__aicore__ inline RuntimeShape LoadRuntimeShape(const __gm__ Context* ctx) {
++    RuntimeShape result;
++    auto input=reinterpret_cast<const __gm__ uint32_t*>(&ctx->shape);
++    auto output=reinterpret_cast<uint32_t*>(&result);
++    for(uint32_t i=0;i<sizeof(result)/sizeof(uint32_t);++i)output[i]=input[i];
++    return result;
++}
++#endif
++// Runtime schedule follows the same hot-first geometry as URMA.
++#if defined(__CCE_AICORE__)
++#define UB_SCHEDULE_DEVICE __aicore__
++#else
++#define UB_SCHEDULE_DEVICE
++#endif
++UB_SCHEDULE_DEVICE inline uint32_t RuntimeTrigger(uint32_t history,uint32_t resident,uint32_t rounds,uint32_t epoch) {
++    return resident/128 + ((history-resident)/128)*epoch/(rounds>1?rounds-1:1);
++}
++UB_SCHEDULE_DEVICE inline bool IsTrigger(uint32_t history,uint32_t resident,uint32_t rounds,uint32_t tile) {
++    for(uint32_t epoch=0;epoch<rounds;++epoch)
++        if(RuntimeTrigger(history,resident,rounds,epoch)==tile)return true;
++    return false;
++}
++UB_SCHEDULE_DEVICE inline int32_t EpochAt(uint32_t batch,uint32_t history,uint32_t resident,uint32_t split,
++    uint32_t rounds,uint32_t serviceAics,uint32_t tile,uint32_t core) {
++    uint32_t rank=split?(core%2)*batch+core/2:core,epoch=rank/serviceAics;
++    return epoch<rounds && RuntimeTrigger(history,resident,rounds,epoch)==tile ? int32_t(epoch) : -1;
++}
++UB_SCHEDULE_DEVICE inline uint32_t ServiceRank(uint32_t batch,uint32_t split,uint32_t core) {return split?(core%2)*batch+core/2:core;}
++UB_SCHEDULE_DEVICE inline bool IsTrigger(const RuntimeShape& s,uint32_t tile) {
++    return IsTrigger(s.history,s.resident,s.rounds,tile);
++}
++UB_SCHEDULE_DEVICE inline int32_t EpochAt(const RuntimeShape& s,uint32_t tile,uint32_t core) {
++    return EpochAt(s.batch,s.history,s.resident,s.splitQ,s.rounds,s.serviceAics,tile,core);
++}
++#define LIFETCH_HOT_FIRST_WINDOWS
++#include "../../common/lifetch/sequence_schedule.h"
++#undef LIFETCH_HOT_FIRST_WINDOWS
++#undef UB_SCHEDULE_DEVICE
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/ubmem_abi.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/ubmem_abi.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3775dad5df4016a8906709798416256e99b90c5f
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/include/ubmem_abi.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <stdint.h>
++
++// This descriptor belongs to a lease on same-host physical pages. A peer VA
++// alone is never accepted as a device address. The host binding keeps the
++// mapping owner alive until every using graph has been destroyed.
++namespace rotating {
++constexpr uint64_t kUbmemMagic = 0x55424d454d563931ULL;
++constexpr uint64_t kUbmemVersion = 1;
++constexpr uint64_t kUbmemHostLocal = 1;
++constexpr uint32_t kUbmemStatusWords = 16;
++constexpr uint32_t kUbmemInvalidRegion = 0x10000;
++constexpr uint32_t kUbmemInvalidAddress = 0x20000;
++constexpr uint32_t kUbmemIncomplete = 0x40000;
++struct alignas(128) UbmemRegion {
++    uint64_t magic, version, peerBase, mappedBase, bytes, generation;
++    uint64_t outputBase, outputBytes, device, locality;
++};
++static_assert(sizeof(UbmemRegion) == 128, "UBmem region ABI changed");
++#if defined(__CCE_AICORE__)
++#define V9_ADDRESS_FN __aicore__
++#else
++#define V9_ADDRESS_FN
++#endif
++V9_ADDRESS_FN inline bool UbmemRange(uint64_t base, uint64_t bytes) {
++    return base && bytes && bytes <= UINT64_MAX - base;
++}
++V9_ADDRESS_FN inline bool UbmemTranslate(uint64_t peerBase, uint64_t mappedBase,
++    uint64_t bytes, uint64_t address, uint64_t width, uint64_t& mapped) {
++    if (!UbmemRange(peerBase, bytes) || !UbmemRange(mappedBase, bytes) ||
++        address < peerBase || !width || width > bytes) return false;
++    uint64_t offset = address - peerBase;
++    if (offset > bytes - width) return false;
++    mapped = mappedBase + offset;
++    return true;
++}
++#undef V9_ADDRESS_FN
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_host/launch.cpp b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_host/launch.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..843e8f84f77a4e4149204db16522c4678b46b16c
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_host/launch.cpp
+@@ -0,0 +1,81 @@
++#include "api.h"
++#include "context.h"
++
++extern "C" uint32_t kvip_prepare_shape(rotating::RuntimeShape* shape) { return rotating::PrepareShape(shape); }
++
++#define ENTRY(api,kernel,blocks) \
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_656_##kernel##_kernel(uint32_t,void*,void*); \
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_2624_##kernel##_kernel(uint32_t,void*,void*); \
++extern "C" uint32_t api(void* bindings,void* stream,const rotating::RuntimeShape* shape) { \
++    if(!bindings || !stream || !shape)return 100000; \
++    if(shape->tokenBytes==656)return aclrtlaunch_kvip_ubmem_656_##kernel##_kernel(blocks,stream,bindings); \
++    if(shape->tokenBytes==2624)return aclrtlaunch_kvip_ubmem_2624_##kernel##_kernel(blocks,stream,bindings); \
++    return 100000; }
++ENTRY(v9_init,init,shape->batch)
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_656_li_kernel(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_656_li_kernel_1(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_656_li_kernel_2(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_656_li_kernel_3(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_2624_li_kernel(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_2624_li_kernel_1(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_2624_li_kernel_2(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_kvip_ubmem_2624_li_kernel_3(uint32_t,void*,void*);
++extern "C" uint32_t v9_li(void* bindings,void* stream,const rotating::RuntimeShape* shape) {
++ if(!shape)return 100000;
++ if(shape->tokenBytes==656) {
++#define LI_LAUNCH_0 aclrtlaunch_kvip_ubmem_656_li_kernel
++#define LI_LAUNCH_1 aclrtlaunch_kvip_ubmem_656_li_kernel_1
++#define LI_LAUNCH_2 aclrtlaunch_kvip_ubmem_656_li_kernel_2
++#define LI_LAUNCH_3 aclrtlaunch_kvip_ubmem_656_li_kernel_3
++#include "../../common/lifetch/li_launch.h"
++#undef LI_LAUNCH_0
++#undef LI_LAUNCH_1
++#undef LI_LAUNCH_2
++#undef LI_LAUNCH_3
++ }
++ if(shape->tokenBytes==2624) {
++#define LI_LAUNCH_0 aclrtlaunch_kvip_ubmem_2624_li_kernel
++#define LI_LAUNCH_1 aclrtlaunch_kvip_ubmem_2624_li_kernel_1
++#define LI_LAUNCH_2 aclrtlaunch_kvip_ubmem_2624_li_kernel_2
++#define LI_LAUNCH_3 aclrtlaunch_kvip_ubmem_2624_li_kernel_3
++#include "../../common/lifetch/li_launch.h"
++#undef LI_LAUNCH_0
++#undef LI_LAUNCH_1
++#undef LI_LAUNCH_2
++#undef LI_LAUNCH_3
++ }
++ return 100000;
++}
++#define VALUE(name,value) extern "C" uint32_t name() {return value;}
++VALUE(kvip_ubmem_abi_version,3)
++VALUE(kvip_ubmem_context_bytes,sizeof(rotating::Context))
++VALUE(kvip_ubmem_region_bytes,sizeof(rotating::UbmemRegion))
++VALUE(kvip_ubmem_status_bytes,rotating::kUbmemStatusWords*sizeof(uint64_t))
++extern "C" uint32_t v9_window_trigger_tile(uint32_t epoch,const rotating::RuntimeShape* shape) {
++    return shape && epoch<shape->rounds?rotating::RuntimeTrigger(shape->history,shape->resident,shape->rounds,epoch):0;
++}
++
++#include "../../lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
++extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update_656(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_v9_streaming_resolve_update_2624(uint32_t,void*,void*);
++extern "C" uint32_t aclrtlaunch_v9_counter_calibration_656(uint32_t,void*,void*);
++extern "C" uint32_t kvip_counter_calibration(void* output,void* stream){
++ if(!output||!stream)return 100000;
++ return aclrtlaunch_v9_counter_calibration_656(1,stream,output);
++}
++extern "C" uint32_t kvip_streaming_resolver_cores(){return pipeline_ab::kResolveCores;}
++extern "C" uint32_t kvip_streaming_flag_count(){return pipeline_ab::kFlagCount;}
++extern "C" uint32_t kvip_lifetch_streaming_forward(void* bindings,void* update,void* workspace,
++ void* stream,const rotating::RuntimeShape* shape,uint32_t workers) {
++ if(!bindings || !update || !workspace || !stream || !shape || shape->batch<1 || shape->batch>16 ||
++    shape->resident>131072 || shape->finalWorkers!=4 ||
++    (workers!=1 && workers!=2 && workers!=4))return 100000;
++ uint32_t cores=shape->batch*pipeline_ab::kResolveCores+4*workers;
++ if(cores>shape->aicCount*2)return 100000;
++ uint32_t result=v9_init(bindings,stream,shape);
++ if(!result)result=v9_li(bindings,stream,shape);
++ if(result)return result;
++ if(shape->tokenBytes==656)return aclrtlaunch_v9_streaming_resolve_update_656(cores,stream,workspace);
++ if(shape->tokenBytes==2624)return aclrtlaunch_v9_streaming_resolve_update_2624(cores,stream,workspace);
++ return 100000;
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/cache_metadata.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/cache_metadata.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c817e000e8af39cb632ddb66346e7bbd53ccf71
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/cache_metadata.h
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include "simt_api/asc_simt.h"
++#include "simt_api/device_atomic_functions.h"
++#include "simt_api/device_sync_functions.h"
++#include "simt_api/device_warp_functions.h"
++
++#include "simt_api/device_functions.h"
++// Adapt logical fetch slots at the transport boundary; preserve the original
++// hot-slot replacement policy; no KV payload fallback arena is allocated.
++namespace rotating {
++#include "../../../common/lifetch/cache_metadata.h"
++__simt_vf__ __aicore__ LAUNCH_BOUND(256)
++inline void InitializeTailMappings(uint32_t rt_history,uint32_t rt_resident,__gm__ Context* ctx,uint32_t b) {
++    if(!threadIdx.x && ctx->changeCount) {
++        asc_stcg(reinterpret_cast<__gm__ uint32_t*>(ctx->changeCount)+b,kLruSlots);
++        asc_threadfence();
++    }
++    if(!ctx->tailBounds)return;
++    const uint32_t tailTokens=OutputStride(rt_resident,ctx)-rt_resident;
++    if (!tailTokens) return;
++    auto bounds=reinterpret_cast<__gm__ uint32_t*>(ctx->tailBounds)+b*2;
++    auto map=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+b*rt_history;
++    uint32_t begin=asc_ldcg(bounds),end=asc_ldcg(bounds+1);
++    for(uint32_t i=threadIdx.x;i<tailTokens;i+=256) {
++        uint32_t token=begin+i;
++        if(token<end && token<rt_history)
++            asc_stcg(map+token,rt_resident+kSlots+token%tailTokens);
++    }
++    asc_threadfence();
++}
++
++// Publish residency only after all UBmem copy pipelines report completion. Resolver
++// workers must all observe the same pre-round validity, not one another's posts.
++
++
++
++}
++
++namespace rotating {
++using namespace AscendC;
++// v9 GatherCandidateMap's indexed-load loop, adapted to packed uint16 scores.
++// One thread owns both halves of each UB word; no half-word write sharing.
++#include "../../../common/lifetch/victim_ops.h"
++
++
++}
++
++namespace rotating {
++__aicore__ inline uint32_t PhysicalSlotScalar(__gm__ Context* ctx,uint32_t batch,uint32_t slot) {
++    uint32_t resident=ctx->shape.resident;
++    return ctx->lruSlots && uint32_t(slot-resident)<kLruSlots ?
++        reinterpret_cast<__gm__ uint32_t*>(ctx->lruSlots)[batch*kLruSlots+slot-resident] : slot;
++}
++
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/post_geometry.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/post_geometry.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0eed1e780944611a3f56888db36050533668d20e
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/post_geometry.h
+@@ -0,0 +1,24 @@
++#pragma once
++#if defined(__CCE_AICORE__)
++#define KVIP_GEOMETRY_FN __aicore__
++#else
++#define KVIP_GEOMETRY_FN
++#endif
++namespace rotating {
++KVIP_GEOMETRY_FN constexpr uint32_t ServiceChunkFirst(uint32_t lane,uint32_t groupBase,uint32_t lanes) {
++    return lane+groupBase*lanes;
++}
++KVIP_GEOMETRY_FN constexpr uint32_t ServiceChunkCount(uint32_t batch,uint32_t first,uint32_t lanes,uint32_t limit) {
++    if(first>=batch)return 0;
++    uint32_t count=(batch-first+lanes-1)/lanes;
++    return count<limit?count:limit;
++}
++struct RuntimePostGeometry { uint32_t groups, threads, bank, localIdGroups, localIdOffsetWords; };
++KVIP_GEOMETRY_FN constexpr RuntimePostGeometry MakePostGeometry(uint32_t batch,uint32_t lanes,bool twoLocal=true) {
++    uint32_t all=(batch+lanes-1)/lanes,groups=all<8?all:8;
++    uint32_t threads=groups<=1?512:(groups<=2?256:(groups<=4?128:64));
++    uint32_t bank=groups<=1?448:(groups<=2?240:(groups<=4?120:56));
++    return {groups,threads,bank,groups==1?1U:(twoLocal && groups==2?2U:0U),groups*256};
++}
++}
++#undef KVIP_GEOMETRY_FN
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/prefetch.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/prefetch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0041a03ebc6567a671f282a57af7f0badb01e50b
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/prefetch.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include "context.h"
++#include "device_utils.h"
++#include "cache_metadata.h"
++#include "rotation_device.h"
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/rotation_device.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/rotation_device.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd16366784d8c4a2b3b30dbd98da7d83600503f6
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/rotation_device.h
+@@ -0,0 +1,52 @@
++#pragma once
++#include "kernel_operator.h"
++#include "simt_api/asc_simt.h"
++#include "simt_api/device_atomic_functions.h"
++#include "simt_api/device_sync_functions.h"
++#include "simt_api/device_warp_functions.h"
++#include "context.h"
++namespace rotating {
++using namespace AscendC;
++__simd_vf__ inline void PrepareProgress(__ubuf__ uint32_t* table, uint32_t baseTile) {
++    using namespace MicroAPI;
++    auto all = CreateMask<uint32_t, MaskPattern::ALL>();
++    RegTensor<int32_t> sequence;
++    Arange(sequence, int32_t(0));
++    auto& index = reinterpret_cast<RegTensor<uint32_t>&>(sequence);
++    RegTensor<uint32_t> value;
++    ShiftRights(value, index, int16_t(4), all);
++    Adds(value, value, uint32_t(baseTile + 1), all);
++    Muls(value, value, uint32_t(128), all);
++    for (uint16_t offset = 0; offset < 64 * 16; offset += 64) {
++        StoreAlign(table + offset, value, all);
++        Adds(value, value, uint32_t(512), all);
++    }
++}
++__simd_callee__ inline void Visible(MicroAPI::RegTensor<uint16_t>& value,
++    MicroAPI::RegTensor<uint16_t>& index, __ubuf__ uint16_t* input,
++    __ubuf__ uint32_t* control, uint32_t q, MicroAPI::MaskReg& all) {
++    using namespace MicroAPI;
++    RegTensor<uint16_t> low, high, zero;
++    MaskReg lower, upper, valid;
++    LoadAlign(value, input);
++    LoadAlign<uint16_t, LoadDist::DIST_BRC_B16>(low, reinterpret_cast<__ubuf__ uint16_t*>(control + 4 + q));
++    LoadAlign<uint16_t, LoadDist::DIST_BRC_B16>(high, reinterpret_cast<__ubuf__ uint16_t*>(control + q));
++    Compare<uint16_t, CMPMODE::GE>(lower, index, low, all);
++    Compare<uint16_t, CMPMODE::LT>(upper, index, high, all);
++    MaskAnd(valid, lower, upper, all);
++    Duplicate(zero, uint16_t(0));
++    Select(value, value, zero, valid);
++}
++}
++#include "window_fetch.h"
++namespace rotating {
++__aicore__ inline void Service(GM_ADDR pointer, uint32_t epoch, uint32_t core,
++    uint32_t lane, LocalTensor<uint32_t> scratch, LocalTensor<uint16_t> flags,
++    LocalTensor<uint32_t> indices, uint32_t sequenceHalfWindow=0,bool captureIo=false) {
++    auto ctx=reinterpret_cast<__gm__ Context*>(pointer);
++    const auto shape=LoadRuntimeShape(ctx);
++    uint32_t rank=shape.splitQ?(core%2)*shape.batch+core/2:core;
++    if(captureIo) FastService<true>(pointer, epoch, core, (rank%shape.serviceAics)*2+lane, scratch, flags, indices, sequenceHalfWindow);
++    else FastService<false>(pointer, epoch, core, (rank%shape.serviceAics)*2+lane, scratch, flags, indices, sequenceHalfWindow);
++}
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/window_fetch.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/window_fetch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..819968d3342e0fcc1795229ebe310ee91a5380b0
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/controller/window_fetch.h
+@@ -0,0 +1,558 @@
++#pragma once
++static_assert(V9_WINDOW_COPY_ENGINE >= 0 && V9_WINDOW_COPY_ENGINE <= 4,
++              "Invalid UBmem window copy engine");
++#define V9_FETCH_PROFILE(...) if constexpr (captureIo) { __VA_ARGS__ }
++#include "device_utils.h"
++#include "../../../common/lifetch/prefetch_budget.h"
++
++#include "post_geometry.h"
++#include "ubmem_copy.h"
++static_assert(V9_WINDOW_SCAN_FUSED==0 || V9_WINDOW_SCAN_FUSED==1,"Invalid window scan fusion mode");
++static_assert(V9_WINDOW_PREPARED_GROUPS == 0 || V9_WINDOW_PREPARED_GROUPS == 1,
++              "Invalid window group planning mode");
++namespace rotating {
++// The native predicate has 256 bits for 128 BF16 lanes. No per-token address
++// or map DMA is performed while scanning these masks.
++// Reserve the last 8KiB of the 32000-byte Q4 scratch for candidate IDs
++// when indicesOut holds the complete lane's batch rows.
++constexpr bool kBatchedRows=true;
++constexpr bool kWindowScanFused=false;
++constexpr uint32_t kScanTokens=kBatchedRows?23808:28672, kCandidateCapacity=2048;
++static_assert(!kWindowScanFused || sizeof(uint32_t)*kCandidateCapacity<=kScanTokens,
++              "Fused candidate-map values overlap the candidate ID array");
++static_assert(!kBatchedRows || kScanTokens+4*kCandidateCapacity<=32000,"Candidate scratch overflow");
++static_assert(!kBatchedRows || 8*sizeof(Row)<=8448,"Row scratch overflow");
++static_assert(UbmemGroupedCopyPipeline::kScratchBytes<=kScanTokens,"Grouped copies overlap live candidates");
++static_assert(!kWindowScanFused || V9_PARTIAL_SCAN_SIMD,"Fused scan requires SIMD clipping");
++// Clip each query before union so publication skew never admits future bits.
++__simd_callee__ inline void ClipWords(MicroAPI::RegTensor<uint32_t>& value,
++    MicroAPI::RegTensor<uint32_t>& index,__ubuf__ uint32_t* cfg,uint32_t q,
++    MicroAPI::MaskReg& all) {
++    using namespace MicroAPI;
++    RegTensor<uint32_t> low,high,lowMask,highMask,mask,ones,zero;
++    LoadAlign<uint32_t,LoadDist::DIST_BRC_B32>(low,cfg+80+q*4);
++    LoadAlign<uint32_t,LoadDist::DIST_BRC_B32>(high,cfg+81+q*4);
++    LoadAlign<uint32_t,LoadDist::DIST_BRC_B32>(lowMask,cfg+82+q*4);
++    LoadAlign<uint32_t,LoadDist::DIST_BRC_B32>(highMask,cfg+83+q*4);
++    Duplicate(ones,uint32_t(0x55555555U));Duplicate(zero,uint32_t(0));
++    MaskReg lower,upper,valid,edge;
++    Compare<uint32_t,CMPMODE::GE>(lower,index,low,all);
++    Compare<uint32_t,CMPMODE::LE>(upper,index,high,all);
++    MaskAnd(valid,lower,upper,all);Select(value,value,zero,valid);
++    Compare<uint32_t,CMPMODE::EQ>(edge,index,low,all);Select(mask,lowMask,ones,edge);And(value,value,mask,all);
++    Compare<uint32_t,CMPMODE::EQ>(edge,index,high,all);Select(mask,highMask,ones,edge);And(value,value,mask,all);
++}
++template<bool Partial=false>
++__simd_vf__ inline void UnionWords(__ubuf__ uint32_t* masks,__ubuf__ uint32_t* indices,__ubuf__ uint32_t* values,
++    __ubuf__ uint32_t* cfg,uint32_t words,uint32_t wordBase) {
++    using namespace MicroAPI;
++    auto all=CreateMask<uint32_t,MaskPattern::ALL>();auto one=CreateMask<uint32_t,MaskPattern::VL1>();
++    RegTensor<uint32_t> a,b,c,d,packed,counts,accum,total,bitMask;
++    RegTensor<int32_t> indexSigned;Arange(indexSigned,int32_t(wordBase));
++    auto& index=reinterpret_cast<RegTensor<uint32_t>&>(indexSigned);
++    Duplicate(accum,uint32_t(0));Duplicate(bitMask,uint32_t(0x55555555U));uint32_t remaining=words;
++    UnalignRegForStore indexStore;ClearSpr<SpecialPurposeReg::AR>();
++    for(uint16_t i=0;i<words;i+=64) {
++        auto valid=UpdateMask<uint32_t>(remaining);
++        LoadAlign(a,masks+i);LoadAlign(b,masks+words+i);LoadAlign(c,masks+2*words+i);LoadAlign(d,masks+3*words+i);
++        if constexpr(Partial){
++            ClipWords(a,index,cfg,0,all);ClipWords(b,index,cfg,1,all);
++            ClipWords(c,index,cfg,2,all);ClipWords(d,index,cfg,3,all);
++        }
++        Or(a,a,b,all);Or(c,c,d,all);Or(a,a,c,all);
++        And(a,a,bitMask,all);
++        MaskReg nonzero;CompareScalar<uint32_t,CMPMODE::NE>(nonzero,a,uint32_t(0),valid);
++        Duplicate<uint32_t,MaskMergeMode::ZEROING>(counts,uint32_t(1),nonzero);Add(accum,accum,counts,all);
++        StoreAlign(masks+i,a,valid);
++        Squeeze<uint32_t,MicroAPI::GatherMaskMode::STORE_REG>(packed,index,nonzero);
++        StoreUnAlign<uint32_t,PostLiteral::POST_MODE_UPDATE>(indices,packed,indexStore);
++        Adds(index,index,uint32_t(64),all);
++    }
++    StoreUnAlignPost(indices,indexStore);
++    ReduceSum(total,accum,all);StoreAlign(cfg+72,total,one);
++    // The second pass reloads q0 after the OR stores above. A scalar V_S
++    // after this VF cannot order its internal vector store/load pipelines.
++    LocalMemBar<MemType::VEC_STORE,MemType::VEC_LOAD>();
++    ClearSpr<SpecialPurposeReg::AR>();UnalignRegForStore valueStore;remaining=words;
++    for(uint16_t i=0;i<words;i+=64) {
++        auto valid=UpdateMask<uint32_t>(remaining);LoadAlign(a,masks+i);
++        MaskReg nonzero;CompareScalar<uint32_t,CMPMODE::NE>(nonzero,a,uint32_t(0),valid);
++        Squeeze<uint32_t,MicroAPI::GatherMaskMode::STORE_REG>(packed,a,nonzero);
++        StoreUnAlign<uint32_t,PostLiteral::POST_MODE_UPDATE>(values,packed,valueStore);
++    }
++    StoreUnAlignPost(values,valueStore);
++}
++// Each SIMT thread owns consecutive bitmap words. A two-level prefix sum
++// assigns stable, token-ordered output positions without per-candidate atomics.
++__simt_vf__ __aicore__ LAUNCH_BOUND(256)
++inline void ExpandWords(__ubuf__ uint32_t* input,__ubuf__ uint32_t* wordIndices,__ubuf__ uint32_t* ids,
++    __ubuf__ uint32_t* cfg,uint32_t base,uint32_t span,uint32_t oldCount,uint32_t words) {
++    const uint32_t tid=threadIdx.x,lane=tid%warpSize,warp=tid/warpSize;
++    const uint32_t perThread=(words+255)/256;
++    uint32_t count=0;
++    for(uint32_t i=0;i<perThread;++i) {
++        uint32_t word=tid*perThread+i;
++        if(word<words)count+=uint32_t(__popc(input[word]));
++    }
++    uint32_t inclusive=count;
++    for(uint32_t delta=1;delta<warpSize;delta*=2) {
++        uint32_t prior=asc_shfl_up(inclusive,delta);
++        if(lane>=delta)inclusive+=prior;
++    }
++    if(lane==warpSize-1)cfg[64+warp]=inclusive;
++    asc_syncthreads();
++    if(!tid) {
++        uint32_t total=oldCount;
++        for(uint32_t w=0;w<256/warpSize;++w) {
++            uint32_t n=cfg[64+w];cfg[64+w]=total;total+=n;
++        }
++        cfg[40]=total<kCandidateCapacity?total:kCandidateCapacity;cfg[48]=span;
++    }
++    asc_syncthreads();
++    uint32_t rank=cfg[64+warp]+inclusive-count,stopValue=span;
++    for(uint32_t i=0;i<perThread;++i) {
++        uint32_t word=tid*perThread+i;
++        uint32_t bits=word<words?input[word]:0;
++        while(bits) {
++            uint32_t offset=wordIndices[word]*16+uint32_t(__ffs(int32_t(bits))-1)/2;
++            if(rank<kCandidateCapacity)ids[rank]=base+offset;
++            uint32_t select=0U-uint32_t(rank==kCandidateCapacity);
++            stopValue=(stopValue&~select)|(offset&select);
++            ++rank;bits&=bits-1;
++        }
++    }
++    if(stopValue<span)asc_atomic_min(cfg+48,stopValue);
++}
++// Explicit two-bit predicate decoding for unequal query publication bounds.
++__simt_callee__ inline uint32_t ReadyWord(__ubuf__ uint32_t* input,__ubuf__ uint32_t* cfg,uint32_t word,uint32_t words) {
++    uint32_t bits=0,start=word*16;
++    for(uint32_t q=0;q<4;++q) {
++        uint32_t low=cfg[28+q],high=cfg[24+q];
++        if(start>=high || start+16<=low)continue;
++        uint32_t lo=low>start?low-start:0,hi=high-start<16?high-start:16;
++        uint32_t mask=0x55555555U<<(lo*2);
++        if(hi<16)mask&=(1U<<(hi*2))-1;
++        bits|=input[q*words+word]&mask;
++    }
++    return bits;
++}
++__simt_vf__ __aicore__ LAUNCH_BOUND(256)
++inline void ScanPartial(__ubuf__ uint32_t* input,__ubuf__ uint32_t* ids,__ubuf__ uint32_t* cfg,
++    uint32_t base,uint32_t span,uint32_t oldCount) {
++    uint32_t tid=threadIdx.x,lane=tid%warpSize,warp=tid/warpSize;
++    uint32_t words=span/16,perThread=(words+255)/256,count=0;
++    for(uint32_t i=0;i<perThread;++i) {
++        uint32_t w=tid*perThread+i;
++        if(w<words)count+=uint32_t(__popc(ReadyWord(input,cfg,w,words)));
++    }
++    uint32_t inclusive=count;
++    for(uint32_t d=1;d<warpSize;d*=2) {
++        uint32_t previous=asc_shfl_up(inclusive,d);if(lane>=d)inclusive+=previous;
++    }
++    if(lane==warpSize-1)cfg[64+warp]=inclusive;
++    asc_syncthreads();
++    if(!tid) {
++        uint32_t total=oldCount;
++        for(uint32_t w=0;w<256/warpSize;++w) {uint32_t n=cfg[64+w];cfg[64+w]=total;total+=n;}
++        cfg[40]=total<kCandidateCapacity?total:kCandidateCapacity;cfg[48]=span;
++    }
++    asc_syncthreads();
++    uint32_t rank=cfg[64+warp]+inclusive-count,stop=span;
++    for(uint32_t i=0;i<perThread;++i) {
++        uint32_t w=tid*perThread+i,bits=w<words?ReadyWord(input,cfg,w,words):0;
++        while(bits) {
++            uint32_t offset=w*16+uint32_t(__ffs(int32_t(bits))-1)/2;
++            if(rank<kCandidateCapacity)ids[rank]=base+offset;
++            uint32_t select=0U-uint32_t(rank==kCandidateCapacity);
++            stop=(stop&~select)|(offset&select);++rank;bits&=bits-1;
++        }
++    }
++    if(stop<span)asc_atomic_min(cfg+48,stop);
++}
++// LIDU pattern: gather only candidate map entries, then SIMD squeeze misses.
++__simt_vf__ __aicore__ LAUNCH_BOUND(256)
++inline void GatherCandidateMap(__ubuf__ uint32_t* ids,__ubuf__ uint32_t* slots,
++    __gm__ uint32_t* map,uint32_t count) {
++    for(uint32_t i=threadIdx.x;i<count;i+=256)slots[i]=asc_ldcg(map+ids[i]);
++}
++__simd_vf__ inline void CompactMisses(__ubuf__ uint32_t* ids,__ubuf__ uint32_t* slots,
++    __ubuf__ uint32_t* cfg,uint32_t count,uint32_t available) {
++    using namespace MicroAPI;
++    auto all=CreateMask<uint32_t,MaskPattern::ALL>();auto lane=CreateMask<uint32_t,MaskPattern::VL1>();
++    RegTensor<uint32_t> token,old,rank,index,written,flags,total,zeroIndex,broadcast,packed;
++    Duplicate(written,uint32_t(0));Duplicate(zeroIndex,uint32_t(0));
++    uint32_t remaining=count;auto output=ids;ClearSpr<SpecialPurposeReg::AR>();UnalignRegForStore store;
++    for(uint16_t i=0;i<count;i+=64) {
++        auto valid=UpdateMask<uint32_t>(remaining);LoadAlign(token,ids+i);LoadAlign(old,slots+i);
++        MaskReg miss,capacity;CompareScalar<uint32_t,CMPMODE::EQ>(miss,old,UINT32_MAX,valid);
++        Unsqueeze(rank,miss);Add(index,rank,written,all);
++        Duplicate<uint32_t,MaskMergeMode::ZEROING>(flags,uint32_t(1),miss);
++        ReduceSum(total,flags,all);Gather(broadcast,total,zeroIndex);Add(written,written,broadcast,all);
++        CompareScalar<uint32_t,CMPMODE::LT>(capacity,index,available,valid);MaskAnd(miss,miss,capacity,valid);
++        Squeeze<uint32_t,MicroAPI::GatherMaskMode::STORE_REG>(packed,token,miss);
++        StoreUnAlign<uint32_t,PostLiteral::POST_MODE_UPDATE>(output,packed,store);
++    }
++    StoreUnAlignPost(output,store);StoreAlign(cfg+56,written,lane);
++}
++// V7's direct transport pattern: address lookup/slot assignment only for the
++// compact miss list. FinalBuild/SubmitWqes are shared with final completion.
++__simt_vf__ __aicore__ LAUNCH_BOUND(256)
++inline void PrepareCandidateWqes(__ubuf__ uint32_t* ids,__ubuf__ uint32_t* lo,
++    __ubuf__ uint32_t* hi,__ubuf__ uint32_t* slots,__gm__ uint32_t* map,
++    __gm__ uint64_t* addresses,uint32_t count,uint32_t slotBase) {
++    for(uint32_t i=threadIdx.x;i<count;i+=256) {
++        uint32_t token=ids[i],slot=slotBase+i;uint64_t remote=asc_ldcg(addresses+token);
++        lo[i]=uint32_t(remote);hi[i]=uint32_t(remote>>32);slots[i]=slot;asc_stcg(map+token,slot);
++    }
++    asc_threadfence();
++}
++// One batch retains IDs in retired bitmap scratch for its sole peer bank.
++// Two batches instead retain complete ID lists after the live Row snapshots:
++// [0,2048) holds two Rows, [2048,5632) holds two lists of 448 uint32 IDs.
++// This separate 8448-byte tensor is neither scanned nor used by the DMA ring,
++// so the second batch and subsequent 240-row peer banks cannot clobber IDs.
++constexpr uint32_t kUbmemLocalIdCapacity=448;
++__aicore__ inline bool UbmemWindowUseLocalIds(uint32_t groups,uint32_t count) {
++    return groups!=0 && count!=0 && count<=kUbmemLocalIdCapacity;
++}
++__simd_vf__ inline void StageUbmemWindowIds(__ubuf__ uint32_t* dst,
++    __ubuf__ uint32_t* src,uint32_t count) {
++    using namespace MicroAPI;
++    RegTensor<uint32_t> value;
++    uint32_t remaining=count;
++    for(uint16_t first=0;first<count;first+=64) {
++        auto valid=UpdateMask<uint32_t>(remaining);
++        LoadAlign(value,src+first);
++        StoreAlign(dst+first,value,valid);
++    }
++}
++// Scanning is finished before this task runs. Peer staging occupies only the
++// low work area, disjoint from cfg and the ring's bitmap scratch allocation.
++// Maximum 480 peer addresses plus 60 plans fit within the 4096-byte bank.
++static_assert(480*sizeof(uint64_t)+60*sizeof(uint32_t)<=4096,"Peer bank scratch overflow");
++__simt_vf__ __aicore__ LAUNCH_BOUND(512)
++inline void PrepareUbmemWindow(__gm__ Context* ctx,uint32_t firstBatch,uint32_t begin,
++    uint32_t batch,uint32_t history,uint32_t resident,uint32_t serviceLanes,
++    uint32_t postThreads,uint32_t postBank,uint32_t localIdGroups,
++    __ubuf__ uint32_t* inputs,__ubuf__ uint32_t* localIds,
++    __ubuf__ uint64_t* peers,__ubuf__ uint32_t* plans,
++    uint64_t peerBase,uint64_t maxPeerOffset
++    ) {
++    const uint32_t g=threadIdx.x/postThreads,t=threadIdx.x%postThreads,b=firstBatch+g*serviceLanes;
++    uint32_t n=0;
++    if(b<batch) {
++        auto input=inputs+g*80;auto in64=reinterpret_cast<__ubuf__ uint64_t*>(input);
++        uint32_t count=input[64];n=count>begin?count-begin:0;
++        if(n>postBank)n=postBank;
++        if(input[67])n=0;
++        auto jobs=reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192;
++        auto map=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+b*history;
++        auto addresses=reinterpret_cast<__gm__ uint64_t*>(in64[34]);
++        for(uint32_t i=t;i<n;i+=postThreads) {
++            uint32_t token=localIds && localIdGroups && count<=kUbmemLocalIdCapacity?
++                localIds[g*kUbmemLocalIdCapacity+begin+i]:asc_ldcg(jobs+begin+i);
++            uint64_t peer=asc_ldcg(addresses+token);
++            peers[g*postBank+i]=peer;
++            uint32_t logicalSlot=input[65]+begin+i;
++            asc_stcg(map+token,logicalSlot);
++            RecordChange(resident,ctx,b,logicalSlot,token);
++        }
++    }
++    asc_threadfence();
++}
++__aicore__ inline void CopyUbmemWindow(__gm__ Context* ctx,uint32_t firstBatch,
++    LocalTensor<uint32_t> scratch,LocalTensor<uint32_t> work,LocalTensor<uint32_t> cfg,
++    LocalTensor<uint32_t> rowStorage,__gm__ Event* event
++    ) {
++    const auto shape=LoadRuntimeShape(ctx);
++    const auto geometry=MakePostGeometry(shape.batch,shape.serviceLanes,V9_WINDOW_COPY_ENGINE==0 || V9_WINDOW_COPY_ENGINE==4);
++    const uint32_t peerBytes=geometry.groups*geometry.bank*sizeof(uint64_t);
++    uint32_t maxCount=0,acceptedTotal=0,lastGroup=0;
++    for(uint32_t b=firstBatch;b<shape.batch && (b-firstBatch)/shape.serviceLanes<geometry.groups;b+=shape.serviceLanes) {
++        auto input=cfg[256+((b-firstBatch)/shape.serviceLanes)*80];input.SetValue(66,0);input.SetValue(67,0);
++        uint32_t n=input.GetValue(64);if(n>maxCount)maxCount=n;
++    }
++    if(!maxCount)return;
++    bool usedSimt=false;
++    __ubuf__ uint32_t* localIds=nullptr;
++    if(geometry.localIdGroups==1) {
++        if(UbmemWindowUseLocalIds(geometry.localIdGroups,maxCount))
++            localIds=reinterpret_cast<__ubuf__ uint32_t*>(scratch[kScanTokens/4].GetPhyAddr());
++    } else if(geometry.localIdGroups==2) {
++        localIds=reinterpret_cast<__ubuf__ uint32_t*>(rowStorage[geometry.localIdOffsetWords].GetPhyAddr());
++    }
++    // FastService has finished consuming candidate IDs for every batch before
++    // calling here. Depth eight borrows scratch[0,31488) plus the dead
++    // work[4096,14592) byte range; depth four uses scratch[0,20992) only.
++    // Peer staging ends by byte 3840 and cfg starts
++    // at byte 16384, so even next-bank SIMT preparation cannot reuse in-flight
++    // stages. rowStorage remains a separate buffer until the final drain.
++    constexpr uint32_t overflowOffset=4096,cfgOffset=16384;
++    static_assert(UbmemWindowCopyPipeline::kScratchBytes<=32000,"Window ring exceeds retired candidates");
++    static_assert(overflowOffset+UbmemWindowCopyPipeline::kOverflowBytes<=cfgOffset,"Copy overflow overlaps cfg");
++    UbmemWindowCopyPipeline copyPipe(ctx,0,scratch.ReinterpretCast<uint8_t>(),
++        work.ReinterpretCast<uint8_t>()[overflowOffset]);
++    for(uint32_t begin=0;begin<maxCount;begin+=geometry.bank) {
++        // Publish scalar metadata/error changes and finish reading the prior
++        // peer bank before SIMT reuses it. The ring itself uses other scratch.
++        SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
++        Simt::VF_CALL<PrepareUbmemWindow>(Simt::Dim3{512,1,1},ctx,firstBatch,begin,
++            shape.batch,shape.history,shape.resident,shape.serviceLanes,
++            geometry.threads,geometry.bank,geometry.localIdGroups,
++            reinterpret_cast<__ubuf__ uint32_t*>(cfg[256].GetPhyAddr()),
++            localIds,
++            reinterpret_cast<__ubuf__ uint64_t*>(work.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ uint32_t*>(work[peerBytes/4].GetPhyAddr()),
++            copyPipe.PlanPeerBase(),copyPipe.PlanMaxPeerOffset()
++            );
++        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
++        auto peers=work.ReinterpretCast<uint64_t>();auto plans=work[peerBytes/4];
++        if(!usedSimt)
++        for(uint32_t b=firstBatch;b<shape.batch && (b-firstBatch)/shape.serviceLanes<geometry.groups;b+=shape.serviceLanes) {
++            uint32_t g=(b-firstBatch)/shape.serviceLanes;auto input=cfg[256+g*80];auto in64=input.ReinterpretCast<uint64_t>();
++            uint32_t count=input.GetValue(64);if(count<=begin || input.GetValue(67))continue;
++            uint32_t n=count-begin;if(n>geometry.bank)n=geometry.bank;
++            uint32_t accepted=input.GetValue(66),slotBase=input.GetValue(65);
++            uint64_t output=in64.GetValue(35);
++            {
++                bool contiguous=!ctx->lruSlots && copyPipe.BeginRunAt(output,slotBase+begin,n);
++                for(uint32_t i=0;i<n;) {
++                    uint32_t added=1,index=g*geometry.bank+i;
++                    uint64_t peer=peers.GetValue(index);
++                    if(contiguous && n-i>=8 && copyPipe.TryAddNext8(peer,peers.GetValue(index+1),
++                        peers.GetValue(index+2),peers.GetValue(index+3),peers.GetValue(index+4),peers.GetValue(index+5),
++                        peers.GetValue(index+6),peers.GetValue(index+7)))added=8;
++                    else if(contiguous && n-i>=6 && copyPipe.TryAddNext6(peer,peers.GetValue(index+1),
++                        peers.GetValue(index+2),peers.GetValue(index+3),peers.GetValue(index+4),peers.GetValue(index+5)))added=6;
++                    else if(contiguous && n-i>=4 && copyPipe.TryAddNext4(peer,peers.GetValue(index+1),
++                        peers.GetValue(index+2),peers.GetValue(index+3)))added=4;
++                    else if(!(contiguous?copyPipe.AddNext(peer):copyPipe.AddAt(peer,output,PhysicalSlotScalar(ctx,b,slotBase+begin+i)))) {
++                        input.SetValue(67,kUbmemInvalidAddress);break;
++                    }
++                    i+=added;accepted+=added;acceptedTotal+=added;lastGroup=g;
++                }
++            }
++            input.SetValue(66,accepted);
++        }
++    }
++    // A released plan exposes the Row and mapping to readers. Completion
++    // status and Event state 1 must still wait for every shared ring credit.
++    uint32_t completed=usedSimt?acceptedTotal:copyPipe.Finish();
++    for(uint32_t b=firstBatch;b<shape.batch && (b-firstBatch)/shape.serviceLanes<geometry.groups;b+=shape.serviceLanes) {
++        uint32_t g=(b-firstBatch)/shape.serviceLanes;auto input=cfg[256+g*80];auto state=rowStorage[g*256];
++        uint32_t error=input.GetValue(67);if(completed!=acceptedTotal)error|=kUbmemIncomplete;
++        if(error)state.SetValue(11,state.GetValue(11)|error);
++        if(!input.GetValue(64))continue;
++        uint32_t done=completed==acceptedTotal?input.GetValue(66):0;
++        auto status=UbmemStatusAt(ctx,b);
++        ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),128);
++        status[2]+=done;
++        ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(status),128);
++    }
++}
++template<bool captureIo>
++__aicore__ inline void FastService(GM_ADDR pointer,uint32_t epoch,uint32_t core,uint32_t lane,
++    LocalTensor<uint32_t> scratch,LocalTensor<uint16_t> flags,LocalTensor<uint32_t> ids,uint32_t sequenceHalfWindow=0) {
++    uint64_t scanTicks=0,candidateTicks=0,postTicks=0,bitmapBytes=0,totalCandidates=0,totalPosted=0;
++    uint64_t scanBegin=0,candidateBegin=0,postBegin=0,begin=0;
++    auto ctx=reinterpret_cast<__gm__ Context*>(pointer);const auto shape=LoadRuntimeShape(ctx);const auto geometry=MakePostGeometry(shape.batch,shape.serviceLanes,V9_WINDOW_COPY_ENGINE==0 || V9_WINDOW_COPY_ENGINE==4);auto events=reinterpret_cast<__gm__ Event*>(ctx->events);
++    auto event=events+epoch*shape.serviceLanes+lane;event->core=core;event->epoch=epoch;V9_FETCH_PROFILE(event->waitBegin=GetSystemCycle();)
++    if(epoch) {
++        auto previous=reinterpret_cast<__gm__ volatile Event*>(events)+(epoch-1)*shape.serviceLanes+lane;
++        do { ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(events+(epoch-1)*shape.serviceLanes+lane),64); }
++        while(!previous->complete);
++    }
++    V9_FETCH_PROFILE(event->begin=GetSystemCycle();)
++
++    auto work=flags.ReinterpretCast<uint32_t>();auto cfg=work[4096];
++    auto rowStorage=ids;
++    if constexpr(kBatchedRows)ids=scratch[23808/4];
++    // A service lane owns at most eight Row snapshots in UB. For larger
++    // batches/window counts process consecutive groups sequentially; each
++    // chunk completes its copy before the same UB storage is reused.
++    for(uint32_t groupBase=0;groupBase<(shape.batch+shape.serviceLanes-1)/shape.serviceLanes;groupBase+=geometry.groups) {
++    uint64_t postedCount=0;
++    const uint32_t firstBatch=ServiceChunkFirst(lane,groupBase,shape.serviceLanes);
++    const uint32_t groupCount=ServiceChunkCount(shape.batch,firstBatch,shape.serviceLanes,geometry.groups);
++    // Freeze every ready snapshot before scanning any batch. An early snapshot
++    // is usable only when every end is at the ceiling; otherwise resample
++    // after completion so early planning cannot shorten the captured history.
++    GlobalTensor<uint32_t> progressGm;
++    progressGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->progress));
++    if(firstBatch<shape.batch) {
++        DataCopyExtParams gather;gather.blockCount=groupCount;
++        gather.blockLen=4*sizeof(Progress);gather.srcStride=(shape.serviceLanes-1)*4*sizeof(Progress);gather.dstStride=0;
++        DataCopyPadExtParams<uint32_t> padding{false,0,0,0};
++        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++        DataCopyPad(work,progressGm[firstBatch*128],gather,padding);
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++        for(uint32_t b=firstBatch;b<shape.batch && (b-firstBatch)/shape.serviceLanes<geometry.groups;b+=shape.serviceLanes)for(uint32_t q=0;q<4;++q) {
++            uint32_t end=work.GetValue(((b-firstBatch)/shape.serviceLanes)*128+q*32),cap=sequenceHalfWindow?SequenceWindowEnd(shape.history,shape.resident,sequenceHalfWindow,epoch):RuntimeTrigger(shape.history,shape.resident,shape.rounds,epoch)*128;
++            if(ctx->queryEnds) {
++                uint32_t bound=reinterpret_cast<__gm__ uint32_t*>(ctx->queryEnds)[b*4+q];
++                // Compact victim predicates are clipped before publication.
++                if(ctx->lruSlots && bound<shape.resident)bound=shape.resident;
++                if(cap>bound)cap=bound;
++            }
++            if(sequenceHalfWindow) {
++                if(end<shape.resident)end=shape.resident;
++                uint32_t high=work.GetValue(((b-firstBatch)/shape.serviceLanes)*128+q*32+16);
++                cfg.SetValue(192+b*4+q,high<cap?high:cap);
++            }
++            cfg.SetValue(128+b*4+q,end<cap?end:cap);
++        }
++    }
++    GlobalTensor<uint32_t> allRows;allRows.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows));
++    if constexpr(kBatchedRows) {
++        if(firstBatch<shape.batch) {
++            DataCopyExtParams copy;copy.blockCount=groupCount;
++            copy.blockLen=sizeof(Row);copy.srcStride=(shape.serviceLanes-1)*sizeof(Row);copy.dstStride=0;
++            DataCopyPadExtParams<uint32_t> pad{false,0,0,0};
++            DataCopyPad(rowStorage,allRows[firstBatch*256],copy,pad);
++            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++        }
++    }
++    for(uint32_t b=firstBatch;b<shape.batch && (b-firstBatch)/shape.serviceLanes<geometry.groups;b+=shape.serviceLanes) {
++        // Transfer state as a block. Avoid scalar GM read/modify/write and
++        // repeated cache maintenance for every counter/cache line.
++        auto state=kBatchedRows?rowStorage[((b-firstBatch)/shape.serviceLanes)*256]:work[2048];auto state64=state.ReinterpretCast<uint64_t>();
++        GlobalTensor<uint32_t> rowGm;
++        rowGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->rows)+b*256);
++        if constexpr(!kBatchedRows) {
++            DataCopy(state,rowGm,256);
++            SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++        }
++        auto postInput=cfg[256+((b-firstBatch)/shape.serviceLanes)*80];postInput.SetValue(64,0);
++        if(state.GetValue(11))continue;
++        uint32_t slots=state.GetValue(8),requests=state.GetValue(9),pending=state.GetValue(211);
++        uint32_t sequence=state.GetValue(246)+1;
++        state.SetValue(246,sequence);state.SetValue(214+epoch,sequence);
++        const uint64_t addresses=state64.GetValue(2),output=state64.GetValue(3);
++        const uint32_t lower=ctx->lruSlots?0:shape.resident;
++#if KVIP_STREAMING_UBMEM
++#define KV_WINDOW_HISTORY shape.history
++#define KV_WINDOW_RESIDENT shape.resident
++#define KV_WINDOW_SCAN_TOKENS kScanTokens
++#include "../../../common/lifetch/sequence_candidates.h"
++#undef KV_WINDOW_HISTORY
++#undef KV_WINDOW_RESIDENT
++#undef KV_WINDOW_SCAN_TOKENS
++#else
++        uint32_t end[4],first=shape.history,last=lower;
++        for(uint32_t q=0;q<4;++q) {
++            uint32_t saved=cfg.GetValue(128+b*4+q);
++            end[q]=saved>state.GetValue(12+q)?saved:state.GetValue(12+q);
++            uint32_t lo=state.GetValue(12+q)>lower?state.GetValue(12+q):lower;
++            if(lo<first)first=lo;if(end[q]>last)last=end[q];
++        }
++        V9_FETCH_PROFILE(scanBegin=GetSystemCycle();)
++#define KV_WINDOW_HISTORY shape.history
++#define KV_WINDOW_RESIDENT shape.resident
++#define KV_WINDOW_SCAN_TOKENS kScanTokens
++#include "../../../common/lifetch/window_candidates.h"
++#undef KV_WINDOW_HISTORY
++#undef KV_WINDOW_RESIDENT
++#undef KV_WINDOW_SCAN_TOKENS
++#endif
++        V9_FETCH_PROFILE(scanTicks+=GetSystemCycle()-scanBegin;totalCandidates+=candidateCount;)
++        V9_FETCH_PROFILE(candidateBegin=GetSystemCycle();postBegin=0;)
++        uint32_t count=0,missing=0;
++        if(candidateCount) {
++            auto map=reinterpret_cast<__gm__ uint32_t*>(ctx->mapping)+b*shape.history;
++            uint32_t available=PrefetchAllowance(slots,requests,state.GetValue(208),
++                state.GetValue(209),state.GetValue(210),ctx->windowLimit);
++            if(!slots && !ctx->tailBounds) {
++                // No slot has ever been assigned: the OR bitmap already
++                // deduplicated tokens, so every candidate is a new miss.
++                missing=candidateCount;count=missing<available?missing:available;
++            } else {
++                Simt::VF_CALL<GatherCandidateMap>(Simt::Dim3{256,1,1},
++                    reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),map,candidateCount);
++                SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
++                SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
++                CompactMisses(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
++                    reinterpret_cast<__ubuf__ uint32_t*>(work.GetPhyAddr()),reinterpret_cast<__ubuf__ uint32_t*>(cfg.GetPhyAddr()),candidateCount,available);
++                SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
++                missing=cfg.GetValue(56);count=missing<available?missing:available;
++            }
++            V9_FETCH_PROFILE(candidateTicks+=GetSystemCycle()-candidateBegin;)
++            if(count) {
++                V9_FETCH_PROFILE(postBegin=GetSystemCycle();)
++                auto post64=postInput.ReinterpretCast<uint64_t>();
++                postInput.SetValue(64,count);postInput.SetValue(65,shape.resident+slots);
++                postInput.SetValue(66,pending);post64.SetValue(34,addresses);
++                post64.SetValue(35,output);
++                if(geometry.localIdGroups==2) {
++                    if(UbmemWindowUseLocalIds(geometry.localIdGroups,count)) {
++                        auto retained=rowStorage[geometry.localIdOffsetWords+((b-firstBatch)/shape.serviceLanes)*kUbmemLocalIdCapacity];
++                        SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);
++                        StageUbmemWindowIds(reinterpret_cast<__ubuf__ uint32_t*>(retained.GetPhyAddr()),
++                            reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),count);
++                        SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
++                    }
++                }
++                if(!UbmemWindowUseLocalIds(geometry.localIdGroups,count))
++                {
++                    GlobalTensor<uint32_t> jobs;
++                    jobs.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->locations)+b*8192);
++                    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++                    DataCopy(jobs,ids,((count+7)/8)*8);
++                    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++                }
++                slots+=count;requests+=count;
++            }
++        }
++        V9_FETCH_PROFILE(if(postBegin)postTicks+=GetSystemCycle()-postBegin;)
++        postedCount+=count;
++        state.SetValue(16+epoch,count);state.SetValue(48+epoch,missing-count);
++        state.SetValue(10,state.GetValue(10)+missing-count);
++        state.SetValue(8,slots);state.SetValue(9,requests);state.SetValue(211,pending);
++#if KVIP_STREAMING_UBMEM
++        for(uint32_t q=0;q<4;++q) {
++            uint32_t processed=end[0][q]<stop?end[0][q]:stop;
++            if(processed<consumed[0][q])processed=consumed[0][q];
++            state.SetValue(12+q,processed);
++            if(sequenceHalfWindow) {
++                processed=end[1][q]<stop?end[1][q]:stop;
++                if(processed<consumed[1][q])processed=consumed[1][q];
++            }
++            state.SetValue(80+epoch*4+q,processed);
++        }
++#else
++        for(uint32_t q=0;q<4;++q) {
++            uint32_t processed=end[q]<stop?end[q]:stop;
++            if(processed<state.GetValue(12+q))processed=state.GetValue(12+q);
++            state.SetValue(80+epoch*4+q,processed);state.SetValue(12+q,processed);
++        }
++#endif
++        if constexpr(!kBatchedRows) {
++            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++            DataCopy(rowGm,state,256);
++            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++        }
++    }
++    if(postedCount) {
++        V9_FETCH_PROFILE(begin=GetSystemCycle();)
++        CopyUbmemWindow(ctx,firstBatch,scratch,work,cfg,rowStorage,event
++        );
++        V9_FETCH_PROFILE(postTicks+=GetSystemCycle()-begin;)
++    }
++    if constexpr(kBatchedRows) {
++        if(firstBatch<shape.batch
++        ) {
++            DataCopyExtParams copy;copy.blockCount=groupCount;
++            copy.blockLen=sizeof(Row);copy.srcStride=0;copy.dstStride=(shape.serviceLanes-1)*sizeof(Row);
++            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++            DataCopyPad(allRows[firstBatch*256],rowStorage,copy);
++            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++        }
++    }
++    V9_FETCH_PROFILE(totalPosted+=postedCount;)
++    } // groupBase
++    V9_FETCH_PROFILE(event->scanTicks=scanTicks;event->candidateTicks=candidateTicks;event->postTicks=postTicks;)
++    V9_FETCH_PROFILE(event->bitmapBytes=bitmapBytes;event->candidateCount=totalCandidates;event->postedCount=totalPosted;)
++    V9_FETCH_PROFILE(event->end=GetSystemCycle();)event->complete=1;
++    ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(event),
++        (captureIo || (V9_UBMEM && V9_WINDOW_COPY_ENGINE==1))?sizeof(Event):64);
++}
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/device_utils.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/device_utils.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bc998f4adb04f3f711478c8b9452723c8d7dfab
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/device_utils.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include "kernel_operator.h"
++
++// Cache visibility primitive used by the original rotating controller. There
++// are no queue, network, or URMA entities in this operator.
++namespace ubmem_device {
++using namespace AscendC;
++__aicore__ inline void CleanCacheLines(__gm__ uint8_t* address,uint64_t bytes) {
++    if(!address || !bytes)return;
++    uint64_t first=reinterpret_cast<uint64_t>(address)&~uint64_t(63);
++    uint64_t last=(reinterpret_cast<uint64_t>(address)+bytes-1)&~uint64_t(63);
++    GlobalTensor<uint8_t> global;
++    global.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(first));
++    for(uint64_t offset=0;offset<=last-first;offset+=64)
++        DataCacheCleanAndInvalid<uint8_t,CacheLine::SINGLE_CACHE_LINE,DcciDst::CACHELINE_OUT>(global[offset]);
++}
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/ubmem_copy.h b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/ubmem_copy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7815344443b0f48176a91263e5789475476513c6
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/copy/ubmem_copy.h
+@@ -0,0 +1,553 @@
++#pragma once
++#include "ubmem_abi.h"
++namespace rotating {
++__aicore__ inline __gm__ UbmemRegion* UbmemRegionAt(__gm__ Context* ctx) {
++    return reinterpret_cast<__gm__ UbmemRegion*>(ctx->ubmemRegion);
++}
++__aicore__ inline __gm__ uint64_t* UbmemStatusAt(__gm__ Context* ctx, uint32_t batch) {
++    return reinterpret_cast<__gm__ uint64_t*>(ctx->ubmemStatus) + batch*kUbmemStatusWords;
++}
++__aicore__ inline bool UbmemRegionValid(__gm__ UbmemRegion* region,uint32_t resident) {
++    return region && region->magic == kUbmemMagic && region->version == kUbmemVersion &&
++        region->locality == kUbmemHostLocal && region->generation &&
++        UbmemRange(region->peerBase, region->bytes) &&
++        UbmemRange(region->mappedBase, region->bytes) &&
++        UbmemRange(region->outputBase, region->outputBytes) &&
++        !(region->outputBase & 31) &&
++        // The registration contains stable-owner rows with hot + optional ABC.
++        // InitializeRound validates each selected owner's full stride. Neither
++        // packed batch size nor the virtual Q4 tag space adds payload storage.
++        region->outputBytes >= uint64_t(resident)*kTokenBytes;
++}
++__aicore__ inline bool UbmemCopyRow(__gm__ Context* ctx, uint64_t peer,
++    uint64_t output, uint32_t slot, LocalTensor<uint8_t> scratch) {
++    auto region = UbmemRegionAt(ctx);
++    uint64_t source = 0;
++    const uint32_t resident=ctx->shape.resident;
++    if (!UbmemRegionValid(region,resident) || slot >= resident ||
++        !UbmemTranslate(region->peerBase, region->mappedBase, region->bytes,
++                        peer, kTokenBytes, source) || output < region->outputBase)
++        return false;
++    uint64_t offset = output-region->outputBase;
++    uint64_t rowOffset = uint64_t(slot)*kTokenBytes;
++    if (offset > region->outputBytes || rowOffset > region->outputBytes-offset ||
++        kTokenBytes > region->outputBytes-offset-rowOffset) return false;
++    GlobalTensor<uint8_t> from, to;
++    from.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(source));
++    to.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(output+rowOffset));
++    // Reuse only dead scratch. Do not allocate a new TPipe or consume LI's
++    // persistent V_MTE2 ping-pong credits inside the borrowed service window.
++    SetFlag<HardEvent::S_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++    DataCopyExtParams copy{1, kTokenBytes, 0, 0, 0};
++    DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
++    DataCopyPad<uint8_t, PaddingMode::Normal>(scratch, from, copy, pad);
++    SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++    SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++    DataCopyPad<uint8_t, PaddingMode::Normal>(to, scratch, copy);
++    SetFlag<HardEvent::MTE3_S>(EVENT_ID0); WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++    return true;
++}
++
++// The service SIMT task plans disjoint eight-row groups in parallel while
++// retaining raw peers for irregular/partial-group fallback. No DMA or mapping
++// publication depends on these flags until the task's V_S join has completed.
++constexpr uint32_t kUbmemPlanValid=1, kUbmemPlanFirstFour=2,
++    kUbmemPlanLastFour=4, kUbmemPlanOneRun=8;
++#if defined(__CCE_AICORE__)
++#define V9_GROUP_PLAN_FN __simt_callee__
++#else
++#define V9_GROUP_PLAN_FN
++#endif
++V9_GROUP_PLAN_FN inline uint32_t UbmemPlanGroup8(uint64_t base,uint64_t maxOffset,
++    uint64_t p0,uint64_t p1,uint64_t p2,uint64_t p3,
++    uint64_t p4,uint64_t p5,uint64_t p6,uint64_t p7) {
++    if(p0-base>maxOffset || p1-base>maxOffset || p2-base>maxOffset || p3-base>maxOffset ||
++        p4-base>maxOffset || p5-base>maxOffset || p6-base>maxOffset || p7-base>maxOffset)return 0;
++    if(p1<p0 || p3<p2 || p5<p4 || p7<p6)return 0;
++    uint64_t d0=p1-p0,d1=p3-p2,d2=p5-p4,d3=p7-p6;
++    if(d0<kTokenBytes || d0-kTokenBytes>UINT32_MAX || d1<kTokenBytes || d1-kTokenBytes>UINT32_MAX ||
++        d2<kTokenBytes || d2-kTokenBytes>UINT32_MAX || d3<kTokenBytes || d3-kTokenBytes>UINT32_MAX)return 0;
++    bool first=p2>=p1 && p2-p1==d0 && d1==d0;
++    bool last=p6>=p5 && p6-p5==d2 && d3==d2;
++    bool one=first && last && p4>=p3 && p4-p3==d0 && d2==d0;
++    return kUbmemPlanValid|(first?kUbmemPlanFirstFour:0)|
++        (last?kUbmemPlanLastFour:0)|(one?kUbmemPlanOneRun:0);
++}
++#undef V9_GROUP_PLAN_FN
++
++// Eight 32-byte-aligned UB stages borrow 5376 dead bytes. The free credit
++// (MTE3->MTE2) protects reuse, and ready (MTE2->MTE3) protects each store.
++// These event directions are separate from LI's persistent V/MTE credits.
++// Like DeepEP Engram's ring, issue eight loads before the first store. Unlike
++// its kernel-long ring, this service must drain every credit before returning
++// the scratch and event IDs to LI (including on a bad address).
++class UbmemCopyPipeline {
++public:
++    static constexpr uint32_t kDepth = 8;
++    static constexpr uint32_t kStageBytes = (kTokenBytes+31)/32*32;
++    static constexpr uint32_t kScratchBytes=kDepth*kStageBytes, kOverflowBytes=0;
++    static_assert(kScratchBytes<=23808,"single-row copy ring exceeds retired candidate scratch");
++    __aicore__ inline UbmemCopyPipeline(__gm__ Context* ctx, uint64_t output,
++        LocalTensor<uint8_t> scratch): region_(UbmemRegionAt(ctx)), output_(output), scratch_(scratch) {
++        resident_=ctx->shape.resident;
++        valid_ = UbmemRegionValid(region_,resident_);
++        if (valid_) {
++            peerBase_=region_->peerBase; mappedBase_=region_->mappedBase; bytes_=region_->bytes;
++            outputBase_=region_->outputBase; outputBytes_=region_->outputBytes;
++        }
++    }
++    __aicore__ inline UbmemCopyPipeline(__gm__ Context* ctx,uint64_t output,
++        LocalTensor<uint8_t> scratch,LocalTensor<uint8_t>) : UbmemCopyPipeline(ctx,output,scratch) {}
++    __aicore__ inline bool Add(uint64_t peer,uint32_t slot) { return AddAt(peer,output_,slot); }
++    __aicore__ inline bool AddAt(uint64_t peer,uint64_t output,uint32_t slot) {
++        uint64_t source=0;
++        if (!valid_ || slot>=resident_ || output<outputBase_ ||
++            !UbmemTranslate(peerBase_,mappedBase_,bytes_,peer,kTokenBytes,source)) return false;
++        uint64_t offset=output-outputBase_, rowOffset=uint64_t(slot)*kTokenBytes;
++        if (offset>outputBytes_ || rowOffset>outputBytes_-offset ||
++            kTokenBytes>outputBytes_-offset-rowOffset) return false;
++        if (!issued_) {
++            SetFlag<HardEvent::S_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++            for (uint32_t i=0;i<kDepth;++i) SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        }
++        uint32_t stage=issued_%kDepth;
++        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        GlobalTensor<uint8_t> from;
++        from.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(source));
++        DataCopyExtParams copy{1,kTokenBytes,0,0,0};
++        DataCopyPadExtParams<uint8_t> pad{false,0,0,0};
++        DataCopyPad<uint8_t,PaddingMode::Normal>(scratch_[stage*kStageBytes],from,copy,pad);
++        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        destinations_[stage]=output+rowOffset;
++        ++issued_;
++        if (issued_-stored_==kDepth) StoreOne();
++        return true;
++    }
++    __aicore__ inline uint64_t PlanPeerBase() const {return peerBase_;}
++    __aicore__ inline uint64_t PlanMaxPeerOffset() const {return bytes_>=kTokenBytes?bytes_-kTokenBytes:0;}
++    __aicore__ inline bool BeginRunAt(uint64_t output,uint32_t slot,uint32_t count) {
++        runCount_=0;
++        if(!valid_ || !count || slot>=resident_ || count>resident_-slot || output<outputBase_)return false;
++        uint64_t offset=output-outputBase_,rowOffset=uint64_t(slot)*kTokenBytes;
++        if(offset>outputBytes_ || rowOffset>outputBytes_-offset ||
++            count>(outputBytes_-offset-rowOffset)/kTokenBytes)return false;
++        runOutput_=output;runSlot_=slot;runCount_=count;return true;
++    }
++    __aicore__ inline bool AddNext(uint64_t peer) {
++        if(!runCount_ || !AddAt(peer,runOutput_,runSlot_))return false;
++        --runCount_;++runSlot_;return true;
++    }
++    template<class... T> __aicore__ inline bool TryAddNext4(T...) {return false;}
++    template<class... T> __aicore__ inline bool TryAddNext6(T...) {return false;}
++    template<class... T> __aicore__ inline bool TryAddNext8(T...) {return false;}
++    __aicore__ inline uint32_t Finish() {
++        if (!issued_) return 0;
++        while (stored_<issued_) StoreOne();
++        // Consume *all* final free credits, including untouched stages. A
++        // final MTE2->scalar barrier proves both writes and credit consumption
++        // complete, so another window can safely initialize the same IDs.
++        for (uint32_t i=0;i<kDepth;++i) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++        return issued_;
++    }
++private:
++    __aicore__ inline void StoreOne() {
++        uint32_t stage=stored_%kDepth;
++        WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        GlobalTensor<uint8_t> to;
++        to.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(destinations_[stage]));
++        DataCopyExtParams copy{1,kTokenBytes,0,0,0};
++        DataCopyPad<uint8_t,PaddingMode::Normal>(to,scratch_[stage*kStageBytes],copy);
++        SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        ++stored_;
++    }
++    __gm__ UbmemRegion* region_;
++    uint64_t output_,peerBase_=0,mappedBase_=0,bytes_=0,outputBase_=0,outputBytes_=0;
++    LocalTensor<uint8_t> scratch_;
++    uint64_t destinations_[kDepth]{},runOutput_=0;
++    uint32_t runSlot_=0,runCount_=0;
++    uint32_t issued_=0,stored_=0;
++    uint32_t resident_=0;
++    bool valid_=false;
++};
++
++#if TOKEN_BYTES == 656
++// Keep the one-row ring above intact as the measured reference. This ring
++// groups only consecutive destinations: the Host source of every row remains
++// independent. Even-row Host runs can use Compact padding: two 656-byte rows
++// occupy 1312 aligned bytes, allowing one contiguous MTE3 store for the group.
++// Irregular runs that would start at an unaligned UB address retain Normal
++// 672-byte row padding and exact 656-byte per-block stores.
++static_assert(V9_WINDOW_UBPIPE_DEPTH==4 || V9_WINDOW_UBPIPE_DEPTH==8,"Invalid window pipeline depth");
++template<uint32_t CompactRows=4,uint32_t Depth=8,bool PrefillLoads=false>
++class UbmemGroupedCopyPipelineT {
++public:
++    static constexpr uint32_t kDepth = Depth, kRowsPerStage = 4;
++    static constexpr uint32_t kLoadPrefill = PrefillLoads ? kDepth : 1;
++    static_assert(Depth==4 || Depth==8,"Grouped ring depth must fit the eight event IDs");
++    static_assert(!PrefillLoads || CompactRows==8,"Load prefill is window-only");
++    static constexpr uint32_t kRowBytes = (kTokenBytes+31)/32*32;
++    // Wide groups use Compact; irregular inputs retain <=4-row Normal. The
++    // depth-eight window has six stages in retired candidate scratch and two
++    // in a disjoint dead work segment. Depth four fits entirely in retired
++    // candidates, reducing live requests without changing final-copy storage.
++    static_assert(CompactRows==4 || CompactRows==6 || CompactRows==8,"Unsupported compact group width");
++    static constexpr uint32_t kStageBytes = CompactRows>=6?CompactRows*kTokenBytes:kRowsPerStage*kRowBytes;
++    static constexpr uint32_t kPrimaryStages = CompactRows==8 && kDepth>6?6:kDepth;
++    static constexpr uint32_t kScratchBytes = kPrimaryStages*kStageBytes;
++    static constexpr uint32_t kOverflowBytes = (kDepth-kPrimaryStages)*kStageBytes;
++    static constexpr uint32_t kTotalScratchBytes = kScratchBytes+kOverflowBytes;
++    static_assert(CompactRows!=4 || kScratchBytes<=23808,"Grouped copy overlaps live prefetch candidate IDs");
++    static_assert(kRowsPerStage*kRowBytes<=kStageBytes,"Normal fallback exceeds compact stage");
++    static_assert(kStageBytes%32==0 && kScratchBytes<=32000,"Window copy exceeds retired candidate scratch");
++    static_assert(kScratchBytes<=kSlots*sizeof(uint32_t),"Grouped copy overlaps final locations");
++    __aicore__ inline UbmemGroupedCopyPipelineT(__gm__ Context* ctx,uint64_t output,LocalTensor<uint8_t> scratch)
++        :UbmemGroupedCopyPipelineT(ctx,output,scratch,scratch) {
++        static_assert(CompactRows!=8,"Eight-row windows require the disjoint overflow segment");
++    }
++    __aicore__ inline UbmemGroupedCopyPipelineT(__gm__ Context* ctx,uint64_t output,
++        LocalTensor<uint8_t> scratch,LocalTensor<uint8_t> overflow)
++        :region_(UbmemRegionAt(ctx)),output_(output),scratch_(scratch),overflow_(overflow) {
++        resident_=ctx->shape.resident;
++        valid_ = UbmemRegionValid(region_,resident_) && region_->bytes>=kTokenBytes;
++        if (valid_) {
++            peerBase_=region_->peerBase; mappedBase_=region_->mappedBase; bytes_=region_->bytes;
++            outputBase_=region_->outputBase; outputBytes_=region_->outputBytes;
++            maxPeerOffset_=bytes_-kTokenBytes;
++        }
++    }
++    __aicore__ inline bool Add(uint64_t peer, uint32_t slot) {
++        return AddAt(peer,output_,slot);
++    }
++    // One borrowed service lane may copy several batch outputs before its
++    // single drain. Stage destinations are absolute, so rebasing later rows
++    // cannot change a store already in flight or merge across an output gap.
++    __aicore__ inline bool AddAt(uint64_t peer, uint64_t output, uint32_t slot) {
++        uint64_t source=0;
++        if (!valid_ || slot>=resident_ || output<outputBase_ ||
++            !TranslatePeer(peer,source)) return false;
++        uint64_t offset=output-outputBase_, rowOffset=uint64_t(slot)*kTokenBytes;
++        if (offset>outputBytes_ || rowOffset>outputBytes_-offset ||
++            kTokenBytes>outputBytes_-offset-rowOffset) return false;
++        Append(source,output+rowOffset);
++        return true;
++    }
++    // Window slots are contiguous. Validate their complete destination range
++    // once; a false result leaves the caller on AddAt so malformed ranges
++    // retain the exact accepted-prefix behavior. Host peers are still checked
++    // individually by AddNext, and this run never accepts beyond count rows.
++    __aicore__ inline bool BeginRunAt(uint64_t output,uint32_t slot,uint32_t count) {
++        runRemaining_=0;
++        if(!valid_ || !count || slot>=resident_ ||
++            count>resident_-slot || output<outputBase_)return false;
++        uint64_t offset=output-outputBase_,rowOffset=uint64_t(slot)*kTokenBytes;
++        if(offset>outputBytes_ || rowOffset>outputBytes_-offset ||
++            count>(outputBytes_-offset-rowOffset)/kTokenBytes)return false;
++        // A new batch gap would flush this already-accepted prefix on its
++        // first AddNext anyway. Queue that same partial store now so the new
++        // run starts at an aligned prepared group instead of shifting by 1..3
++        // rows. Invalid ranges above still have no DMA side effects.
++        if constexpr(CompactRows==8) {
++            if(pending_ && output+rowOffset!=nextDestination_)FlushGroup();
++        }
++        runDestination_=output+rowOffset;runRemaining_=count;
++        return true;
++    }
++    __aicore__ inline bool AddNext(uint64_t peer) {
++        uint64_t source=0;
++        if(!runRemaining_ || !TranslatePeer(peer,source)) {
++            runRemaining_=0;return false;
++        }
++        Append(source,runDestination_);runDestination_+=kTokenBytes;--runRemaining_;
++        return true;
++    }
++    // Four consecutive window rows share one destination range check and
++    // one fixed group submission. A false result changes no state and queues
++    // no DMA; the caller uses AddNext to preserve exact bad-peer prefixes and
++    // to complete partial groups before retrying this fixed-group path.
++    __aicore__ inline bool TryAddNext4(uint64_t p0,uint64_t p1,uint64_t p2,uint64_t p3) {
++        uint64_t s0=0,s1=0,s2=0,s3=0;
++        if(runRemaining_<4 || pending_ || !TranslatePeer(p0,s0) || !TranslatePeer(p1,s1) ||
++            !TranslatePeer(p2,s2) || !TranslatePeer(p3,s3) ||
++            !ForwardPairValues(s0,s1) || !ForwardPairValues(s2,s3)) {
++            return false;
++        }
++        if (!accepted_) {
++            SetFlag<HardEvent::S_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++            for(uint32_t i=0;i<kDepth;++i)SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        }
++        uint32_t stage=issued_%kDepth;
++        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        uint64_t delta=s1-s0;
++        bool oneRun=s2>=s1 && s2-s1==delta && s3-s2==delta;
++        bool loopLoaded=false;
++        if(!loopLoaded) {
++            LoadCompact(stage,0,s0,oneRun?4:2,static_cast<uint32_t>(delta-kTokenBytes));
++            if(!oneRun)LoadCompact(stage,2,s2,2,static_cast<uint32_t>(s3-s2-kTokenBytes));
++        }
++        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        ++issued_;accepted_+=4;
++        QueueStore(stage,runDestination_,4,true);
++        runDestination_+=4*kTokenBytes;runRemaining_-=4;nextDestination_=runDestination_;
++        return true;
++    }
++    // Only the lane-wide window phase may borrow the retired candidate IDs.
++    // Validate all six sources before any credit or DMA side effect. Falling
++    // back to TryAddNext4/AddNext keeps the first-invalid-peer prefix exact.
++    __aicore__ inline bool TryAddNext6(uint64_t p0,uint64_t p1,uint64_t p2,uint64_t p3,uint64_t p4,uint64_t p5) {
++        if constexpr(CompactRows<6)return false;
++        uint64_t s0=0,s1=0,s2=0,s3=0,s4=0,s5=0;
++        if(runRemaining_<6 || pending_ || !TranslatePeer(p0,s0) || !TranslatePeer(p1,s1) ||
++            !TranslatePeer(p2,s2) || !TranslatePeer(p3,s3) || !TranslatePeer(p4,s4) || !TranslatePeer(p5,s5) ||
++            !ForwardPairValues(s0,s1) || !ForwardPairValues(s2,s3) || !ForwardPairValues(s4,s5))return false;
++        if(!accepted_) {
++            SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++            for(uint32_t i=0;i<kDepth;++i)SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        }
++        uint32_t stage=issued_%kDepth;
++        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        uint64_t d0=s1-s0,d1=s3-s2,d2=s5-s4;
++        bool firstFour=s2>=s1 && s2-s1==d0 && d1==d0;
++        bool lastFour=s4>=s3 && s4-s3==d1 && d2==d1;
++        bool loopLoaded=false;
++        // Merge adjacent pairs only if their complete arithmetic run is
++        // proven. Every command start is a 1312-byte aligned pair boundary.
++        if(loopLoaded) {
++            // All six exact rows are already queued in one loop-mode DMA.
++        } else if(firstFour) {
++            LoadCompact(stage,0,s0,lastFour?6:4,static_cast<uint32_t>(d0-kTokenBytes));
++            if(!lastFour)LoadCompact(stage,4,s4,2,static_cast<uint32_t>(d2-kTokenBytes));
++        } else {
++            LoadCompact(stage,0,s0,2,static_cast<uint32_t>(d0-kTokenBytes));
++            LoadCompact(stage,2,s2,lastFour?4:2,static_cast<uint32_t>(d1-kTokenBytes));
++            if(!lastFour)LoadCompact(stage,4,s4,2,static_cast<uint32_t>(d2-kTokenBytes));
++        }
++        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        ++issued_;accepted_+=6;
++        QueueStore(stage,runDestination_,6,true);
++        runDestination_+=6*kTokenBytes;runRemaining_-=6;nextDestination_=runDestination_;
++        return true;
++    }
++    // Four independently validated source pairs fill one 5248-byte stage.
++    // Never inspect a ninth peer or issue a read before the whole group is
++    // known valid. The caller can safely retry 6/4/1 rows after any rejection.
++    __aicore__ inline bool TryAddNext8(uint64_t p0,uint64_t p1,uint64_t p2,uint64_t p3,
++        uint64_t p4,uint64_t p5,uint64_t p6,uint64_t p7) {
++        if constexpr(CompactRows!=8)return false;
++        uint64_t s0=0,s1=0,s2=0,s3=0,s4=0,s5=0,s6=0,s7=0;
++        if(runRemaining_<8 || pending_ || !TranslatePeer(p0,s0) || !TranslatePeer(p1,s1) ||
++            !TranslatePeer(p2,s2) || !TranslatePeer(p3,s3) || !TranslatePeer(p4,s4) || !TranslatePeer(p5,s5) ||
++            !TranslatePeer(p6,s6) || !TranslatePeer(p7,s7) || !ForwardPairValues(s0,s1) ||
++            !ForwardPairValues(s2,s3) || !ForwardPairValues(s4,s5) || !ForwardPairValues(s6,s7))return false;
++        return SubmitForwardEight(s0,s1,s2,s3,s4,s5,s6,s7);
++    }
++private:
++    __aicore__ inline bool SubmitForwardEight(uint64_t s0,uint64_t s1,uint64_t s2,uint64_t s3,
++        uint64_t s4,uint64_t s5,uint64_t s6,uint64_t s7) {
++        uint64_t d0=s1-s0,d1=s3-s2,d2=s5-s4,d3=s7-s6;
++        bool first=s2>=s1 && s2-s1==d0 && d1==d0;
++        bool last=s6>=s5 && s6-s5==d2 && d3==d2;
++        bool one=first && last && s4>=s3 && s4-s3==d0 && d2==d0;
++        uint32_t plan=kUbmemPlanValid|(first?kUbmemPlanFirstFour:0)|
++            (last?kUbmemPlanLastFour:0)|(one?kUbmemPlanOneRun:0);
++        SubmitNext8(s0,s1,s2,s3,s4,s5,s6,s7,plan);
++        return true;
++    }
++public:
++    __aicore__ inline uint64_t PlanPeerBase() const { return peerBase_; }
++    __aicore__ inline uint64_t PlanMaxPeerOffset() const { return maxPeerOffset_; }
++    // Only flags produced by UbmemPlanGroup8 for these same raw peers may be
++    // used here. Keeping raw values intact is essential: a pending partial
++    // group from another batch can reject this path and require 6/4/1 fallback.
++    __aicore__ inline bool TryAddPlannedNext8(uint32_t plan,
++        uint64_t p0,uint64_t p1,uint64_t p2,uint64_t p3,
++        uint64_t p4,uint64_t p5,uint64_t p6,uint64_t p7) {
++        if constexpr(CompactRows!=8)return false;
++        if(!valid_ || runRemaining_<8 || pending_ || !(plan&kUbmemPlanValid))return false;
++        SubmitNext8(mappedBase_+(p0-peerBase_),mappedBase_+(p1-peerBase_),
++            mappedBase_+(p2-peerBase_),mappedBase_+(p3-peerBase_),
++            mappedBase_+(p4-peerBase_),mappedBase_+(p5-peerBase_),
++            mappedBase_+(p6-peerBase_),mappedBase_+(p7-peerBase_),plan);
++        return true;
++    }
++    __aicore__ inline uint64_t SavePrepareCount(uint32_t prepares) const {
++        return prepares;
++    }
++private:
++    __aicore__ inline void SubmitNext8(uint64_t s0,uint64_t s1,uint64_t s2,uint64_t s3,
++        uint64_t s4,uint64_t s5,uint64_t s6,uint64_t s7,uint32_t plan) {
++        if(!accepted_) {
++            SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++            for(uint32_t i=0;i<kDepth;++i)SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        }
++        uint32_t stage=issued_%kDepth;
++        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        uint64_t d0=s1-s0,d1=s3-s2,d2=s5-s4,d3=s7-s6;
++        bool firstFour=plan&kUbmemPlanFirstFour,lastFour=plan&kUbmemPlanLastFour,oneRun=plan&kUbmemPlanOneRun;
++        bool loopLoaded=false;
++        if(!loopLoaded) {
++            bool firstLoop=false,lastLoop=false;
++            if(!firstLoop) {
++                LoadCompact(stage,0,s0,oneRun?8:(firstFour?4:2),static_cast<uint32_t>(d0-kTokenBytes));
++                if(!oneRun && !firstFour)LoadCompact(stage,2,s2,2,static_cast<uint32_t>(d1-kTokenBytes));
++            }
++            if(!oneRun) {
++                if(!lastLoop) {
++                    LoadCompact(stage,4,s4,lastFour?4:2,static_cast<uint32_t>(d2-kTokenBytes));
++                    if(!lastFour)LoadCompact(stage,6,s6,2,static_cast<uint32_t>(d3-kTokenBytes));
++                }
++            }
++        }
++        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        ++issued_;accepted_+=8;
++        QueueStore(stage,runDestination_,8,true);
++        runDestination_+=8*kTokenBytes;runRemaining_-=8;nextDestination_=runDestination_;
++    }
++    __aicore__ inline LocalTensor<uint8_t> Stage(uint32_t stage) const {
++        if constexpr(CompactRows==8) {
++            if(stage>=kPrimaryStages)return overflow_[(stage-kPrimaryStages)*kStageBytes];
++        }
++        return scratch_[stage*kStageBytes];
++    }
++    __aicore__ inline bool TranslatePeer(uint64_t peer,uint64_t& source) const {
++        // The constructor proved both complete ranges do not wrap. A peer
++        // below peerBase_ underflows beyond maxPeerOffset_, so one unsigned
++        // comparison proves both source bounds and the full 656-byte row.
++        uint64_t offset=peer-peerBase_;
++        if(!valid_ || offset>maxPeerOffset_)return false;
++        source=mappedBase_+offset;return true;
++    }
++    __aicore__ static inline bool ForwardPairValues(uint64_t first,uint64_t second) {
++        if(second<first)return false;
++        uint64_t delta=second-first;
++        return delta>=kTokenBytes && delta-kTokenBytes<=UINT32_MAX;
++    }
++    __aicore__ inline void LoadCompact(uint32_t stage,uint32_t first,uint64_t source,uint32_t count,uint32_t stride) {
++        GlobalTensor<uint8_t> from;from.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(source));
++        DataCopyExtParams copy{static_cast<uint16_t>(count),kTokenBytes,stride,0,0};
++        DataCopyPadExtParams<uint8_t> pad{false,0,0,0};
++        DataCopyPad<uint8_t,PaddingMode::Compact>(Stage(stage)[first*kTokenBytes],from,copy,pad);
++    }
++    __aicore__ inline void Append(uint64_t source,uint64_t destination) {
++        if (pending_ && destination!=nextDestination_) FlushGroup();
++        if (!accepted_) {
++            SetFlag<HardEvent::S_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
++            for (uint32_t i=0;i<kDepth;++i) SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        }
++        uint32_t stage=issued_%kDepth;
++        if (!pending_) {
++            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++            groupDestination_=destination;
++        }
++        // Defer at most four individually validated addresses so one MTE2
++        // instruction can express a strided run without reading its gaps.
++        sources_[pending_]=source;
++        ++pending_; ++accepted_; nextDestination_=destination+kTokenBytes;
++        if (pending_==kRowsPerStage) FlushGroup();
++    }
++public:
++    __aicore__ inline uint32_t Finish() {
++        if (!accepted_) return 0;
++        // Invalid input never joins the group. Complete its accepted prefix,
++        // including a partial last group, before publishing any completion.
++        if (pending_) FlushGroup();
++        // A partial/error prefix must drain the same accepted rows. The
++        // prefill policy may still own up to depth-1 ready but unstored stages.
++        if constexpr(PrefillLoads)while(stored_<issued_)StoreOldest();
++        // Returned credits prove every store completed, including untouched
++        // initial credits. Consume them before LI borrows these event IDs.
++        for (uint32_t i=0;i<kDepth;++i) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
++        return accepted_;
++    }
++private:
++    __aicore__ inline bool ForwardPair(uint32_t first) const {
++        if(sources_[first+1]<sources_[first])return false;
++        uint64_t delta=sources_[first+1]-sources_[first];
++        return delta>=kTokenBytes && delta-kTokenBytes<=UINT32_MAX;
++    }
++    __aicore__ inline void FlushGroup() {
++        uint32_t stage=issued_%kDepth;
++        uint32_t rows=pending_;
++        // Every Compact load starts at an even row (1312-byte multiples).
++        // A final odd row may pad only the end of the complete group. The
++        // fallback keeps arbitrary/repeated/reversed peers fully supported.
++        bool compact=pending_==1 || (ForwardPair(0) && (pending_<4 || ForwardPair(2)));
++        for (uint32_t first=0;first<pending_;) {
++            uint32_t count=1,stride=0;
++            // Use only forward, nonoverlapping rows. Limit the byte gap to
++            // uint32 even on 950's int64 stride API, preserving older SDKs.
++            if (first+1<pending_ && sources_[first+1]>=sources_[first]) {
++                uint64_t delta=sources_[first+1]-sources_[first];
++                if (delta>=kTokenBytes && delta-kTokenBytes<=UINT32_MAX) {
++                    stride=static_cast<uint32_t>(delta-kTokenBytes);
++                    count=2;
++                    while (first+count<pending_ && sources_[first+count]>=sources_[first+count-1] &&
++                        sources_[first+count]-sources_[first+count-1]==delta) ++count;
++                }
++            }
++            // A 3+1 pattern becomes 2+2: both starts stay 32-byte aligned,
++            // with the same two MTE2 commands and no extra Host rows read.
++            if(compact && (count&1) && first+count<pending_)--count;
++            GlobalTensor<uint8_t> from;
++            from.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sources_[first]));
++            DataCopyExtParams copy{static_cast<uint16_t>(count),kTokenBytes,stride,0,0};
++            DataCopyPadExtParams<uint8_t> pad{false,0,0,0};
++            // Both modes skip the same GM gaps. Compact pads only the end of
++            // this command; Normal pads every row before the grouped store.
++            if(compact) {
++                DataCopyPad<uint8_t,PaddingMode::Compact>(Stage(stage)[first*kTokenBytes],from,copy,pad);
++            } else {
++                DataCopyPad<uint8_t,PaddingMode::Normal>(Stage(stage)[first*kRowBytes],from,copy,pad);
++            }
++            first+=count;
++        }
++        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        pending_=0; ++issued_;
++        QueueStore(stage,groupDestination_,rows,compact);
++    }
++    __aicore__ inline void QueueStore(uint32_t stage,uint64_t destination,uint32_t rows,bool compact) {
++        if constexpr(PrefillLoads) {
++            // Admit the full MTE2 ring before placing waits/stores into MTE3.
++            // Only scalar metadata is retained; each UB stage keeps its own
++            // ready/free credits and cannot be reused before StoreOldest.
++            storeDestinations_[stage]=destination;
++            storeDescriptors_[stage]=rows|(compact?256:0);
++            if(issued_-stored_==kDepth)StoreOldest();
++        } else {
++            StoreOne(stage,destination,rows,compact);
++        }
++    }
++    __aicore__ inline void StoreOldest() {
++        uint32_t stage=stored_%kDepth,descriptor=storeDescriptors_[stage];
++        StoreOne(stage,storeDestinations_[stage],descriptor&255,descriptor&256);
++    }
++    __aicore__ inline void StoreOne(uint32_t stage,uint64_t destination,uint32_t rows,bool compact) {
++        WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(stage));
++        GlobalTensor<uint8_t> to;
++        to.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(destination));
++        DataCopyExtParams copy{static_cast<uint16_t>(compact?1:rows),
++            compact?rows*kTokenBytes:kTokenBytes,0,0,0};
++        DataCopyPad<uint8_t,PaddingMode::Normal>(to,Stage(stage),copy);
++        SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(stage));
++        ++stored_;
++    }
++    __gm__ UbmemRegion* region_;
++    uint64_t output_,peerBase_=0,mappedBase_=0,bytes_=0,outputBase_=0,outputBytes_=0,maxPeerOffset_=0;
++    LocalTensor<uint8_t> scratch_,overflow_;
++    uint64_t storeDestinations_[PrefillLoads?kDepth:1];
++    uint32_t storeDescriptors_[PrefillLoads?kDepth:1];
++    uint64_t sources_[kRowsPerStage]{},groupDestination_=0,nextDestination_=0,runDestination_=0;
++    uint32_t issued_=0,stored_=0,accepted_=0,pending_=0,runRemaining_=0;
++    uint32_t resident_=0;
++    bool valid_=false;
++};
++
++using UbmemGroupedCopyPipeline=UbmemGroupedCopyPipelineT<4>;
++using UbmemWindowCopyPipeline=UbmemGroupedCopyPipelineT<8,8,false>;
++#else
++using UbmemGroupedCopyPipeline=UbmemCopyPipeline;
++using UbmemWindowCopyPipeline=UbmemCopyPipeline;
++#endif
++
++}
+diff --git a/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/lifecycle.cpp b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/lifecycle.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..75fc1409f335c3e18fef8b97ba7d65035f0e9cca
+--- /dev/null
++++ b/KVIP/csrc/operators/lightning_indexer_with_fetch_ubmem/op_kernel/lifecycle.cpp
+@@ -0,0 +1,96 @@
++#include "kernel_operator.h"
++#if defined(__CCE_AICORE__)
++#include "context.h"
++#include "../../lightning_indexer_with_fetch/op_kernel/pipeline_types.h"
++#include "prefetch.h"
++#include "ubmem/fused_batch_get_device.h"
++using namespace AscendC;
++using namespace rotating;
++namespace {
++__aicore__ inline __gm__ Context* GetContext(GM_ADDR bindings) {
++    return reinterpret_cast<__gm__ Context*>(reinterpret_cast<__gm__ uint64_t*>(bindings)[14]);
++}
++__aicore__ inline void FillWords(uint64_t address,uint32_t words,LocalTensor<uint32_t> local) {
++    GlobalTensor<uint32_t> output;output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(address));
++    for(uint32_t offset=0;offset<words;offset+=4096) {
++        uint32_t count=words-offset;if(count>4096)count=4096;
++        DataCopy(output[offset],local,count);
++    }
++}
++__aicore__ inline void InitializeRound(__gm__ Context* ctx,uint32_t b) {
++    const auto shape=LoadRuntimeShape(ctx);
++    TPipe pipe;TBuf<TPosition::VECCALC> scratch;pipe.InitBuffer(scratch,4096*4);
++    auto local=scratch.Get<uint32_t>();
++    Duplicate(local,uint32_t(0),4096);
++    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++    FillWords(ctx->rows+b*sizeof(Row),sizeof(Row)/4,local);
++    FillWords(ctx->progress+b*4*sizeof(Progress),4*sizeof(Progress)/4,local);
++    FillWords(ctx->owners+b*128,32,local);
++    FillWords(ctx->owners+shape.batch*128+b*shape.finalWorkers*kFinalStateWords*4,shape.finalWorkers*kFinalStateWords,local);
++    FillWords(ctx->owners+shape.finalPostOffset+b*shape.finalWorkers*sizeof(FinalPost),shape.finalWorkers*sizeof(FinalPost)/4,local);
++    FillWords(ctx->rowStatus+b*kRowStatusWords*4,kRowStatusWords,local);
++    if(ctx->ubmemStatus)FillWords(ctx->ubmemStatus+b*kUbmemStatusWords*8,kUbmemStatusWords*2,local);
++    for(uint32_t e=b;e<(shape.rounds?shape.rounds:1)*shape.serviceLanes;e+=shape.batch)
++        FillWords(ctx->events+e*sizeof(Event),sizeof(Event)/4,local);
++    if(!b) {
++        *reinterpret_cast<__gm__ uint32_t*>(ctx->count)=0;
++        ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(ctx->count),4);
++    }
++    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
++    Duplicate(local,UINT32_MAX,4096);
++    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++    FillWords(ctx->mapping+uint64_t(b)*shape.history*4,shape.history,local);
++    FillWords(ctx->selected+uint64_t(b)*kSlots*4,kSlots,local);
++    if(ctx->changes)FillWords(ctx->changes+b*kChangeCapacity*4,kChangeCapacity,local);
++    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++    if(ctx->changeSlots) {
++        GlobalTensor<uint32_t> source,target;
++        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->lruSlots)+b*kLruSlots);
++        target.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ctx->changeSlots)+b*kChangeCapacity);
++        DataCopy(local,source,kLruSlots);
++        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
++        DataCopy(target,local,kLruSlots);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++    }
++    Simt::VF_CALL<InitializeTailMappings>(Simt::Dim3{256,1,1},shape.history,shape.resident,ctx,b);
++    SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
++    pipe.Destroy();
++}
++}
++#endif
++extern "C" __global__ __aicore__ void kvip_ubmem_init_kernel(GM_ADDR bindings) {
++#if defined(__CCE_AICORE__)
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++    if ASCEND_IS_AIV {
++        auto ctx=GetContext(bindings);const auto shape=LoadRuntimeShape(ctx);
++        uint32_t b=GetBlockIdx();if(b>=shape.batch)return;
++        InitializeRound(ctx,b);
++        auto a=reinterpret_cast<__gm__ pipeline_ab::Args*>(reinterpret_cast<__gm__ uint64_t*>(bindings)[15]);
++        TPipe pipe;TBuf<TPosition::VECCALC> scratch;pipe.InitBuffer(scratch,4096*4);
++        auto zero=scratch.Get<uint32_t>();Duplicate(zero,0U,4096);
++        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++        FillWords(a->flags+uint64_t(b)*pipeline_ab::kFlagCount*sizeof(pipeline_ab::BatchFlag),pipeline_ab::kFlagCount*32,zero);
++        FillWords(a->workerStatus+uint64_t(b)*128,32,zero);
++        FillWords(a->queryErrors+uint64_t(b)*512,128,zero);
++        uint32_t workers=(a->prefetchCount>>16)&255,ds=shape.batch*2048,meta=(3*shape.batch+31)&~31U;
++        for(uint32_t g=b;g<4*workers;g+=shape.batch)
++            FillWords(a->packedFetch+uint64_t(4*workers*(3*ds+meta)+g*(6*ds+64)+6*ds)*4,64,zero);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);pipe.Destroy();
++        auto region=UbmemRegionAt(ctx);
++        auto row=reinterpret_cast<__gm__ Row*>(ctx->rows)+b;
++        uint64_t owner=ctx->rowOwners?reinterpret_cast<__gm__ uint32_t*>(ctx->rowOwners)[b]:b;
++        uint64_t stride=ctx->outputStride?ctx->outputStride:shape.resident;
++        uint64_t rowBytes=stride*shape.tokenBytes;
++        uint32_t error=(!ctx->ubmemStatus || !UbmemRegionValid(region,shape.resident) || !ctx->tokenAddresses ||
++            !ctx->lruSlots || !ctx->reservedHot || !ctx->changeSlots || !ctx->changeCount ||
++            ctx->addressStride<shape.history || stride<shape.resident || (stride-shape.resident)%128 || (ctx->tailBounds && stride<shape.resident+384) ||
++            rowBytes%32 || ctx->prefetchLimit>kLruSlots || !ctx->windowLimit || ctx->windowLimit>480)?kUbmemInvalidRegion:0;
++        if(!error && (rowBytes>region->outputBytes || owner>region->outputBytes/rowBytes-1))error=kUbmemInvalidRegion;
++        row->reserved0=0;row->reserved1=0;row->reserved2=0;
++        row->addresses=ctx->tokenAddresses+owner*ctx->addressStride*8;
++        row->output=error?0:region->outputBase+owner*rowBytes;
++        row->limit=kSlots;row->prefetchLimit=ctx->prefetchLimit;row->copyLimit=kLruSlots;row->error=error;
++        ubmem_device::CleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(row),sizeof(Row));
++    }
++#endif
++}
+diff --git a/KVIP/python/kvip/operators/lifetch_ubmem/__init__.py b/KVIP/python/kvip/operators/lifetch_ubmem/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf5345870c5b7f607623f6cad79f8edfbc289c05
+--- /dev/null
++++ b/KVIP/python/kvip/operators/lifetch_ubmem/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Same-host DDR LIFetch, with a KVAF-owned mapping and no URMA queues."""
+diff --git a/KVIP/python/kvip/operators/lifetch_ubmem/binding.py b/KVIP/python/kvip/operators/lifetch_ubmem/binding.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..976a6a6db2e207e07c361411f18849e981af36cd
+--- /dev/null
++++ b/KVIP/python/kvip/operators/lifetch_ubmem/binding.py
+@@ -0,0 +1,171 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bind runtime-shaped UBmem kernels to a retained KVAF mapping and service storage."""
++
++import ctypes
++
++import numpy as np
++
++from kvip.operators.lifetch.geometry import final_aivs, li_geometry, prefetch_budget
++from kvip.operators.lifetch.tiling import RuntimeShape
++from kvip.operators.lifetch.workspace import device_words, ubmem_rotation_spec
++
++
++class UbmemBinding:
++    def __init__(
++        self,
++        torch,
++        library,
++        arguments,
++        lease,
++        output,
++        *,
++        shape,
++        query_ends,
++        hot_valid,
++        row_owners,
++        token_addresses,
++        tail_bounds=None,
++        output_stride=None,
++        scratch=None,
++        prefetch_limit=512,
++        window_limit=None,
++    ):
++        if not 1 <= shape.batch <= 16:
++            raise ValueError(f"LIFetch supports BS1..16; received BS={shape.batch}; no legacy fallback")
++        self.torch, self.lease, self.shape = torch, lease, shape
++        self.library = ctypes.CDLL(str(library))
++        self.device = arguments[0].device
++        if len(arguments) != 14 or self.device.type != "npu" or self.device != lease.device:
++            raise ValueError("UBmem requires 14 input buffers on the leased NPU")
++        if any(t.device != self.device or not t.is_contiguous() for t in arguments):
++            raise ValueError("UBmem inputs must be contiguous on one NPU")
++        version = self.library.kvip_ubmem_abi_version
++        version.argtypes, version.restype = [], ctypes.c_uint32
++        if version() != 3:
++            raise ValueError("UBmem fusion ABI 3 is required")
++        if lease.context["token_bytes"] != shape.token_bytes or lease.context["tokens_per_block"] != 128:
++            raise ValueError("UBmem kernel and KVAF slot geometry differ")
++        prefetch_limit, window_limit = prefetch_budget(prefetch_limit, window_limit, shape.intermediate_fetches)
++        self.prefetch_limit = prefetch_limit
++        geometry = li_geometry(shape.batch, "auto", shape.intermediate_fetches, shape.aic_count)
++        self.rounds, self.service_lanes = geometry["intermediate_fetches"], geometry["service_aivs_per_window"]
++        self.final_workers = final_aivs(shape.batch, "auto", shape.aic_count)
++        self.runtime_shape = RuntimeShape.prepare(
++            self.library, batch=shape.batch, history=shape.history, resident=shape.resident,
++            index_heads=shape.heads, aic_count=shape.aic_count, windows=shape.intermediate_fetches,
++            token_bytes=shape.token_bytes,
++        )
++        if (self.runtime_shape.rounds, self.runtime_shape.serviceLanes, self.runtime_shape.finalWorkers,
++            self.runtime_shape.liCores) != (self.rounds, self.service_lanes, self.final_workers,
++                                           geometry["rotating_aic"]):
++            raise ValueError("UBmem runtime scheduling mismatch")
++        for name, expected in (("context_bytes", 336), ("region_bytes", 128), ("status_bytes", 128)):
++            function = getattr(self.library, "kvip_ubmem_" + name)
++            function.argtypes, function.restype = [], ctypes.c_uint32
++            if function() != expected:
++                raise ValueError(f"UBmem descriptor ABI mismatch: {name}")
++        for name, (size, dtype) in ubmem_rotation_spec(
++            shape.batch, shape.history, shape.resident, shape.aic_count, shape.intermediate_fetches
++        ).items():
++            value = (
++                torch.zeros(size, dtype=getattr(torch, dtype), device=self.device) if scratch is None else scratch[name]
++            )
++            if value.device != self.device or tuple(value.shape) != size or value.dtype != getattr(torch, dtype):
++                raise ValueError(f"UBmem scratch mismatch: {name}")
++            if not value.is_contiguous():
++                raise ValueError(f"UBmem scratch must be contiguous: {name}")
++            setattr(self, name, value)
++        self.final_posts = self.owners[shape.batch * 32 + shape.batch * self.final_workers * 288 :].reshape(
++            shape.batch, self.final_workers, 32
++        )
++        self.region = lease.region(output)
++        self.output = output
++        self.query_ends, self.hot_valid, self.row_owners = query_ends, hot_valid, row_owners
++        self.token_addresses, self.tail_bounds = token_addresses, tail_bounds
++        for name, tensor, expected in (
++            ("query_ends", query_ends, (shape.batch, 4)),
++            ("row_owners", row_owners, (shape.batch,)),
++            ("hot_valid", hot_valid, (hot_valid.shape[0], shape.resident)),
++        ):
++            if (
++                tensor.device != self.device
++                or tensor.dtype != torch.int32
++                or tuple(tensor.shape) != expected
++                or not tensor.is_contiguous()
++            ):
++                raise ValueError(f"UBmem {name} must be contiguous int32 with shape {expected}")
++        if (
++            token_addresses.device != self.device
++            or token_addresses.dtype not in (torch.int64, torch.uint64)
++            or tuple(token_addresses.shape) != (hot_valid.shape[0], shape.history)
++            or not token_addresses.is_contiguous()
++        ):
++            raise ValueError("UBmem token addresses must match the stable-owner Index rows")
++        self.output_stride = shape.resident if output_stride is None else output_stride
++        tail_tokens = self.output_stride - shape.resident
++        if tail_tokens < 0 or tail_tokens % 128 or self.output_stride > 0xFFFFFFFF:
++            raise ValueError("UBmem output stride must preserve hot/optional ABC slots")
++        if self.output_stride * shape.token_bytes % 32 or output.data_ptr() % 32:
++            raise ValueError("UBmem owner rows must start on distinct aligned 32-byte sectors")
++        if tail_bounds is not None and (
++            tail_bounds.device != self.device
++            or tail_bounds.dtype != torch.int32
++            or tuple(tail_bounds.shape) != (shape.batch, 2)
++            or not tail_bounds.is_contiguous()
++            or tail_tokens < 384
++        ):
++            raise ValueError("UBmem ABC bounds require contiguous int32 [B,2] and at least 384 ABC slots")
++        if output.numel() * output.element_size() < hot_valid.shape[0] * self.output_stride * shape.token_bytes:
++            raise ValueError("UBmem output does not cover every stable owner")
++        pointers = [
++            self.progress.data_ptr(),
++            self.rows.data_ptr(),
++            self.mapping.data_ptr(),
++            self.locations.data_ptr(),
++            self.events.data_ptr(),
++            arguments[13].data_ptr() + shape.batch * (4 * 2048 * 6 + 1024),
++            arguments[9].data_ptr(),
++            self.owners.data_ptr(),
++            0,
++            self.blocks.data_ptr(),
++            self.offsets.data_ptr(),
++            self.destinations.data_ptr(),
++            self.count.data_ptr(),
++            self.row_status.data_ptr(),
++            0,
++        ]
++        extra = [
++            self.region.data_ptr(),
++            self.ubmem_status.data_ptr(),
++            self.lru_slots.data_ptr(),
++            self.reserved_hot.data_ptr(),
++            self.changes.data_ptr(),
++            query_ends.data_ptr(),
++            self.fallback_addresses.data_ptr(),
++            0,
++            hot_valid.data_ptr(),
++            row_owners.data_ptr(),
++            token_addresses.data_ptr(),
++            token_addresses.stride(0),
++            self.output_stride,
++            0 if tail_bounds is None else tail_bounds.data_ptr(),
++            self.change_slots.data_ptr(),
++            self.change_count.data_ptr(),
++        ]
++        blob = np.concatenate(
++            (
++                np.asarray(pointers, dtype="<u8").view("u1"),
++                np.asarray([prefetch_limit, window_limit], dtype="<u4").view("u1"),
++                np.asarray(extra, dtype="<u8").view("u1"),
++                np.frombuffer(bytes(self.runtime_shape), dtype=np.uint8),
++            )
++        )
++        if blob.size != 336:
++            raise AssertionError("UBmem Context ABI changed")
++        self.context = torch.from_numpy(blob.copy()).to(self.device)
++        self.arguments = tuple(arguments) + (self.context,)
++        self.bindings = device_words(torch, [t.data_ptr() for t in self.arguments], self.device)
++        # The caller prepares this inverse map together with lru_slots before
++        # execution; reserved candidates cannot be treated as stable hot hits.
++        self.reserved_hot.fill_(-1)
++        lease.bindings.append(self)
+diff --git a/KVIP/python/kvip/operators/lifetch_ubmem/build.py b/KVIP/python/kvip/operators/lifetch_ubmem/build.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..617517a5bd5188e5ec7ca960acedb0d47f86920c
+--- /dev/null
++++ b/KVIP/python/kvip/operators/lifetch_ubmem/build.py
+@@ -0,0 +1,127 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Startup-only, content-addressed build for runtime-shaped UBmem kernels."""
++
++import fcntl
++import hashlib
++import json
++import logging
++import subprocess
++from dataclasses import dataclass
++from pathlib import Path
++
++from kvip.runtime.build import build_failure
++
++
++@dataclass(frozen=True)
++class UbmemGeometry:
++    """Validated per-invocation geometry; not a compiler specialization."""
++
++    batch: int
++    history: int
++    resident: int
++    heads: int
++    token_bytes: int
++    aic_count: int
++    intermediate_fetches: int
++    soc: str
++
++    def __post_init__(self):
++        if not 1 <= self.batch <= 16 or not 1 <= self.aic_count <= 32:
++            raise ValueError("UBmem LIFetch supports BS1..16 and 1..32 AICs; larger batches are not supported")
++        if self.batch > self.aic_count:
++            raise ValueError("UBmem LIFetch requests must fit concurrently resident LI cores")
++        if self.history % 256 or self.resident % 256 or not 2048 <= self.resident < self.history <= 210944:
++            raise ValueError("UBmem history/resident must align to 256, with 2048 <= resident < history <= 210944")
++        if self.resident > 131072:
++            raise ValueError("LIFetch hot bitmap supports resident <= 131072")
++        if self.heads not in (32, 64) or self.token_bytes not in (656, 2624):
++            raise ValueError("UBmem supports 32/64 Indexer heads and 656/2624-byte KV rows")
++        if not 1 <= self.intermediate_fetches <= 32 or not self.soc.startswith("Ascend950"):
++            raise ValueError("UBmem requires 1..32 prefetch windows and an explicit Ascend950 SoC")
++        cores = self.batch * (2 if 2 * self.batch <= self.aic_count else 1)
++        if (self.history - self.resident) // 128 <= min(self.intermediate_fetches, cores):
++            raise ValueError("UBmem requires more cold tiles than active prefetch windows")
++
++
++    def options(self, cann):
++        # Kernel copy variants are packaged together. The other shape fields
++        # are runtime parameters and must not affect the binary cache key.
++        return dict(
++            RUN_MODE="npu",
++            ASCEND_CANN_PACKAGE_PATH=str(Path(cann).resolve()),
++            SOC_VERSION=self.soc,
++        )
++
++
++def kvaf_cann(build_dir):
++    """Resolve CANN from this runtime's build without URMA header dependencies."""
++    for line in (Path(build_dir) / "CMakeCache.txt").read_text().splitlines():
++        if line.startswith("ASCEND_CANN_PACKAGE_PATH:"):
++            return Path(line.split("=", 1)[1])
++    raise ValueError(f"CANN path is missing from {build_dir}/CMakeCache.txt")
++
++
++def kvaf_source(build_dir):
++    for line in (Path(build_dir) / "CMakeCache.txt").read_text().splitlines():
++        if line.startswith("CMAKE_HOME_DIRECTORY:"):
++            return Path(line.split("=", 1)[1]).resolve()
++    raise ValueError(f"KVAF source path is missing from {build_dir}/CMakeCache.txt")
++
++
++def build_ubmem_library(*, cache_dir, cann, shape, jobs=2, optimized=True):
++    """Compile once before profiling/capture; never called by forward."""
++    if not isinstance(shape, UbmemGeometry) or jobs < 1:
++        raise ValueError("A validated UBmem shape and positive jobs are required")
++    source = Path(__file__).resolve().parents[4] / "csrc/operators/lightning_indexer_with_fetch_ubmem"
++    if not (source / "CMakeLists.txt").is_file():
++        raise FileNotFoundError(f"UBmem fusion sources unavailable: {source}")
++    kvaf_root = kvaf_source(Path(cache_dir).parent)
++    kvaf_include = kvaf_root / "access_operator/include"
++    options = shape.options(cann) | {"KVAF_INCLUDE": str(kvaf_include), "KVIP_STREAMING_UBMEM": "ON"}
++    digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
++    shared_lifetch = source.parent / "lightning_indexer_with_fetch"
++    directories = [source, source.parent / "common", shared_lifetch]
++    for directory in directories:
++        for path in sorted(directory.rglob("*")):
++            if path.is_file() and (path.suffix in (".h", ".cpp", ".asc", ".cmake") or path.name == "CMakeLists.txt"):
++                digest.update(str(path.relative_to(source.parent)).encode())
++                digest.update(path.read_bytes())
++    shared_selector = source.parent / "lidu/op_kernel/hot_slot_selection.h"
++    digest.update(str(shared_selector.relative_to(source.parent)).encode())
++    digest.update(shared_selector.read_bytes())
++    for name in ("copy.h", "batch_abi.h", "fused_batch_get_device.h"):
++        path = kvaf_include / "ubmem" / name
++        digest.update(str(path.resolve()).encode())
++        digest.update(path.read_bytes())
++    for relative in (
++        "version.info",
++        "compiler/ccec_compiler/bin/bisheng",
++        "compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
++        "tools/ccec_compiler/bin/ccec",
++    ):
++        tool = Path(cann) / relative
++        if tool.is_file():
++            stat = tool.stat()
++            digest.update(f"{tool.resolve()}:{stat.st_size}:{stat.st_mtime_ns}".encode())
++    directory = Path(cache_dir) / digest.hexdigest()[:20]
++    directory.mkdir(parents=True, exist_ok=True)
++    library, log = directory / "libkvip_lifetch_ubmem.so", directory / "build.log"
++    logging.getLogger("kvip").info("UBmem runtime LIFetch soc=%s log=%s", shape.soc, log)
++    with (directory / "build.lock").open("w") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        if not (directory / "complete.json").is_file() or not library.is_file():
++            with log.open("w") as output:
++                for command in (
++                    ["cmake", "-S", str(source), "-B", str(directory), *[f"-D{k}={v}" for k, v in options.items()]],
++                    ["cmake", "--build", str(directory), "--target", "kvip_lifetch_ubmem", "--parallel", str(jobs)],
++                ):
++                    output.write(json.dumps(command) + "\n")
++                    output.flush()
++                    result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=False)
++                    if result.returncode:
++                        output.flush()
++                        raise build_failure(log, "UBmem " + command[1], result.returncode)
++            if not library.is_file():
++                raise RuntimeError(f"UBmem build did not produce {library}; see {log}")
++            (directory / "complete.json").write_text(json.dumps(options, indent=2) + "\n")
++    return library
