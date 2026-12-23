@@ -2,7 +2,7 @@
 
 DSA KV offload reduces device memory use during long-context inference. The target model stores complete historical KV pages in host memory. During decoding, the device fetches only the entries selected by Top-K that are missing from its cache. This guide describes how the framework writes and fetches KV data, how KVIP operators work together and where the feature applies.
 
-[User guide](./user_guide.md) · [Documentation index](./menu_vllm.md) · [Change history](./release_notes.md#change-history) · [简体中文](../zh/feature_introduction.md)
+[简体中文](../zh/feature_introduction.md)
 
 ## Overview
 
@@ -64,3 +64,9 @@ The example sets both `kvaf_resident_threshold` and `kvaf_logical_history_to_tar
 | Network | The example uses HTTP port 8080, DP RPC port 13389 and KVAF CPU ports 28880–28887. Check port availability, the network interface address and the UB device order before startup |
 
 **Host memory estimate.** Before starting the KVAF CPU services, read `MemAvailable` in KiB from `/proc/meminfo` on the host. Estimate the remaining capacity in GiB as `MemAvailable / 1024 / 1024 − 896`. It must cover additional peak memory use during model loading and inference, including workspaces and other processes, plus a system reserve. Check free memory on each NUMA node against the CPU service placement. The 896 GiB figure covers KV data alone.
+
+## Change History
+
+| Document Version | Date | Description |
+| --- | --- | --- |
+| 01 | 2026-12-22 | Initial release. |

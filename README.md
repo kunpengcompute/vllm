@@ -1,12 +1,12 @@
 # vLLM Ascend DSA KV 卸载
 
-[English](./README_en.md) · [特性介绍](./docs/zh/feature_introduction.md) · [安装指南](./docs/zh/user_guide.md#环境准备) · [使用指南](./docs/zh/user_guide.md) · [版本说明书](./docs/zh/release_notes.md)
+[English](./README_en.md)
 
 本分支提供 vLLM Ascend `v0.30.0rc2` 的 DSA（DeepSeek Sparse Attention）KV 卸载补丁，用于减少长上下文推理时历史 KV 占用的显存。8 卡示例使用 `GLM-5.3 W4A4C8` 的 128 专家裁剪权重，默认启用融合取数、[拆层预取](./docs/zh/feature_introduction.md#工作原理)和多 token 预测（MTP3）。
 
 ## 最新消息
 
-- 2026-12-22 新增主框架补丁和 KVIP（KV Intelligence Plane）算子补丁，提供分步取数与融合取数的[部署和验证方法](./docs/zh/user_guide.md)。
+- [2026-12-22]：新增主框架补丁和 KVIP（KV Intelligence Plane）算子补丁，提供分步取数与融合取数的[部署和验证方法](./docs/zh/user_guide.md)。
 
 ## 项目介绍
 
@@ -79,11 +79,11 @@ vllm/
 
 | 资源名称 | 资源简介 |
 | --- | --- |
-| [特性介绍](./docs/zh/feature_introduction.md) | 了解 KV 写回与回取流程、算子分工和适用场景 |
-| [安装指南](./docs/zh/user_guide.md#环境准备) | 检查依赖、应用两组补丁、构建并验证安装 |
-| [文档导航](./docs/zh/menu_vllm.md) | 按任务查找安装、配置、验证和排查步骤 |
-| [版本说明书](./docs/zh/release_notes.md) | 核对框架、算子和传输依赖版本，了解使用限制 |
-| [DSA KV 卸载使用指南](./docs/zh/user_guide.md) | 选择专家权重、启动服务、验证解码回取和排查问题 |
+| 《[特性介绍](./docs/zh/feature_introduction.md)》 | 了解 KV 写回与回取流程、算子分工和适用场景 |
+| 《[安装指南](./docs/zh/user_guide.md#环境准备)》 | 检查依赖、应用两组补丁、构建并验证安装 |
+| 《[文档导航](./docs/zh/menu_vllm.md)》 | 查看项目介绍、特性介绍、版本说明书和用户指南 |
+| 《[版本说明书](./docs/zh/release_notes.md)》 | 核对框架、算子和传输依赖版本，了解使用限制 |
+| 《[DSA KV 卸载使用指南](./docs/zh/user_guide.md)》 | 选择专家权重、启动服务、验证解码回取和排查问题 |
 
 ## 贡献声明
 

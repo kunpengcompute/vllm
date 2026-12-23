@@ -1,6 +1,6 @@
 # vLLM Ascend v0.30.0rc2 DSA KV 卸载补丁版本说明书
 
-[文档导航](./menu_vllm.md) · [English](../en/release_notes.md)
+[English](../en/release_notes.md)
 
 DSA KV 卸载用于长上下文推理。主模型将完整的 KV 页写入主机 DDR，解码时按 Top-K 位置回取卡上缺少的 KV，减少历史数据对 HBM 的占用。安装或升级前，请核对配套版本、功能变更和使用限制，评估对现有部署的影响，再安排补丁应用和验证。
 

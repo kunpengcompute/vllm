@@ -2,7 +2,7 @@
 
 本指南以单机 8 张昇腾 950 和 GLM-5.3 为例，介绍如何准备容器、安装主框架和 KVIP 算子补丁、启动服务，并验证解码时是否实际从主机回取 KV。安装前请核对[约束与限制](./feature_introduction.md#约束与限制)和[软件版本配套说明](./release_notes.md#软件版本配套说明)。
 
-[特性介绍](./feature_introduction.md) · [文档导航](./menu_vllm.md) · [修改记录](./release_notes.md#修改记录) · [English](../en/user_guide.md)
+[English](../en/user_guide.md)
 
 ## 环境准备
 
@@ -721,3 +721,9 @@ python3 -c 'import kvaf; print(kvaf.__file__)'
 ```
 
 如果路径不一致，按构建步骤用同一份源码重新构建并加载 `scripts/env.sh`，然后先重启 CPU 服务，再启动模型服务。
+
+## 修订记录
+
+| 文档版本 | 修订日期 | 修订记录 |
+| --- | --- | --- |
+| 01 | 2026-12-22 | 首次发布。 |

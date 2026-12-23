@@ -2,7 +2,7 @@
 
 DSA KV 卸载用于降低长上下文推理的显存占用。主模型把完整的历史 KV 页保存在主机内存中，解码时只回取 Top-K 选中且卡上缺失的 KV。本文介绍 KV 的写回与回取流程、KVIP 算子的分工和使用限制。
 
-[使用指南](./user_guide.md) · [文档导航](./menu_vllm.md) · [修改记录](./release_notes.md#修改记录) · [English](../en/feature_introduction.md)
+[English](../en/feature_introduction.md)
 
 ## 特性概述
 
@@ -64,3 +64,9 @@ Fetch 阶段可以选择两种传输方式。`aiv_direct`（Direct）按地址�
 | 网络 | 示例使用 HTTP 端口 8080、DP RPC 端口 13389、KVAF CPU 端口 28880～28887。先检查端口占用、网卡地址和 UB 设备顺序 |
 
 **主机内存估算。** 启动 KVAF CPU 服务前，读取宿主机 `/proc/meminfo` 中的 `MemAvailable`（KiB）。按 `MemAvailable ÷ 1024 ÷ 1024 − 896` 估算分配 KV 后的可用内存（GiB）。剩余内存需覆盖模型加载、运行时工作区和其他进程的新增峰值，并留出系统余量。还需按 CPU 服务与 NUMA 节点的绑定关系检查各节点的可用内存。896 GiB 仅为本例的 KV 预算。
+
+## 修订记录
+
+| 文档版本 | 修订日期 | 修订记录 |
+| --- | --- | --- |
+| 01 | 2026-12-22 | 首次发布。 |

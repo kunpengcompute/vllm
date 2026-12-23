@@ -2,7 +2,7 @@
 
 This guide uses GLM-5.3 on a single host with eight Ascend 950 devices. It covers container setup, installation of the framework and KVIP operator patches, service startup and verification of KV fetches from host memory during decoding. Before installing, check the [requirements and limitations](./feature_introduction.md#requirements-and-limitations) and [software versions](./release_notes.md#software-versions).
 
-[Feature introduction](./feature_introduction.md) · [Documentation index](./menu_vllm.md) · [Change history](./release_notes.md#change-history) · [简体中文](../zh/user_guide.md)
+[简体中文](../zh/user_guide.md)
 
 ## Environment setup
 
@@ -721,3 +721,9 @@ python3 -c 'import kvaf; print(kvaf.__file__)'
 ```
 
 If the paths differ, repeat the build steps using the same source tree and load `scripts/env.sh` again. Restart the CPU services before starting the model service.
+
+## Change History
+
+| Document Version | Date | Description |
+| --- | --- | --- |
+| 01 | 2026-12-22 | Initial release. |

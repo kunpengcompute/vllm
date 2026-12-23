@@ -1,6 +1,6 @@
 # DSA KV offload patch release notes for vLLM Ascend v0.30.0rc2
 
-[Documentation index](./menu_vllm.md) · [简体中文](../zh/release_notes.md)
+[简体中文](../zh/release_notes.md)
 
 DSA KV offload reduces device memory use during long-context inference. The target model writes complete KV pages to host DDR. During decoding, it fetches only the entries selected by Top-K that are missing from HBM. Before installing or upgrading, review the versions, changes and restrictions below to assess the impact on your deployment and plan how to apply and verify the patches.
 

@@ -1,12 +1,12 @@
 # DSA KV offload for vLLM Ascend
 
-[简体中文](./README.md) · [Feature introduction](./docs/en/feature_introduction.md) · [Installation](./docs/en/user_guide.md#environment-setup) · [User guide](./docs/en/user_guide.md) · [Release notes](./docs/en/release_notes.md)
+[简体中文](./README.md)
 
 This branch provides DeepSeek Sparse Attention (DSA) KV offload patches for vLLM Ascend `v0.30.0rc2` to reduce the device memory needed for KV history during long-context inference. The eight-device example uses a reduced `GLM-5.3 W4A4C8` checkpoint with 128 routed experts. It enables fused fetching, [next-layer prefetch](./docs/en/feature_introduction.md#how-it-works) and multi-token prediction with three speculative tokens (MTP3).
 
 ## Latest Updates
 
-- 2026-12-22 — Added framework and KV Intelligence Plane (KVIP) operator patches, with [deployment and verification steps](./docs/en/user_guide.md) for sequential and fused fetching.
+- [2026-12-22]: Added framework and KV Intelligence Plane (KVIP) operator patches, with [deployment and verification steps](./docs/en/user_guide.md) for sequential and fused fetching.
 
 ## Project Introduction
 
@@ -81,7 +81,7 @@ The framework patches target vLLM Ascend `v0.30.0rc2` with vLLM `v0.30.0`. Apply
 | --- | --- |
 | [Feature introduction](./docs/en/feature_introduction.md) | Learn how KV writeback and fetching work, which operators are involved and when to use offload. |
 | [Installation guide](./docs/en/user_guide.md#environment-setup) | Check dependencies, apply both patch sets, build and verify the installation. |
-| [Documentation index](./docs/en/menu_vllm.md) | Find installation, configuration, verification and troubleshooting steps by task. |
+| [Documentation index](./docs/en/menu_vllm.md) | Browse the project introduction, feature introduction, release notes and user guide. |
 | [Release notes](./docs/en/release_notes.md) | Check framework, operator and transport versions and usage restrictions. |
 | [DSA KV offload user guide](./docs/en/user_guide.md) | Select the checkpoint, start services, verify KV fetches during decoding and troubleshoot problems. |
 
