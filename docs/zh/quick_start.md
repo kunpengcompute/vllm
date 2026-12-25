@@ -191,44 +191,41 @@ numactl -H | head
 
 ## 常见问题
 
-### Q1 启动后没有任何 kpaffinity 日志是什么原因
+### Q1：启动后没有任何 kpaffinity 日志是什么原因？
+
+#### 问题 Question
+
+启动服务后日志中没有任何 `[kpaffinity]` 相关输出。
+
+#### 回答 Answer
 
 按以下顺序检查：入口点是否安装；`VLLM_PLUGINS` 白名单是否包含 `kpaffinity`；`PYTHONPATH` 是否包含插件入口点目录；vLLM 版本是否满足 0.23.0 正式版本门禁。
 
-### Q2 启动时报 No module named vllm._C 怎么办
+### Q2：启动时报 No module named vllm._C 怎么办？
+
+#### 问题 Question
+
+启动服务时报错 `No module named 'vllm._C'`。
+
+#### 回答 Answer
 
 `VLLM_PLUGINS` 只写了 `kpaffinity`，需要把厂商 platform 插件也加上，例如 `VLLM_PLUGINS=iluvatar,kpaffinity`。
 
-### Q3 日志出现 unvalidated vLLM version 是什么意思
+### Q3：主机侧优化没有生效怎么办？
 
-框架版本不是 0.23.0 正式版本或带本地标识的 `0.23.0+<本地标识>` 构建，auto 模式下插件不会安装 Hook，请改用正式构建。
+#### 问题 Question
 
-### Q4 日志显示 numa_bind=False 插件没有生效
+设置 `VLLM_HOST_OPT=on` 后，主机侧优化没有生效或部分功能未激活。
 
-启动参数未传 `--numa-bind`。插件不代为启用该开关，加上后重启服务。
+#### 回答 Answer
 
-### Q5 主机侧优化没有生效怎么办
+确认使用 GPU model runner，且未使用 `CPUModelRunner` 或 `XPUModelRunner`；检查启动日志中的 `Host opt modes`、`active` 和 `fallback reasons`；确认 `bookkeeping` 所需的 `vllm._host_opt_native` 扩展已构建并可导入。`positions` 依赖 `arena`，且要求 context-parallel world size 为 1。
 
-确认使用 GPU model runner，且未使用 `CPUModelRunner` 或 `XPUModelRunner`；检查启动日志中的 `Host opt modes` 和 `fallback reasons`；确认 `bookkeeping` 所需的 `vllm._host_opt_native` 扩展已构建并可导入。`positions` 依赖 `arena`，且要求 context-parallel world size 为 1。
-
-### Q6 compact greedy 或小图没有生效怎么办
-
-确认启动参数中已设置 `compact_greedy` 和 `sample_logits_cudagraph`，并检查日志中的 `Compact token graph status`。仅严格 greedy 请求走 compact 路径，带 logprobs、penalty、grammar 或自定义 token 修改的请求会执行原路径。
-
-### Q7 启动报找不到 libmimalloc.so.3.6 怎么办
-
-确认 `LD_PRELOAD` 中 mimalloc 路径和版本号正确，并确认 `HOST_TOOLKIT` 指向包含 `liblitehost.so` 的目录，且变量在启动服务前已导出。
-
-### Q8 hugetext 状态不是 ok 怎么办
-
-检查内核 THP 状态，`transparent_hugepage/enabled` 不能为 `never`，`hpage_pmd_size` 必须为 2097152；`status` 为 `mprotect` 或 `mremap` 且 errno 为 1 或 13 时，检查 SELinux、seccomp 或 LSM 是否禁止匿名 `PROT_EXEC` 或 `mremap`；`status` 为 `too small or unaligned` 表示该库代码段不足一个 2 MiB 对齐区间，可忽略或从 `HUGETEXT_LIBS` 中移除。
-
-### Q9 PGO 反馈编译提示找不到 Profile 怎么办
-
-确认合并后的 `.gcda` 文件已放入对应的构建对象目录，且与插桩版的对象路径一致；反馈编译时启用 `-fprofile-correction` 处理计数不一致；确认使用的是构建目录中的 `./python` 或安装后的解释器检查编译配置。
+更多问题请参见[常见问题](./faq.md)。
 
 ## 修订记录
 
 | 文档版本 | 发布日期 | 修改说明 |
 | --- | --- | --- |
+| 02 | 2026-12-25 | 常见问题按模板调整为 Q&A 格式，仅保留 3 个高频问题并指引至 faq.md。 |
 | 01 | 2026-12-22 | 第一次正式发布。 |

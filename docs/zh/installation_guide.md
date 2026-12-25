@@ -657,65 +657,43 @@ done
 - 停用 hugetext：去掉启动环境中的 `PYTHONPATH` 与 `HUGETEXT_LIBS` 后重启服务。
 - 停用 PGO + LTO：改回使用原 CPython 解释器启动服务。
 
-## 故障案例
+## 常见问题
 
-### 鲲鹏 GPU 亲和性插件相关
+### Q1：方式 B 安装脚本找不到 vLLM 包或写入根目录怎么办？
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| 启动后没有任何 `[kpaffinity]` 日志 | 按顺序检查入口点是否安装、`VLLM_PLUGINS` 是否包含 `kpaffinity`、`PYTHONPATH` 是否包含插件入口点目录、vLLM 版本是否满足 0.23.0 门禁。 |
-| 启动时报 `No module named 'vllm._C'` | `VLLM_PLUGINS` 只写了 `kpaffinity`，需同时保留厂商 platform 插件，例如 `VLLM_PLUGINS=iluvatar,kpaffinity`。 |
-| 日志出现 `unvalidated vLLM version` | 框架版本不是 0.23.0 正式版本或带本地标识的 `0.23.0+<本地标识>` 构建，auto 模式下插件不会安装 Hook，请改用正式构建。 |
-| 日志显示 `numa_bind=False` | 启动参数未传 `--numa-bind`，插件不代为启用该开关，加上后重启服务。 |
-| 方式 B 安装脚本找不到 vLLM 包或写入根目录 | 脚本已使用 `set -euo pipefail` 并校验 `SRC` 与 `SP`，确认使用目标 vLLM 环境的 python3 执行，且对 `site-packages` 有写权限。 |
+#### 问题 Question
 
-### CPython PGO + LTO 相关
+执行鲲鹏 GPU 亲和性插件方式 B 安装脚本时，提示找不到 vLLM 包，或插件被错误写入根目录。
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| `PY_CFLAGS_NODIST` 中没有 `-fprofile-use` | 反馈编译未注入 PGO 使用参数，检查 `CFLAGS_NODIST` 与 `LDFLAGS_NODIST`。 |
-| 反馈编译提示找不到 Profile | 合并后的 `.gcda` 未放入对应的构建对象目录，或与插桩版的对象路径不一致。 |
-| 插桩版启动后自动执行默认测试集训练 | Makefile 的默认 `all` 目标仍为 `profile-opt`，应调整为 `build_all`。 |
-| 业务进程未使用优化版解释器 | 检查 `sys.executable`、进程实际加载的 `libpython` 路径以及 `PY_CFLAGS_NODIST`。 |
-| 反馈数据计数不一致 | 反馈编译时启用 `-fprofile-correction`。 |
+#### 回答 Answer
 
-### mimalloc 相关
+确认使用目标 vLLM 环境的 `python3` 执行，且对 `site-packages` 有写权限。安装脚本已使用 `set -euo pipefail`，并校验 `SRC` 与 `SP` 非空且目录存在；若仍失败，检查 `SRC` 是否指向已打补丁源码树中的 `vllm/plugins/kpaffinity`，以及 `SP` 是否为目标 vLLM 包目录。
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| 启动报 `cannot open shared object file: libmimalloc.so.3.6` | `LD_PRELOAD` 中 mimalloc 路径或版本号不正确，确认 `build/` 下的实际文件名。 |
-| 启动报找不到 `liblitehost.so` | `HOST_TOOLKIT` 未设置或目录中不含 `liblitehost.so`。 |
-| `/proc/<PID>/maps` 中没有 `libmimalloc` | 环境变量未导出或未被子进程继承，检查启动脚本是否清空环境。 |
-| `MIMALLOC_*` 参数未生效 | 确认变量在启动进程前已 `export`，并与 `LD_PRELOAD` 同时设置。 |
-| 需要回退默认分配器 | 取消 `LD_PRELOAD` 中的 `libmimalloc`，删除两个 `MIMALLOC_*` 变量后重启服务。 |
+### Q2：CPython PGO 反馈编译提示找不到 Profile 怎么办？
 
-### hugetext 相关
+#### 问题 Question
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| 构建脚本最后报 `ModuleNotFoundError: No module named '_hugetext'` | `HUGETEXT_DEPLOY_DIR` 写了前导冒号或相对路径，文件被拷到错误目录；删掉误建目录并用绝对路径重跑。 |
-| `import torch` 报 `Failed to load PyTorch C extensions` | `PYTHONPATH` 或 `PYTHONHOME` 污染了 3.11 环境的 `sys.path`；使用精确的 `PYTHONPATH=<runtime>` 或先 `unset PYTHONPATH`。 |
-| 脚本报 `expected one _hugetext*.so ... found 2` | `pkg/src` 残留旧架构 `.so` 或 `build/` 缓存；清理后重跑。 |
-| `wrong ELF class` 或加载器架构错误 | 误用了其他架构的旧 `.so`，删除后重建。 |
-| Python ABI 不匹配 | 扩展名中的 ABI 标签必须与 `SOABI` 一致，用目标 Python 重建。 |
-| `status` 不是 `ok`，例如 `mprotect` 或 `mremap` 且 errno 为 1 或 13 | SELinux、seccomp 或 LSM 可能禁止匿名 `PROT_EXEC` 或 `mremap`；检查 `getenforce`、容器 seccomp profile 与内核日志。 |
-| `status: ok` 但 `anon_huge_kb` 为 0 或偏小 | 检查 THP `enabled`、`defrag`、内存压力与碎片；运行一段时间后再查。 |
-| `status: too small or unaligned` | 该库可执行段不足 2 MiB 对齐区间，属正常提示，可忽略或从 `HUGETEXT_LIBS` 移除。 |
-| 服务主进程有报告、worker 没有 | worker 未继承环境变量或由其他 Python 启动；用逐 PID 核验脚本检查。 |
-| Worker 里 `hugetext=loaded` 但匿名大页为 0 | 只证明扩展加载；检查 `HUGETEXT_LIBS` 子串是否匹配实际加载的库路径，以及 `HUGETEXT_AFTER` 是否触发了二次 remap。 |
+反馈优化版 CPython 编译时提示找不到 Profile。
 
-### 主机侧路径优化与 Output Head 相关
+#### 回答 Answer
 
-| 现象 | 原因与处理 |
-| --- | --- |
-| 日志显示 `unsupported model runner` | 使用了 `CPUModelRunner` 或 `XPUModelRunner`，四项主机侧优化仅支持 GPU model runner。 |
-| `bookkeeping` 报告不可用 | 缺少 `vllm._host_opt_native` 扩展，确认使用源码构建并检查扩展文件。 |
-| `positions` 未激活 | `positions` 依赖 `arena`，且要求 context-parallel world size 为 1；查看 `status()["reasons"]` 和 warning 日志。 |
-| `arena` 未激活 | speculative decoding、异步 speculative decoding、elastic expert parallelism 或请求数超过 `VLLM_HOST_OPT_ARENA_MAX_REQS` 时保持关闭。 |
-| compact greedy 被回退 | 仅支持严格 greedy 和已知内置 LogitsProcessor；带 logprobs、penalty、grammar、自定义 token 修改或未知 processor 时执行原路径。 |
+合并后的 `.gcda` 文件未放入对应的构建对象目录，或与插桩版的对象路径不一致。确认已使用 `gcov-tool merge` 合并各进程 Profile，并将合并结果映射到反馈优化版对应的构建对象目录；反馈编译时启用 `-fprofile-correction` 处理计数不一致。
+
+### Q3：hugetext 的 status 不是 ok 或 anon_huge_kb 偏小怎么办？
+
+#### 问题 Question
+
+hugetext 报告中 `status` 不是 `ok`，或 `status` 为 `ok` 但 `anon_huge_kb` 为 0 或偏小。
+
+#### 回答 Answer
+
+检查内核 THP 状态：`transparent_hugepage/enabled` 不能为 `never`，`hpage_pmd_size` 必须为 2097152。若 `status` 为 `mprotect` 或 `mremap` 且 errno 为 1 或 13，检查 SELinux、seccomp 或 LSM 是否禁止匿名 `PROT_EXEC` 或 `mremap`；若 `status: ok` 但 `anon_huge_kb` 为 0 或偏小，检查 THP `enabled`、`defrag`、内存压力与碎片。
+
+更多问题请参见[常见问题](./faq.md)。
 
 ## 修订记录
 
 | 文档版本 | 发布日期 | 修改说明 |
 | --- | --- | --- |
+| 02 | 2026-12-25 | 故障案例按模板调整为 Q&A 格式，仅保留 3 个高频问题并指引至 faq.md。 |
 | 01 | 2026-12-22 | 第一次正式发布：合并环境准备、补丁应用、vLLM 安装、CoreX 适配、鲲鹏 GPU 亲和性插件、PGO + LTO、mimalloc、hugetext 与卸载指导。 |

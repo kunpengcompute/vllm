@@ -26,7 +26,8 @@ vllm/
 │       ├── feature_introduction.md
 │       ├── release_notes.md
 │       ├── quick_start.md
-│       └── installation_guide.md
+│       ├── installation_guide.md
+│       └── faq.md
 ├── CC-BY
 ├── LICENSE
 └── README.md
@@ -41,6 +42,7 @@ vllm/
 | [版本说明书](./docs/zh/release_notes.md) | 版本配套信息、兼容性说明、使用注意事项与特性变更信息。 |
 | [快速入门](./docs/zh/quick_start.md) | 补丁应用、服务启动与优化特性验证的快速操作指导。 |
 | [安装指南](./docs/zh/installation_guide.md) | 环境准备、补丁安装、组件构建、验证与卸载的完整操作指导。 |
+| [常见问题](./docs/zh/faq.md) | 汇总安装、部署和使用过程中的高频问题与解答。 |
 
 ## 贡献声明
 
