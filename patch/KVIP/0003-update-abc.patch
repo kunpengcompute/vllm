@@ -1,0 +1,140 @@
+diff --git a/KVIP/python/kvip/cache/_abc_kernel.py b/KVIP/python/kvip/cache/_abc_kernel.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..22c776072dfe9f4b3261a1f8df2f42579e412731
+--- /dev/null
++++ b/KVIP/python/kvip/cache/_abc_kernel.py
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: Apache-2.0
++"""One launch for all cache groups and active requests; no KV payload movement."""
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def update_abc_kernel(
++    T2S,
++    S2T,
++    DESC,
++    ROWS: tl.constexpr,
++    POOL: tl.constexpr,
++    TOKENS: tl.constexpr,
++    SLOTS: tl.constexpr,
++    HISTORY: tl.constexpr,
++    TAIL: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    group = tl.program_id(0)
++    row = tl.program_id(1)
++    desc = (group * ROWS + row) * 4
++    layer = tl.load(DESC + desc).to(tl.int64)
++    owner = tl.load(DESC + desc + 1).to(tl.int64)
++    begin = tl.load(DESC + desc + 2)
++    end = tl.load(DESC + desc + 3)
++    request = layer * POOL + owner
++    lane = tl.arange(0, BLOCK)
++    token = begin + lane
++    tl.store(T2S + request * TOKENS + token, HISTORY + token % TAIL, (owner >= 0) & (lane < TAIL) & (token < end))
++    # Compute reverse values by ring position rather than reset + scatter,
++    # avoiding overlapping stores within the kernel.
++    ring_token = begin + (lane - begin % TAIL + TAIL) % TAIL
++    tl.store(S2T + request * SLOTS + HISTORY + lane, tl.where(ring_token < end, ring_token, -1), (owner >= 0) & (lane < TAIL))
+diff --git a/KVIP/python/kvip/cache/abc.py b/KVIP/python/kvip/cache/abc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..080374b76dc768d0a11332676f7a6c8c63c99fe9
+--- /dev/null
++++ b/KVIP/python/kvip/cache/abc.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Apply batched ABC metadata without overwriting device-owned history maps."""
++
++
++def update_abc(token_to_slot, slot_to_token, descriptors, requests, history, tail):
++    if token_to_slot.device.type == "npu":
++        import triton
++
++        from kvip.cache._abc_kernel import update_abc_kernel
++
++        update_abc_kernel[(descriptors.shape[0], requests)](
++            token_to_slot,
++            slot_to_token,
++            descriptors,
++            descriptors.shape[1],
++            token_to_slot.shape[1],
++            token_to_slot.shape[2],
++            slot_to_token.shape[2],
++            history,
++            tail,
++            BLOCK=triton.next_power_of_2(tail),
++        )
++        return
++    # CPU reference used by byte-level service-path tests.
++    import torch
++
++    for group in range(descriptors.shape[0]):
++        for row in range(requests):
++            layer, owner, begin, end = descriptors[group, row].tolist()
++            if owner < 0:
++                continue
++            tokens = torch.arange(begin, end, dtype=torch.int32)
++            token_to_slot[layer, owner, begin:end] = history + tokens % tail
++            reverse = slot_to_token[layer, owner, history : history + tail]
++            reverse.fill_(-1)
++            reverse[tokens.long() % tail] = tokens
+diff --git a/KVIP/tests/cache/test_abc.py b/KVIP/tests/cache/test_abc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b35fd7139535bf26322c0df116edaa2229d68bc
+--- /dev/null
++++ b/KVIP/tests/cache/test_abc.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compare the actual batched NPU update with its CPU reference; no CPU service needed."""
++
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
++import torch
++from kvip.cache.abc import update_abc
++
++
++def run_npu(device=0):
++    import torch_npu  # noqa: F401
++
++    torch.npu.set_device(device)
++    shape = (3, 5, 2048)
++    descriptors = torch.tensor(
++        [[[2, 4, 350, 734], [2, 1, 768, 768]], [[0, 3, 383, 390], [0, 2, 128, 140]]], dtype=torch.int32
++    )
++    cpu_t = torch.full(shape, 99, dtype=torch.int32)
++    cpu_s = cpu_t.clone()
++    npu_t, npu_s = cpu_t.npu(), cpu_s.npu()
++    device_desc = descriptors.npu()
++    for shift in (0, 128):
++        descriptors[:, :, 2:] += shift
++        device_desc.copy_(descriptors)
++        update_abc(cpu_t, cpu_s, descriptors, 2, 1024, 384)
++        update_abc(npu_t, npu_s, device_desc, 2, 1024, 384)
++        torch.testing.assert_close(npu_t.cpu(), cpu_t)
++        torch.testing.assert_close(npu_s.cpu(), cpu_s)
++    print("PASS: batched ABC forward/reverse maps, wrap, empty tail, and untouched history")
++
++
++if __name__ == "__main__":
++    import argparse
++
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--device", type=int, default=0)
++    run_npu(parser.parse_args().device)
++
++
++def test_cpu_abc_ownership():
++    mapping = torch.full((2, 3, 2048), -1, dtype=torch.int32)
++    reverse = mapping.clone()
++    desc = torch.tensor([[[1, 2, 383, 390]]], dtype=torch.int32)
++    update_abc(mapping, reverse, desc, 1, 1024, 384)
++    for token in range(383, 390):
++        slot = 1024 + token % 384
++        assert mapping[1, 2, token] == slot
++        assert reverse[1, 2, slot] == token
++    assert (mapping[0] == -1).all()

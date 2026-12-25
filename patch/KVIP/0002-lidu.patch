@@ -1,0 +1,4522 @@
+diff --git a/KVIP/csrc/operators/lidu/DESIGN_V2_LOW.md b/KVIP/csrc/operators/lidu/DESIGN_V2_LOW.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2ca1a1c22ee048bb92784ef74618fd3ac2e1e91
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/DESIGN_V2_LOW.md
+@@ -0,0 +1,26 @@
++# LIDU 的槽位分配与回取描述符
++
++在 `batch_get` 路径中，框架先用 Lightning Indexer 选出 Top-K，再调用 `A5LiduFusedBatchGetPrepareMtp`（LIDU）。LIDU 负责确定 KV 应放在哪个槽位，实际数据由 KVAF BatchGet 搬运。
++
++## 同一请求内的去重
++
++每个请求有 1～4 条有效查询，每条查询包含 2048 个候选位置。假设两条查询都选中了位置 42，位置 42 只在主机内存中。算子为它分配一个热槽，在回取描述符里只写一条记录，两条查询都指向这个槽位。不同请求即使选中的位置编号相同，也要分别处理。
++
++## 执行顺序
++
++1. `ClassifyAndCompactQuery` 逐条查询检查候选位置。已命中的位置沿用原槽位。每个执行单元在片上缓冲区内压紧缺失项并写出数量，省去把完整分类结果写回全局内存再读入的步骤。
++2. 按请求合并各查询的缺失项，去掉重复位置。选择替换槽位时保护本轮仍需使用的命中项。每条查询的候选数是 2048，多条查询合并后的缺失数可能超过 2048。
++3. 先清除被替换槽位的旧映射，再安装新映射，最后回填查询结果。各阶段之间保留同步点。计算描述符写入偏移时使用独立的控制缓冲区，允许部分前缀计算与清除、安装操作重叠。
++4. 根据各请求的偏移写出 `indices`、`offsets` 和 `output_indices`。`miss_counts` 包含每个请求的去重缺失数和批次总数。框架根据描述符发起 BatchGet，等数据可用后再交给稀疏注意力算子。
++
++## 在设备上验证
++
++完成 [KVIP 安装](../../../README.md)后，在 `KVIP/` 根目录加载同一套 CANN 环境。以下示例使用可见设备 0，分别检查两种正向映射数据类型。
++
++```bash
++source scripts/env.sh
++python3 tests/operators/lidu/test_lidu.py --device 0
++python3 tests/operators/lidu/test_lidu.py --device 0 --forward-dtype int16
++```
++
++两次运行应分别输出 `PASS: int32 kvip.lidu` 和 `PASS: int16 kvip.lidu`。测试覆盖即时执行、图回放、命中与缺失、常驻请求和填充行。整网回取还需另行核对 KVAF 的传输记录。
+diff --git a/KVIP/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh b/KVIP/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a5ff196448c8d8d4d9f92e562b42263499ebdab
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh
+@@ -0,0 +1,133 @@
++#!/usr/bin/env bash
++# Build only A5LiduFusedBatchGetPrepareMtp and its standalone Torch registration.
++
++set -euo pipefail
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++BUILD_ROOT="${ROOT}/build"
++OP_DEV="${BUILD_ROOT}/op_dev_staging"
++GENERATED="${BUILD_ROOT}/custom_op"
++LOCAL_OPP="${ROOT}/_custom_opp"
++TORCH_EXTENSION="${ROOT}/torch_extension"
++
++PYTHON_BIN="${NANOVLLM_A5_OPS_PYTHON:-python3}"
++BUILD_JOBS="${NANOVLLM_A5_OPS_BUILD_JOBS:-$(nproc)}"
++A5_SOC_VERSION_RAW="${A5_SOC_VERSION:-${SOC_VERSION:-ascend950}}"
++case "${A5_SOC_VERSION_RAW,,}" in
++    ascend950 | ascend950pr* | ascend950dt*) A5_SOC_VERSION="ascend950" ;;
++    *)
++        echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: only Ascend 950 is supported; got ${A5_SOC_VERSION_RAW}." >&2
++        exit 2
++        ;;
++esac
++
++command -v msopgen >/dev/null 2>&1 || {
++    echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: msopgen is unavailable; source the CANN 9.1 environment first." >&2
++    exit 2
++}
++command -v "${PYTHON_BIN}" >/dev/null 2>&1 || {
++    echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: Python is unavailable: ${PYTHON_BIN}" >&2
++    exit 2
++}
++
++echo "[a5_lidu_fused_batch_get_prepare_mtp] building A5LiduFusedBatchGetPrepareMtp only"
++echo "[a5_lidu_fused_batch_get_prepare_mtp] target=${A5_SOC_VERSION} jobs=${BUILD_JOBS}"
++
++rm -rf "${GENERATED}" "${OP_DEV}" "${LOCAL_OPP}"
++mkdir -p "${OP_DEV}/op_host" "${OP_DEV}/op_kernel"
++cp -f "${ROOT}/ops.json" "${OP_DEV}/ops.json"
++cp -f "${ROOT}/op_host/a5_lidu_fused_batch_get_prepare_mtp.cpp" "${OP_DEV}/op_host/"
++cp -f "${ROOT}/op_kernel/a5_lidu_fused_batch_get_prepare_mtp.cpp" "${OP_DEV}/op_kernel/"
++cp -f "${ROOT}/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_tiling.h" "${OP_DEV}/op_kernel/"
++cp -f "${ROOT}/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_vector.h" "${OP_DEV}/op_kernel/"
++cp -f "${ROOT}/op_kernel/hot_slot_selection.h" "${OP_DEV}/op_kernel/"
++
++msopgen gen \
++    -i "${OP_DEV}/ops.json" \
++    -f aclnn \
++    -c "ai_core-${A5_SOC_VERSION}" \
++    -lan cpp \
++    -op A5LiduFusedBatchGetPrepareMtp \
++    -out "${GENERATED}"
++
++cp -a "${OP_DEV}/op_host/." "${GENERATED}/op_host/"
++cp -a "${OP_DEV}/op_kernel/." "${GENERATED}/op_kernel/"
++
++pushd "${GENERATED}" >/dev/null
++OPS_CPU_NUMBER="${BUILD_JOBS}" bash build.sh
++popd >/dev/null
++
++RUN_PKG="$(find "${GENERATED}/build_out" -maxdepth 1 -type f -name '*.run' | head -n 1)"
++[[ -n "${RUN_PKG}" ]] || {
++    echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: msopgen did not produce a .run package." >&2
++    exit 1
++}
++mkdir -p "${LOCAL_OPP}"
++chmod +x "${RUN_PKG}"
++"${RUN_PKG}" --quiet --install-path="${LOCAL_OPP}"
++
++mapfile -t OPAPI_LIBS < <(
++    find "${LOCAL_OPP}/vendors" -type f -path '*/op_api/lib/libcust_opapi.so'
++)
++[[ "${#OPAPI_LIBS[@]}" -eq 1 ]] || {
++    echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: expected one local libcust_opapi.so, found ${#OPAPI_LIBS[@]}." >&2
++    exit 1
++}
++VENDOR_DIR="$(cd "$(dirname "${OPAPI_LIBS[0]}")/../.." && pwd)"
++find "${VENDOR_DIR}" -type f -name binary_info_config.json -print0 | \
++    xargs -0 -r grep -q 'A5LiduFusedBatchGetPrepareMtp' || {
++    echo "[a5_lidu_fused_batch_get_prepare_mtp] ERROR: generated metadata lacks A5LiduFusedBatchGetPrepareMtp." >&2
++    exit 1
++}
++
++pushd "${TORCH_EXTENSION}" >/dev/null
++rm -rf build
++rm -f nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/_C*.so
++MAX_JOBS="${BUILD_JOBS}" "${PYTHON_BIN}" setup.py build_ext --inplace
++
++PTH_DIRECTORY="$("${PYTHON_BIN}" - <<'PY'
++from __future__ import annotations
++
++import os
++from pathlib import Path
++import site
++import sysconfig
++
++candidates: list[str] = []
++for key in ("purelib", "platlib"):
++    directory = sysconfig.get_path(key)
++    if directory and directory not in candidates:
++        candidates.append(directory)
++for directory in getattr(site, "getsitepackages", lambda: [])():
++    if directory and directory not in candidates:
++        candidates.append(directory)
++user_site = site.getusersitepackages()
++if site.ENABLE_USER_SITE and user_site and user_site not in candidates:
++    candidates.append(user_site)
++
++for directory in candidates:
++    path = Path(directory)
++    if not path.exists() and directory == user_site and site.ENABLE_USER_SITE:
++        path.mkdir(parents=True, exist_ok=True)
++    if path.is_dir() and os.access(path, os.W_OK):
++        print(path.resolve())
++        break
++else:
++    raise SystemExit("ERROR: no writable site-packages directory")
++PY
++)"
++PTH_FILE="${PTH_DIRECTORY}/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp.pth"
++printf '%s\n' "${TORCH_EXTENSION}" > "${PTH_FILE}"
++echo "[a5_lidu_fused_batch_get_prepare_mtp] path registration: ${PTH_FILE} -> ${TORCH_EXTENSION}"
++popd >/dev/null
++
++"${PYTHON_BIN}" - <<'PY'
++import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp as lidu
++
++if not hasattr(lidu, "lidu_fused_batch_get_prepare_mtp_out"):
++    raise SystemExit("ERROR: standalone fused registration is absent")
++print("[a5_lidu_fused_batch_get_prepare_mtp] standalone torch registration: OK")
++PY
++
++echo "[a5_lidu_fused_batch_get_prepare_mtp] build complete"
++echo "[a5_lidu_fused_batch_get_prepare_mtp] local vendor: ${VENDOR_DIR}"
+diff --git a/KVIP/csrc/operators/lidu/op_host/a5_lidu_fused_batch_get_prepare_mtp.cpp b/KVIP/csrc/operators/lidu/op_host/a5_lidu_fused_batch_get_prepare_mtp.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf1b3871e82d1cc191916678799bae097e077dd7
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/op_host/a5_lidu_fused_batch_get_prepare_mtp.cpp
+@@ -0,0 +1,414 @@
++/** Host definition and tiling for MTP fused LIDU + compact BatchGet prepare. */
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <vector>
++
++#include "../op_kernel/a5_lidu_fused_batch_get_prepare_mtp_tiling.h"
++#include "register/op_def_registry.h"
++#include "register/op_impl_registry.h"
++#include "tiling/platform/platform_ascendc.h"
++
++namespace {
++constexpr size_t TOPK_INDICES = 0;
++constexpr size_t ACTUAL_SEQ_LENGTHS_QUERY = 1;
++constexpr size_t REQ_POOL_ENTRIES = 2;
++constexpr size_t TOKEN_TO_SLOT_POOL = 3;
++constexpr size_t SLOT_TO_TOKEN_POOL = 4;
++constexpr size_t EVICTION_CURSORS = 5;
++constexpr size_t CACHE_TOKENS = 6;
++constexpr size_t CANDIDATE_LENS = 7;
++constexpr size_t MISS_SLOTS = 8;
++constexpr size_t MISS_SLOT_BITMAP = 9;
++constexpr size_t RESIDENT_BLOCK_TABLE = 10;
++constexpr size_t LOGICAL_SEQ_LENGTHS = 11;
++constexpr size_t PROFILE_ENABLED = 12;
++constexpr size_t INPUT_COUNT = 13;
++
++constexpr size_t LAYER_ID_ATTR = 0;
++constexpr size_t NUM_LAYERS_ATTR = 1;
++constexpr size_t MAX_NUM_REQS_ATTR = 2;
++constexpr size_t QCAP_ATTR = 3;
++
++constexpr int64_t SPARSE_COUNT = 2048;
++constexpr int64_t MIN_QUERIES_PER_REQUEST = 1;
++constexpr int64_t MAX_QUERIES_PER_REQUEST = 4;
++constexpr int64_t MTP_MISS_CAPACITY =
++    SPARSE_COUNT * MAX_QUERIES_PER_REQUEST;
++constexpr int64_t MAX_SOURCE_CAPACITY = (1 << 20) + 20 * 128;
++constexpr uint32_t MAX_CACHE_TOKENS = (1U << 17) + 20U * 128U;
++constexpr uint32_t MAX_CORES_PER_REQUEST = 8;
++constexpr uint32_t TILING_CORE_CAP = MAX_CORES_PER_REQUEST;
++constexpr uint32_t UB_BLOCK_BYTES = 32;
++constexpr uint32_t UB_BLOCK_WORDS = UB_BLOCK_BYTES / sizeof(uint32_t);
++constexpr uint32_t MISS_BITMAP_WORDS = (MAX_CACHE_TOKENS + 31) / 32;
++constexpr uint32_t MISS_BITMAP_STORAGE_WORDS =
++    (MISS_BITMAP_WORDS + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t SOURCE_BITMAP_WORDS = (1U << 18) / 32;
++constexpr uint32_t SLOT_SELECT_SCAN_PREFIX_OFFSET =
++    (MISS_BITMAP_WORDS + 1 + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t SLOT_SELECT_SCRATCH_WORDS =
++    SLOT_SELECT_SCAN_PREFIX_OFFSET + MISS_BITMAP_WORDS + 1;
++constexpr uint32_t SOURCE_SCRATCH_STORAGE_WORDS =
++    ((SLOT_SELECT_SCRATCH_WORDS > SOURCE_BITMAP_WORDS
++          ? SLOT_SELECT_SCRATCH_WORDS : SOURCE_BITMAP_WORDS) + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t GLOBAL_CONTROL_WORDS = 16;
++constexpr uint32_t REQUEST_CONTROL_WORDS = 16;
++constexpr uint32_t DYNAMIC_UB_BYTES = static_cast<uint32_t>(
++    MISS_BITMAP_STORAGE_WORDS * sizeof(uint32_t) +
++    4 * SPARSE_COUNT * sizeof(int32_t) +
++    2 * REQUEST_CONTROL_WORDS * sizeof(int32_t) +
++    SOURCE_SCRATCH_STORAGE_WORDS * sizeof(uint32_t) +
++    MTP_MISS_CAPACITY * sizeof(int32_t));
++constexpr uint32_t GM_CACHE_LINE_WORDS = 64 / sizeof(int32_t);
++constexpr uint32_t CLASSIFICATION_OFFSET = 0;
++constexpr uint32_t COMPACTED_TOKEN_OFFSET =
++    CLASSIFICATION_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t UNIQUE_SOURCE_OFFSET =
++    COMPACTED_TOKEN_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t RESOLVED_SLOT_OFFSET =
++    UNIQUE_SOURCE_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t ROW_CONTROL_OFFSET =
++    RESOLVED_SLOT_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t WORKSPACE_WORDS_PER_REQUEST =
++    (ROW_CONTROL_OFFSET + REQUEST_CONTROL_WORDS + GM_CACHE_LINE_WORDS - 1) /
++    GM_CACHE_LINE_WORDS * GM_CACHE_LINE_WORDS;
++constexpr size_t WORKSPACE_ALIGNMENT = 512;
++constexpr uint64_t BLOCK_SIZE = 128;
++
++static_assert(GLOBAL_CONTROL_WORDS % GM_CACHE_LINE_WORDS == 0,
++              "global control must occupy complete cache lines");
++static_assert(DYNAMIC_UB_BYTES % UB_BLOCK_BYTES == 0,
++              "dynamic UB allocation must be data-block aligned");
++static_assert(CLASSIFICATION_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "classification rows must be cache-line aligned");
++static_assert(COMPACTED_TOKEN_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "compacted rows must be cache-line aligned");
++static_assert(UNIQUE_SOURCE_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "unique sources must be cache-line aligned");
++static_assert(RESOLVED_SLOT_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "resolved slots must be cache-line aligned");
++static_assert(ROW_CONTROL_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "request control must be cache-line aligned");
++static_assert(WORKSPACE_WORDS_PER_REQUEST % GM_CACHE_LINE_WORDS == 0,
++              "request workspaces must not share cache lines");
++
++size_t AlignWorkspace(size_t bytes)
++{
++    return (bytes + WORKSPACE_ALIGNMENT - 1) / WORKSPACE_ALIGNMENT *
++        WORKSPACE_ALIGNMENT;
++}
++
++bool IsVector(const gert::Shape &shape, int64_t size)
++{
++    return shape.GetDimNum() == 1 && shape.GetDim(0) == size;
++}
++
++uint32_t SelectCoresPerRequest(uint32_t availableCores)
++{
++    if (availableCores >= 8) {
++        return 8;
++    }
++    if (availableCores >= 4) {
++        return 4;
++    }
++    if (availableCores >= 2) {
++        return 2;
++    }
++    return 1;
++}
++
++}  // namespace
++
++namespace optiling {
++static ge::graphStatus TilingA5LiduFusedBatchGetPrepareMtp(
++    gert::TilingContext *context)
++{
++    if (context == nullptr || context->GetPlatformInfo() == nullptr ||
++        context->GetAttrs() == nullptr) {
++        return ge::GRAPH_FAILED;
++    }
++    for (size_t index = 0; index < INPUT_COUNT; ++index) {
++        if (context->GetInputShape(index) == nullptr ||
++            context->GetInputDesc(index) == nullptr) {
++            return ge::GRAPH_FAILED;
++        }
++        const auto dtype = context->GetInputDesc(index)->GetDataType();
++        if (dtype != ge::DT_INT32 && !(index == TOKEN_TO_SLOT_POOL && dtype == ge::DT_INT16)) {
++            return ge::GRAPH_FAILED;
++        }
++    }
++
++    const gert::Shape topk =
++        context->GetInputShape(TOPK_INDICES)->GetStorageShape();
++    const gert::Shape actualQ =
++        context->GetInputShape(ACTUAL_SEQ_LENGTHS_QUERY)->GetStorageShape();
++    const gert::Shape req =
++        context->GetInputShape(REQ_POOL_ENTRIES)->GetStorageShape();
++    const gert::Shape tokenToSlot =
++        context->GetInputShape(TOKEN_TO_SLOT_POOL)->GetStorageShape();
++    const gert::Shape slotToToken =
++        context->GetInputShape(SLOT_TO_TOKEN_POOL)->GetStorageShape();
++    const gert::Shape cursors =
++        context->GetInputShape(EVICTION_CURSORS)->GetStorageShape();
++    const gert::Shape budgets =
++        context->GetInputShape(CACHE_TOKENS)->GetStorageShape();
++    const gert::Shape candidateLens =
++        context->GetInputShape(CANDIDATE_LENS)->GetStorageShape();
++    const gert::Shape missSlots =
++        context->GetInputShape(MISS_SLOTS)->GetStorageShape();
++    const gert::Shape missSlotBitmap =
++        context->GetInputShape(MISS_SLOT_BITMAP)->GetStorageShape();
++    const gert::Shape residentTable =
++        context->GetInputShape(RESIDENT_BLOCK_TABLE)->GetStorageShape();
++    const gert::Shape logicalLens =
++        context->GetInputShape(LOGICAL_SEQ_LENGTHS)->GetStorageShape();
++    const gert::Shape profileEnabled =
++        context->GetInputShape(PROFILE_ENABLED)->GetStorageShape();
++
++    if (topk.GetDimNum() != 3 || topk.GetDim(0) <= 0 ||
++        topk.GetDim(1) != 1 || topk.GetDim(2) != SPARSE_COUNT ||
++        actualQ.GetDimNum() != 1 || actualQ.GetDim(0) <= 0 ||
++        tokenToSlot.GetDimNum() != 2 || tokenToSlot.GetDim(0) <= 0 ||
++        tokenToSlot.GetDim(1) <= 0 ||
++        tokenToSlot.GetDim(1) > MAX_SOURCE_CAPACITY ||
++        slotToToken.GetDimNum() != 2 ||
++        slotToToken.GetDim(0) != tokenToSlot.GetDim(0) ||
++        slotToToken.GetDim(1) < SPARSE_COUNT ||
++        cursors.GetDimNum() != 1 ||
++        cursors.GetDim(0) != tokenToSlot.GetDim(0) ||
++        missSlots.GetDimNum() != 2 ||
++        missSlots.GetDim(1) != SPARSE_COUNT ||
++        missSlotBitmap.GetDimNum() != 2 ||
++        missSlotBitmap.GetDim(1) != MISS_BITMAP_STORAGE_WORDS ||
++        residentTable.GetDimNum() != 2 || residentTable.GetDim(1) <= 0 ||
++        profileEnabled.GetDimNum() != 1 || profileEnabled.GetDim(0) != 1) {
++        return ge::GRAPH_FAILED;
++    }
++
++    const int64_t batch = actualQ.GetDim(0);
++    const int64_t packedQueries = topk.GetDim(0);
++    if (!IsVector(req, batch) || !IsVector(budgets, batch) ||
++        !IsVector(candidateLens, batch) || !IsVector(logicalLens, batch) ||
++        missSlots.GetDim(0) != batch ||
++        missSlotBitmap.GetDim(0) != batch ||
++        residentTable.GetDim(0) != batch ||
++        packedQueries < batch * MIN_QUERIES_PER_REQUEST ||
++        packedQueries > batch * MAX_QUERIES_PER_REQUEST) {
++        return ge::GRAPH_FAILED;
++    }
++
++    const int64_t *layerId =
++        context->GetAttrs()->GetAttrPointer<int64_t>(LAYER_ID_ATTR);
++    const int64_t *numLayers =
++        context->GetAttrs()->GetAttrPointer<int64_t>(NUM_LAYERS_ATTR);
++    const int64_t *maxNumReqs =
++        context->GetAttrs()->GetAttrPointer<int64_t>(MAX_NUM_REQS_ATTR);
++    const int64_t *qcap =
++        context->GetAttrs()->GetAttrPointer<int64_t>(QCAP_ATTR);
++    if (layerId == nullptr || numLayers == nullptr ||
++        maxNumReqs == nullptr || qcap == nullptr ||
++        *layerId < 0 || *numLayers <= 0 || *layerId >= *numLayers ||
++        *maxNumReqs <= 0 || *qcap <= 0 || batch > *maxNumReqs ||
++        *layerId > std::numeric_limits<uint32_t>::max() ||
++        *numLayers > std::numeric_limits<uint32_t>::max() ||
++        *maxNumReqs > std::numeric_limits<uint32_t>::max() ||
++        *qcap > std::numeric_limits<uint32_t>::max() ||
++        static_cast<uint64_t>(*maxNumReqs) *
++                static_cast<uint64_t>(*numLayers) *
++                static_cast<uint64_t>(*qcap) >
++            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
++        static_cast<uint64_t>(residentTable.GetDim(1)) * BLOCK_SIZE >
++            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
++        static_cast<uint64_t>(batch) * MTP_MISS_CAPACITY >
++            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
++        return ge::GRAPH_FAILED;
++    }
++
++    platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
++    const uint32_t aivCount = platform.GetCoreNumAiv();
++    if (aivCount == 0) {
++        return ge::GRAPH_FAILED;
++    }
++    // Reuse every available AIV in sequential waves when one request per AIV
++    // cannot cover the batch.
++    if (context->GetInputDesc(TOKEN_TO_SLOT_POOL)->GetDataType() == ge::DT_INT16 &&
++        (slotToToken.GetDim(1) > 32768 || tokenToSlot.GetDim(1) % 32 != 0)) {
++        return ge::GRAPH_FAILED;
++    }
++    const bool useSequentialBatchAssignment =
++        batch > static_cast<int64_t>(aivCount);
++    const uint32_t coresPerRequest = useSequentialBatchAssignment
++        ? 1U
++        : SelectCoresPerRequest(
++              std::min(
++                  TILING_CORE_CAP,
++                  std::min(
++                      MAX_CORES_PER_REQUEST,
++                      std::max<uint32_t>(
++                          1, aivCount / static_cast<uint32_t>(batch)))));
++    const uint32_t usedCoreNum = useSequentialBatchAssignment
++        ? aivCount
++        : coresPerRequest * static_cast<uint32_t>(batch);
++
++    auto *tiling =
++        context->GetTilingData<A5LiduFusedBatchGetPrepareMtpTilingData>();
++    if (tiling == nullptr || context->GetWorkspaceSizes(1) == nullptr) {
++        return ge::GRAPH_FAILED;
++    }
++    tiling->usedCoreNum = usedCoreNum;
++    tiling->coresPerRequest = coresPerRequest;
++    tiling->batchSize = static_cast<uint32_t>(batch);
++    tiling->packedQueryCount = static_cast<uint32_t>(packedQueries);
++    tiling->poolSize = static_cast<uint32_t>(tokenToSlot.GetDim(0));
++    tiling->sourceCapacity = static_cast<uint32_t>(tokenToSlot.GetDim(1));
++    tiling->residentCapacity = static_cast<uint32_t>(slotToToken.GetDim(1));
++    tiling->residentBlockCapacity =
++        static_cast<uint32_t>(residentTable.GetDim(1));
++    tiling->layerId = static_cast<uint32_t>(*layerId);
++    tiling->numLayers = static_cast<uint32_t>(*numLayers);
++    tiling->maxNumReqs = static_cast<uint32_t>(*maxNumReqs);
++    tiling->qcap = static_cast<uint32_t>(*qcap);
++    // The kernel uses launch-wide SyncAll barriers. Batch-mode scheduling is
++    // required so every participating AIV can be resident concurrently; under
++    // multi-stream ACLGraph replay the default schedule may otherwise leave a
++    // subset of cores waiting forever at the barrier.
++    if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
++        return ge::GRAPH_FAILED;
++    }
++    context->SetBlockDim(usedCoreNum);
++    if (context->SetDynUBufSize(DYNAMIC_UB_BYTES) != ge::GRAPH_SUCCESS) {
++        return ge::GRAPH_FAILED;
++    }
++
++    const size_t userWorkspaceSize = AlignWorkspace(
++        (GLOBAL_CONTROL_WORDS +
++         static_cast<size_t>(WORKSPACE_WORDS_PER_REQUEST) * batch) *
++        sizeof(int32_t));
++    context->GetWorkspaceSizes(1)[0] =
++        static_cast<size_t>(platform.GetLibApiWorkSpaceSize()) +
++        userWorkspaceSize;
++    return ge::GRAPH_SUCCESS;
++}
++}  // namespace optiling
++
++namespace ops {
++static ge::graphStatus InferA5LiduFusedBatchGetPrepareMtpShape(
++    gert::InferShapeContext *context)
++{
++    if (context == nullptr ||
++        context->GetInputShape(TOPK_INDICES) == nullptr ||
++        context->GetInputShape(ACTUAL_SEQ_LENGTHS_QUERY) == nullptr ||
++        context->GetInputShape(TOKEN_TO_SLOT_POOL) == nullptr ||
++        context->GetInputShape(SLOT_TO_TOKEN_POOL) == nullptr ||
++        context->GetInputShape(EVICTION_CURSORS) == nullptr) {
++        return ge::GRAPH_FAILED;
++    }
++    for (size_t index = 0; index < 10; ++index) {
++        if (context->GetOutputShape(index) == nullptr) {
++            return ge::GRAPH_FAILED;
++        }
++    }
++
++    const gert::Shape *topk = context->GetInputShape(TOPK_INDICES);
++    const int64_t batch =
++        context->GetInputShape(ACTUAL_SEQ_LENGTHS_QUERY)->GetDim(0);
++    *context->GetOutputShape(0) = *topk;
++    context->GetOutputShape(1)->SetDimNum(1);
++    context->GetOutputShape(1)->SetDim(0, batch + 1);
++    for (size_t output = 2; output <= 4; ++output) {
++        context->GetOutputShape(output)->SetDimNum(1);
++        context->GetOutputShape(output)->SetDim(
++            0, batch * MTP_MISS_CAPACITY);
++    }
++    context->GetOutputShape(5)->SetDimNum(1);
++    context->GetOutputShape(5)->SetDim(0, batch);
++    *context->GetOutputShape(6) =
++        *context->GetInputShape(TOKEN_TO_SLOT_POOL);
++    *context->GetOutputShape(7) =
++        *context->GetInputShape(SLOT_TO_TOKEN_POOL);
++    *context->GetOutputShape(8) =
++        *context->GetInputShape(EVICTION_CURSORS);
++    context->GetOutputShape(9)->SetDimNum(3);
++    context->GetOutputShape(9)->SetDim(0, batch);
++    context->GetOutputShape(9)->SetDim(
++        1, A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_LANES);
++    context->GetOutputShape(9)->SetDim(
++        2, A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS);
++    return ge::GRAPH_SUCCESS;
++}
++
++static ge::graphStatus InferA5LiduFusedBatchGetPrepareMtpDataType(
++    gert::InferDataTypeContext *context)
++{
++    if (context == nullptr) {
++        return ge::GRAPH_FAILED;
++    }
++    for (size_t index = 0; index < 9; ++index) {
++        context->SetOutputDataType(index, ge::DT_INT32);
++    }
++    context->SetOutputDataType(6, context->GetInputDataType(TOKEN_TO_SLOT_POOL));
++    context->SetOutputDataType(9, ge::DT_INT64);
++    return ge::GRAPH_SUCCESS;
++}
++
++class A5LiduFusedBatchGetPrepareMtp : public OpDef {
++public:
++    explicit A5LiduFusedBatchGetPrepareMtp(const char *name) : OpDef(name)
++    {
++        const std::vector<ge::DataType> ints = {ge::DT_INT32, ge::DT_INT32};
++        const std::vector<ge::DataType> forwardTypes = {ge::DT_INT32, ge::DT_INT16};
++        const std::vector<ge::Format> formats = {ge::FORMAT_ND, ge::FORMAT_ND};
++        this->Input("topk_indices").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("actual_seq_lengths_query").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("req_pool_entries").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("token_to_slot_pool").ParamType(REQUIRED).DataType(forwardTypes).Format(formats);
++        this->Input("slot_to_token_pool").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("eviction_cursors").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("cache_tokens").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("candidate_lens").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("miss_slots").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("miss_slot_bitmap").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("resident_block_table").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("logical_seq_lengths").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Input("profile_enabled").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Attr("layer_id").AttrType(REQUIRED).Int();
++        this->Attr("num_layers").AttrType(REQUIRED).Int();
++        this->Attr("max_num_reqs").AttrType(REQUIRED).Int();
++        this->Attr("qcap").AttrType(REQUIRED).Int();
++        this->Output("destination_slots").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("miss_counts").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("indices").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("offsets").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("output_indices").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("resident_seq_lengths").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("token_to_slot_alias").ParamType(REQUIRED).DataType(forwardTypes).Format(formats);
++        this->Output("slot_to_token_alias").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("eviction_cursors_alias").ParamType(REQUIRED).DataType(ints).Format(formats);
++        this->Output("profiling").ParamType(REQUIRED)
++            .DataType({ge::DT_INT64, ge::DT_INT64}).Format(formats);
++
++        OpAICoreConfig config;
++        config.DynamicCompileStaticFlag(true)
++            .DynamicFormatFlag(true)
++            .DynamicRankSupportFlag(true)
++            .DynamicShapeSupportFlag(true)
++            .NeedCheckSupportFlag(false)
++            .PrecisionReduceFlag(true)
++            .ExtendCfgInfo("aclnnSupport.value", "support_aclnn");
++        this->AICore()
++            .SetTiling(optiling::TilingA5LiduFusedBatchGetPrepareMtp)
++            .AddConfig("ascend950", config);
++    }
++};
++OP_ADD(A5LiduFusedBatchGetPrepareMtp);
++
++IMPL_OP_INFERSHAPE(A5LiduFusedBatchGetPrepareMtp)
++    .InferShape(InferA5LiduFusedBatchGetPrepareMtpShape)
++    .InferDataType(InferA5LiduFusedBatchGetPrepareMtpDataType);
++}  // namespace ops
+diff --git a/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp.cpp b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e25c4bc15d5abb9593e6a6b9869ba6ca2bd2072e
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp.cpp
+@@ -0,0 +1,2524 @@
++/**
++ * Request-level MTP variant of fused LIDU and compact BatchGet prepare.
++ *
++ * A 1/2/4/8-AIV lane group owns one request containing 2--4 packed TopK
++ * rows.  The request is processed transactionally in this order:
++ *
++ *   supplied miss-slot membership -> per-query classification -> per-query
++ *   miss-first compaction -> unordered request-level miss deduplication -> map
++ *   update -> miss-prefix refill -> compact descriptor generation.
++ *
++ * Miss-slot membership is supplied as a bitmap input. The lane owning a
++ * query keeps the classification in UB and compacts the query in place, so
++ * the reserved per-query classification slice in the GM workspace only
++ * carries the published per-query miss count. Compacted tokens occupy their
++ * own GM workspace slices.
++ * The unique-source, resolved-slot, and descriptor slices reserve 8192
++ * entries per request. Requests with more than 2048 unique misses protect
++ * every input miss slot and hit slot, then select additional eviction slots
++ * from the remaining cache domain before any map is changed.
++ */
++
++#include "kernel_operator.h"
++#include "simt_api/asc_simt.h"
++#include "simt_api/device_atomic_functions.h"
++#include "simt_api/device_functions.h"
++#include "simt_api/device_sync_functions.h"
++#include "a5_lidu_fused_batch_get_prepare_mtp_tiling.h"
++#include "a5_lidu_fused_batch_get_prepare_mtp_vector.h"
++#include "hot_slot_selection.h"
++
++namespace {
++using namespace AscendC;
++
++constexpr uint32_t SPARSE_COUNT = 2048;
++constexpr uint32_t MIN_QUERIES_PER_REQUEST = 1;
++constexpr uint32_t MAX_QUERIES_PER_REQUEST = 4;
++constexpr uint32_t MTP_MISS_CAPACITY =
++    SPARSE_COUNT * MAX_QUERIES_PER_REQUEST;
++constexpr uint32_t MAX_SOURCE_CAPACITY = (1U << 20) + 20U * 128U;
++constexpr uint32_t MAX_CACHE_TOKENS = (1U << 17) + 20U * 128U;
++constexpr uint32_t MAX_CORES_PER_REQUEST = 8;
++constexpr uint32_t SIMT_THREADS = 512;
++constexpr uint32_t DESCRIPTOR_SIMT_THREADS = 512;
++constexpr uint32_t BITMAP_WORD_BITS = 32;
++constexpr uint32_t VECTOR_LOOPS =
++    SPARSE_COUNT / A5LiduFusedBatchGetPrepareMtpVector::VECTOR_WIDTH;
++constexpr uint32_t UB_BLOCK_BYTES = 32;
++constexpr uint32_t UB_BLOCK_WORDS = UB_BLOCK_BYTES / sizeof(uint32_t);
++constexpr uint32_t MISS_BITMAP_WORDS =
++    (MAX_CACHE_TOKENS + BITMAP_WORD_BITS - 1) / BITMAP_WORD_BITS;
++constexpr uint32_t MISS_BITMAP_STORAGE_WORDS =
++    (MISS_BITMAP_WORDS + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t SOURCE_BITMAP_WORDS = (1U << 18) / 32;
++constexpr uint32_t SLOT_SELECT_SCAN_PREFIX_OFFSET =
++    (MISS_BITMAP_WORDS + 1 + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t MAX_SLOT_SELECT_SCAN_WORDS = MISS_BITMAP_WORDS + 1;
++constexpr uint32_t SLOT_SELECT_SCRATCH_WORDS =
++    SLOT_SELECT_SCAN_PREFIX_OFFSET + MAX_SLOT_SELECT_SCAN_WORDS;
++constexpr uint32_t SOURCE_SCRATCH_STORAGE_WORDS =
++    ((SLOT_SELECT_SCRATCH_WORDS > SOURCE_BITMAP_WORDS
++          ? SLOT_SELECT_SCRATCH_WORDS : SOURCE_BITMAP_WORDS) + UB_BLOCK_WORDS - 1) /
++    UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++constexpr uint32_t GLOBAL_CONTROL_WORDS = 16;
++constexpr uint32_t REQUEST_CONTROL_WORDS = 16;
++constexpr uint32_t DYNAMIC_UB_BYTES =
++    MISS_BITMAP_STORAGE_WORDS * sizeof(uint32_t) +
++    4U * SPARSE_COUNT * sizeof(int32_t) +
++    2U * REQUEST_CONTROL_WORDS * sizeof(int32_t) +
++    SOURCE_SCRATCH_STORAGE_WORDS * sizeof(uint32_t) +
++    MTP_MISS_CAPACITY * sizeof(int32_t);
++constexpr uint32_t GM_CACHE_LINE_WORDS = 64 / sizeof(int32_t);
++constexpr uint32_t CLASSIFICATION_OFFSET = 0;
++constexpr uint32_t COMPACTED_TOKEN_OFFSET =
++    CLASSIFICATION_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t UNIQUE_SOURCE_OFFSET =
++    COMPACTED_TOKEN_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t RESOLVED_SLOT_OFFSET =
++    UNIQUE_SOURCE_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t ROW_CONTROL_OFFSET =
++    RESOLVED_SLOT_OFFSET + MTP_MISS_CAPACITY;
++constexpr uint32_t WORKSPACE_WORDS_PER_REQUEST =
++    (ROW_CONTROL_OFFSET + REQUEST_CONTROL_WORDS +
++     GM_CACHE_LINE_WORDS - 1) /
++    GM_CACHE_LINE_WORDS * GM_CACHE_LINE_WORDS;
++
++constexpr uint32_t CONTROL_STATUS = 0;
++constexpr uint32_t CONTROL_UNIQUE_MISS_COUNT = 1;
++constexpr uint32_t CONTROL_QUERY_BEGIN = 2;
++constexpr uint32_t CONTROL_QUERY_COUNT = 3;
++constexpr uint32_t CONTROL_QUERY_MISS_BEGIN = 4;
++constexpr uint32_t CONTROL_RAW_MISS_COUNT = 8;
++constexpr uint32_t CONTROL_USES_RESOLVED_SLOTS = 9;
++constexpr uint32_t CONTROL_PROPOSED_EVICTION_CURSOR = 10;
++constexpr uint32_t CONTROL_EXTRA_SLOT_COUNT = 11;
++constexpr uint32_t SLOT_SELECT_STATUS = 12;
++constexpr uint32_t DEDUP_UNIQUE_COUNT = 8;
++constexpr uint32_t DEDUP_STATUS = 9;
++
++constexpr uint32_t BLOCK_SHIFT = 7;
++constexpr uint32_t BLOCK_SIZE = 1U << BLOCK_SHIFT;
++constexpr uint32_t BLOCK_MASK = BLOCK_SIZE - 1U;
++constexpr uint32_t PACKED_ROW_BYTES = 656U;
++constexpr uint32_t MAP_SHARD_WORDS = 2048;
++constexpr uint32_t PROFILE_SEQUENTIAL_START =
++    A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS - 1U;
++constexpr uint32_t SLOT_SELECT_SCALAR_EXTRA_LIMIT = 32;
++
++constexpr int32_t STATUS_OK = 0;
++constexpr int32_t ERROR_QUERY_LAYOUT = -100;
++constexpr int32_t ERROR_ROW_METADATA = -101;
++constexpr int32_t ERROR_DUPLICATE_POOL_ROW = -102;
++constexpr int32_t ERROR_TOPK_TOKEN = -103;
++constexpr int32_t ERROR_COUNT_ACCOUNTING = -105;
++constexpr int32_t ERROR_UNIQUE_MISS_CAPACITY = -106;
++constexpr int32_t ERROR_INSUFFICIENT_EVICTION_SLOTS = -107;
++constexpr int32_t ERROR_RESOLVED_SLOT = -109;
++constexpr int32_t ERROR_DESTINATION_SLOT = -110;
++constexpr int32_t ERROR_RESIDENT_BLOCK = -111;
++constexpr int32_t VALIDATION_DESTINATION_SLOT = 1;
++constexpr int32_t VALIDATION_RESIDENT_BLOCK = 2;
++constexpr int32_t PROFILE_MODE_ENABLED = 1;
++constexpr int32_t PROFILE_MODE_GRAPH_DUMMY = 2;
++
++enum ProfileField : uint32_t {
++    PROFILE_TOTAL = 0,
++    PROFILE_MEMBERSHIP,
++    PROFILE_CLASSIFY,
++    PROFILE_COMPACT,
++    PROFILE_DEDUP,
++    PROFILE_CLEAR,
++    PROFILE_INSTALL,
++    PROFILE_REFILL,
++    PROFILE_DESCRIPTOR,
++    PROFILE_STATUS,
++    PROFILE_UNIQUE_MISS_COUNT,
++    PROFILE_RAW_MISS_COUNT,
++    PROFILE_QUERY_BEGIN,
++    PROFILE_QUERY_COUNT,
++    PROFILE_QUERY0_MISS_COUNT,
++    PROFILE_QUERY1_MISS_COUNT,
++    PROFILE_QUERY2_MISS_COUNT,
++    PROFILE_QUERY3_MISS_COUNT,
++    PROFILE_SLOT_SELECT,
++    PROFILE_PREFIX_CLEAR,
++    PROFILE_PREFIX_INSTALL,
++    PROFILE_PREFIX_TOTAL,
++    PROFILE_USED_FIELD_COUNT,
++};
++
++struct RequestTiming {
++    uint64_t membership = 0;
++    uint64_t classify = 0;
++    uint64_t compact = 0;
++    uint64_t dedup = 0;
++    uint64_t slotSelect = 0;
++    uint64_t clear = 0;
++    uint64_t install = 0;
++    uint64_t refill = 0;
++    uint64_t descriptor = 0;
++    uint64_t prefixClear = 0;
++    uint64_t prefixInstall = 0;
++    uint64_t prefixTotal = 0;
++};
++
++constexpr uint32_t SOURCE_TILE_TOKENS = SOURCE_BITMAP_WORDS * BITMAP_WORD_BITS;
++static_assert(
++    PROFILE_USED_FIELD_COUNT <=
++        A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS,
++    "profiling fields exceed the public profiling tensor capacity");
++static_assert(PROFILE_SEQUENTIAL_START >= PROFILE_USED_FIELD_COUNT,
++              "sequential profile timestamp must use a reserved field");
++static_assert(DYNAMIC_UB_BYTES % UB_BLOCK_BYTES == 0,
++              "dynamic UB allocation must be data-block aligned");
++static_assert(CLASSIFICATION_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "classification rows must be cache-line aligned");
++static_assert(COMPACTED_TOKEN_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "compacted rows must be cache-line aligned");
++static_assert(UNIQUE_SOURCE_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "unique sources must be cache-line aligned");
++static_assert(RESOLVED_SLOT_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "resolved slots must be cache-line aligned");
++static_assert(ROW_CONTROL_OFFSET % GM_CACHE_LINE_WORDS == 0,
++              "request control must be cache-line aligned");
++static_assert(WORKSPACE_WORDS_PER_REQUEST % GM_CACHE_LINE_WORDS == 0,
++              "request workspaces must not share cache lines");
++static_assert(
++    SLOT_SELECT_SCAN_PREFIX_OFFSET + MAX_SLOT_SELECT_SCAN_WORDS <=
++        SOURCE_SCRATCH_STORAGE_WORDS,
++    "slot selection scratch must fit in the shared source buffer");
++static_assert(SLOT_SELECT_SCAN_PREFIX_OFFSET >= MAX_SLOT_SELECT_SCAN_WORDS,
++              "wrapped bitmap word counts must not overlap their prefixes");
++
++template <typename Slot>
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++ClassifyTopkSimt(
++    __ubuf__ int32_t *topk,
++    __gm__ Slot *tokenToSlot,
++    __ubuf__ uint32_t *missSlotMembership,
++    __ubuf__ int32_t *classification,
++    int32_t candidateLen,
++    int32_t residentBudget)
++{
++    for (uint32_t index = Simt::GetThreadIdx(); index < SPARSE_COUNT;
++         index += Simt::GetThreadNum()) {
++        const int32_t token = topk[index];
++        int32_t slot = -1;
++        if (token >= 0 && token < candidateLen) {
++            const int32_t mapped = tokenToSlot[token];
++            if (mapped >= 0 && mapped < residentBudget) {
++                const uint32_t mappedSlot = static_cast<uint32_t>(mapped);
++                const uint32_t word =
++                    missSlotMembership[mappedSlot >> 5];
++                if ((word & (1U << (mappedSlot & 31U))) == 0) {
++                    slot = mapped;
++                }
++            }
++        }
++        classification[index] = slot;
++    }
++}
++
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++DeduplicateOneQuerySimt(
++    __ubuf__ const int32_t *queryTokens,
++    __ubuf__ uint32_t *sourceMembership,
++    __ubuf__ int32_t *uniqueSources,
++    __ubuf__ int32_t *dedupControl,
++    uint32_t missCount,
++    int32_t candidateLen, uint32_t tileBegin)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    for (uint32_t queryIndex = threadIndex; queryIndex < missCount;
++         queryIndex += threadCount) {
++        const int32_t tokenValue = queryTokens[queryIndex];
++        if (tokenValue < 0 || tokenValue >= candidateLen) {
++            asc_atomic_or(
++                dedupControl + (DEDUP_STATUS - DEDUP_UNIQUE_COUNT),
++                ERROR_TOPK_TOKEN);
++            continue;
++        }
++        const uint32_t token = static_cast<uint32_t>(tokenValue);
++        if (token < tileBegin || token - tileBegin >= SOURCE_TILE_TOKENS) {
++            continue;
++        }
++        const uint32_t wordIndex = (token - tileBegin) >> 5;
++        const uint32_t mask = 1U << (token & 31U);
++        const uint32_t current = sourceMembership[wordIndex];
++        if ((current & mask) != 0U) {
++            continue;
++        }
++        const int32_t previous = asc_atomic_or(
++            (__ubuf__ int32_t *)(sourceMembership + wordIndex),
++            static_cast<int32_t>(mask));
++        if ((static_cast<uint32_t>(previous) & mask) == 0U) {
++            const int32_t ordinal = asc_atomic_add(dedupControl, 1);
++            if (ordinal < static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++                uniqueSources[ordinal] = tokenValue;
++            }
++        }
++    }
++}
++
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++ValidatePreparedDestinationsSimt(
++    __ubuf__ const int32_t *slots,
++    __ubuf__ const int32_t *physicalBlocks,
++    __ubuf__ int32_t *validationFlags,
++    uint32_t uniqueCount,
++    uint32_t budget,
++    uint32_t residentBlockCapacity)
++{
++    for (uint32_t index = Simt::GetThreadIdx(); index < uniqueCount;
++         index += Simt::GetThreadNum()) {
++        const int32_t slotValue = slots[index];
++        if (slotValue < 0 || static_cast<uint32_t>(slotValue) >= budget) {
++            asc_atomic_or(validationFlags, VALIDATION_DESTINATION_SLOT);
++            continue;
++        }
++        const uint32_t block =
++            static_cast<uint32_t>(slotValue) >> BLOCK_SHIFT;
++        if (block >= residentBlockCapacity) {
++            asc_atomic_or(validationFlags, VALIDATION_DESTINATION_SLOT);
++            continue;
++        }
++        const int32_t physicalBlock = physicalBlocks[block];
++        if (physicalBlock < 0 ||
++            static_cast<uint32_t>(physicalBlock) >
++                0x7FFFFFFFU / BLOCK_SIZE) {
++            asc_atomic_or(validationFlags, VALIDATION_RESIDENT_BLOCK);
++        }
++    }
++}
++
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++MergeHitSlotsSimt(
++    __gm__ int32_t *destinationSlots,
++    __ubuf__ uint32_t *protectedSlots,
++    __ubuf__ int32_t *status,
++    uint32_t queryBase0,
++    uint32_t hitCount0,
++    uint32_t queryBase1,
++    uint32_t hitCount1,
++    uint32_t queryBase2,
++    uint32_t hitCount2,
++    uint32_t queryBase3,
++    uint32_t hitCount3,
++    uint32_t budget)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    const uint32_t totalHitCount =
++        hitCount0 + hitCount1 + hitCount2 + hitCount3;
++    for (uint32_t flatIndex = threadIndex; flatIndex < totalHitCount;
++         flatIndex += threadCount) {
++        uint32_t queryBase = queryBase0;
++        uint32_t queryIndex = flatIndex;
++        if (queryIndex >= hitCount0) {
++            queryIndex -= hitCount0;
++            queryBase = queryBase1;
++            if (queryIndex >= hitCount1) {
++                queryIndex -= hitCount1;
++                queryBase = queryBase2;
++                if (queryIndex >= hitCount2) {
++                    queryIndex -= hitCount2;
++                    queryBase = queryBase3;
++                }
++            }
++        }
++
++        const int32_t slotValue =
++            asc_ldcg(destinationSlots + queryBase + queryIndex);
++        if (slotValue < 0 ||
++            slotValue >= static_cast<int32_t>(budget)) {
++            asc_atomic_or(status, ERROR_RESOLVED_SLOT);
++            continue;
++        }
++        const uint32_t slot = static_cast<uint32_t>(slotValue);
++        const uint32_t wordIndex = slot >> 5;
++        const int32_t mask = static_cast<int32_t>(1U << (slot & 31U));
++        asc_atomic_or(
++            (__ubuf__ int32_t *)(protectedSlots + wordIndex), mask);
++    }
++}
++
++using kvip_hot_slots::CountAvailableBitmapWordsSimt;
++using kvip_hot_slots::WriteAvailableBitmapSlotsSimt;
++
++template <typename Slot>
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++ClearVictimsSimt(
++    __gm__ int32_t *inputMissSlots,
++    __gm__ int32_t *resolvedMissSlots,
++    __gm__ Slot *tokenToSlot,
++    __gm__ int32_t *slotToToken,
++    uint32_t missCount,
++    bool useResolvedSlots,
++    uint32_t residentCapacity,
++    uint32_t forwardBegin,
++    uint32_t forwardEnd)
++{
++    const uint32_t threadCount = Simt::GetThreadNum();
++    for (uint32_t index = Simt::GetThreadIdx(); index < missCount;
++         index += threadCount) {
++        const int32_t slotValue = useResolvedSlots
++            ? resolvedMissSlots[index]
++            : inputMissSlots[index];
++        if (slotValue < 0 ||
++            static_cast<uint32_t>(slotValue) >= residentCapacity) {
++            continue;
++        }
++        const uint32_t slot = static_cast<uint32_t>(slotValue);
++        const int32_t victim = slotToToken[slot];
++        // Every lane scans the complete miss list, but only the lane owning
++        // the victim's forward-map domain may update it.  The 2048-word
++        // domains are cache-line aligned, so distinct AIVs never dirty
++        // different words in the same tokenToSlot cache line.
++        if (victim >= static_cast<int32_t>(forwardBegin) &&
++            victim < static_cast<int32_t>(forwardEnd) &&
++            tokenToSlot[victim] == static_cast<int32_t>(slot)) {
++            // Keep the map handoff out of the SIMT Data Cache.  The cache may
++            // still contain classification's old mapping across later VFs.
++            asc_stcg(tokenToSlot + victim, static_cast<Slot>(-1));
++        }
++    }
++    // Publish every thread's forward-map stores before the caller performs
++    // the launch-wide clear-to-install barrier.
++    asc_threadfence();
++}
++
++template <typename Slot>
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++InstallMapsSimt(
++    __gm__ int32_t *sourceIds,
++    __gm__ int32_t *inputMissSlots,
++    __gm__ int32_t *resolvedMissSlots,
++    __gm__ Slot *tokenToSlot,
++    __gm__ int32_t *slotToToken,
++    uint32_t missCount,
++    bool useResolvedSlots,
++    uint32_t residentCapacity,
++    uint32_t forwardBegin,
++    uint32_t forwardEnd,
++    uint32_t reverseBegin,
++    uint32_t reverseEnd)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    for (uint32_t index = threadIndex; index < missCount;
++         index += threadCount) {
++        const int32_t token = sourceIds[index];
++        const int32_t slot = useResolvedSlots
++            ? resolvedMissSlots[index]
++            : inputMissSlots[index];
++        const bool slotValid = slot >= 0 &&
++            static_cast<uint32_t>(slot) < residentCapacity;
++        if (slotValid && token >= static_cast<int32_t>(forwardBegin) &&
++            token < static_cast<int32_t>(forwardEnd)) {
++            asc_stcg(tokenToSlot + token, static_cast<Slot>(slot));
++        }
++        if (slotValid && slot >= static_cast<int32_t>(reverseBegin) &&
++            slot < static_cast<int32_t>(reverseEnd)) {
++            asc_stcg(slotToToken + slot, token);
++        }
++    }
++    // SIMT accesses GM through its dedicated Data Cache.  A scalar DCCI does
++    // not publish these stores; fence them in the producing SIMT threads
++    // before the caller synchronizes all AIVs and starts refill.
++    asc_threadfence();
++}
++
++template <typename Slot>
++__simt_vf__ __aicore__ LAUNCH_BOUND(SIMT_THREADS) inline void
++RefillMissPrefixesSimt(
++    __gm__ int32_t *compactedTokens,
++    __gm__ Slot *tokenToSlot,
++    __gm__ int32_t *destinationSlots,
++    __ubuf__ int32_t *queryMissCounts,
++    uint32_t queryCount,
++    uint32_t lane,
++    uint32_t laneCount)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    for (uint32_t localQuery = lane; localQuery < queryCount;
++         localQuery += laneCount) {
++        const uint32_t missCount = static_cast<uint32_t>(
++            queryMissCounts[localQuery]);
++        const uint32_t queryBase = localQuery * SPARSE_COUNT;
++        for (uint32_t index = threadIndex; index < missCount;
++             index += threadCount) {
++            const int32_t token = compactedTokens[queryBase + index];
++            // Classification's default GM loads may remain in the SIMT Data
++            // Cache across VF switches.  Read L2 directly so refill observes
++            // the cache-global stores published by install.
++            destinationSlots[queryBase + index] =
++                asc_ldcg(tokenToSlot + token);
++        }
++    }
++}
++
++// Descriptor tasks are partitioned by complete 64-byte cache lines.  Each
++// task maps a compact ordinal back to its request through the common prefix.
++__simt_vf__ __aicore__ LAUNCH_BOUND(DESCRIPTOR_SIMT_THREADS) inline void
++GenerateCompactDescriptorsSimt(
++    __gm__ const int32_t *workspace,
++    __gm__ const int32_t *inputMissSlots,
++    __gm__ const int32_t *residentBlockTable,
++    __gm__ const int32_t *reqPoolEntries,
++    __ubuf__ int32_t *compactPrefixes,
++    __gm__ int32_t *indices,
++    __gm__ int32_t *offsets,
++    __gm__ int32_t *outputIndices,
++    uint32_t taskBegin,
++    uint32_t taskCount,
++    uint32_t batchSize,
++    uint32_t residentCapacity,
++    uint32_t residentBlockCapacity,
++    uint32_t numLayers,
++    uint32_t layerId,
++    uint32_t qcap)
++{
++    for (uint32_t taskColumn = Simt::GetThreadIdx();
++         taskColumn < taskCount; taskColumn += Simt::GetThreadNum()) {
++        const uint32_t ordinal = taskBegin + taskColumn;
++        uint32_t lower = 0;
++        uint32_t upper = batchSize;
++        while (lower + 1 < upper) {
++            const uint32_t middle = (lower + upper) >> 1;
++            if (ordinal <
++                static_cast<uint32_t>(compactPrefixes[middle])) {
++                upper = middle;
++            } else {
++                lower = middle;
++            }
++        }
++        const uint32_t row = lower;
++        const uint32_t column = ordinal - static_cast<uint32_t>(
++            compactPrefixes[row]);
++        const uint64_t requestBase = GLOBAL_CONTROL_WORDS +
++            static_cast<uint64_t>(row) * WORKSPACE_WORDS_PER_REQUEST;
++        const uint32_t sourceToken = static_cast<uint32_t>(
++            workspace[requestBase + UNIQUE_SOURCE_OFFSET + column]);
++        const uint32_t poolRow = static_cast<uint32_t>(
++            reqPoolEntries[row]);
++        const uint64_t layerBase =
++            (static_cast<uint64_t>(poolRow) * numLayers + layerId) * qcap;
++        indices[taskColumn] = static_cast<int32_t>(
++            static_cast<uint32_t>(layerBase) +
++            (sourceToken >> BLOCK_SHIFT));
++        offsets[taskColumn] = static_cast<int32_t>(
++            (sourceToken & BLOCK_MASK) * PACKED_ROW_BYTES);
++
++        const bool useResolvedSlots = workspace[
++            requestBase + ROW_CONTROL_OFFSET +
++            CONTROL_USES_RESOLVED_SLOTS] != 0;
++        uint32_t destinationSlot = 0;
++        if (useResolvedSlots) {
++            destinationSlot = static_cast<uint32_t>(workspace[
++                requestBase + RESOLVED_SLOT_OFFSET + column]);
++        } else {
++            const uint64_t destinationOffset =
++                static_cast<uint64_t>(row) * SPARSE_COUNT + column;
++            destinationSlot = static_cast<uint32_t>(
++                inputMissSlots[destinationOffset]);
++        }
++        if (destinationSlot >= residentCapacity) {
++            outputIndices[taskColumn] = -1;
++            continue;
++        }
++        const uint32_t destinationBlock = destinationSlot >> BLOCK_SHIFT;
++        if (destinationBlock >= residentBlockCapacity) {
++            outputIndices[taskColumn] = -1;
++            continue;
++        }
++        const uint64_t blockOffset =
++            static_cast<uint64_t>(row) * residentBlockCapacity +
++            destinationBlock;
++        const int32_t physicalBlock = residentBlockTable[blockOffset];
++        if (physicalBlock < 0 ||
++            static_cast<uint32_t>(physicalBlock) >
++                0x7FFFFFFFU / BLOCK_SIZE) {
++            outputIndices[taskColumn] = -1;
++            continue;
++        }
++        outputIndices[taskColumn] = physicalBlock * BLOCK_SIZE +
++            static_cast<int32_t>(destinationSlot & BLOCK_MASK);
++    }
++}
++
++template <typename Slot>
++class A5LiduFusedBatchGetPrepareMtpKernel {
++public:
++    __aicore__ inline A5LiduFusedBatchGetPrepareMtpKernel(
++        TPipe *pipe,
++        const A5LiduFusedBatchGetPrepareMtpTilingData *tiling)
++        : pipe_(pipe), tiling_(tiling)
++    {}
++
++    __aicore__ inline void Init(
++        GM_ADDR topkIndices,
++        GM_ADDR actualSeqLengthsQuery,
++        GM_ADDR reqPoolEntries,
++        GM_ADDR tokenToSlotPool,
++        GM_ADDR slotToTokenPool,
++        GM_ADDR evictionCursors,
++        GM_ADDR cacheTokens,
++        GM_ADDR candidateLens,
++        GM_ADDR missSlots,
++        GM_ADDR missSlotBitmap,
++        GM_ADDR residentBlockTable,
++        GM_ADDR logicalSeqLengths,
++        GM_ADDR profileEnabled,
++        GM_ADDR destinationSlots,
++        GM_ADDR missCounts,
++        GM_ADDR indices,
++        GM_ADDR offsets,
++        GM_ADDR outputIndices,
++        GM_ADDR residentSeqLengths,
++        GM_ADDR profiling,
++        GM_ADDR workspace)
++    {
++        coreIdx_ = GetBlockIdx();
++        topkIndicesGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)topkIndices,
++            static_cast<uint64_t>(tiling_->packedQueryCount) * SPARSE_COUNT);
++        actualSeqLengthsQueryGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)actualSeqLengthsQuery, tiling_->batchSize);
++        reqPoolEntriesGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)reqPoolEntries, tiling_->batchSize);
++        tokenToSlotPoolGm_.SetGlobalBuffer(
++            (__gm__ Slot *)tokenToSlotPool,
++            static_cast<uint64_t>(tiling_->poolSize) *
++                tiling_->sourceCapacity);
++        slotToTokenPoolGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)slotToTokenPool,
++            static_cast<uint64_t>(tiling_->poolSize) *
++                tiling_->residentCapacity);
++        evictionCursorsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)evictionCursors, tiling_->poolSize);
++        cacheTokensGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)cacheTokens, tiling_->batchSize);
++        candidateLensGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)candidateLens, tiling_->batchSize);
++        missSlotsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)missSlots,
++            static_cast<uint64_t>(tiling_->batchSize) * SPARSE_COUNT);
++        missSlotBitmapGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)missSlotBitmap,
++            static_cast<uint64_t>(tiling_->batchSize) *
++                MISS_BITMAP_STORAGE_WORDS);
++        residentBlockTableGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)residentBlockTable,
++            static_cast<uint64_t>(tiling_->batchSize) *
++                tiling_->residentBlockCapacity);
++        logicalSeqLengthsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)logicalSeqLengths, tiling_->batchSize);
++        profileEnabledGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)profileEnabled, 1);
++        const int32_t profileMode = profileEnabledGm_.GetValue(0);
++        profileEnabled_ = profileMode == PROFILE_MODE_ENABLED;
++        graphDummy_ = profileMode == PROFILE_MODE_GRAPH_DUMMY;
++        destinationSlotsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)destinationSlots,
++            static_cast<uint64_t>(tiling_->packedQueryCount) * SPARSE_COUNT);
++        missCountsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)missCounts, tiling_->batchSize + 1);
++        const uint64_t descriptorCapacity =
++            static_cast<uint64_t>(tiling_->batchSize) * MTP_MISS_CAPACITY;
++        indicesGm_.SetGlobalBuffer((__gm__ int32_t *)indices,
++                                   descriptorCapacity);
++        offsetsGm_.SetGlobalBuffer((__gm__ int32_t *)offsets,
++                                   descriptorCapacity);
++        outputIndicesGm_.SetGlobalBuffer((__gm__ int32_t *)outputIndices,
++                                         descriptorCapacity);
++        residentSeqLengthsGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)residentSeqLengths, tiling_->batchSize);
++        profilingGm_.SetGlobalBuffer(
++            (__gm__ int64_t *)profiling,
++            static_cast<uint64_t>(tiling_->batchSize) *
++                A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_LANES *
++                A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS);
++        workspaceGm_.SetGlobalBuffer(
++            (__gm__ int32_t *)GetUserWorkspace(workspace),
++            GLOBAL_CONTROL_WORDS +
++                static_cast<uint64_t>(tiling_->batchSize) *
++                    WORKSPACE_WORDS_PER_REQUEST);
++
++        // Host tiling publishes the complete TPipe allocation through
++        // SetDynUBufSize, so SIMT can address the full TopK row in dynamic UB.
++        // Keep VEC buffers before the scalar/MTE-only dedup buffers.
++        pipe_->InitBuffer(
++            missMembershipBuf_,
++            MISS_BITMAP_STORAGE_WORDS * sizeof(uint32_t));
++        pipe_->InitBuffer(topkBuf_, SPARSE_COUNT * sizeof(int32_t));
++        pipe_->InitBuffer(classificationBuf_, SPARSE_COUNT * sizeof(int32_t));
++        pipe_->InitBuffer(outputTokensBuf_, SPARSE_COUNT * sizeof(int32_t));
++        pipe_->InitBuffer(outputSlotsBuf_, SPARSE_COUNT * sizeof(int32_t));
++        pipe_->InitBuffer(controlBuf_, REQUEST_CONTROL_WORDS * sizeof(int32_t));
++        pipe_->InitBuffer(
++            prefixControlBuf_, REQUEST_CONTROL_WORDS * sizeof(int32_t));
++        pipe_->InitBuffer(
++            sourceMembershipBuf_, SOURCE_SCRATCH_STORAGE_WORDS * sizeof(uint32_t));
++        pipe_->InitBuffer(
++            uniqueSourcesBuf_, MTP_MISS_CAPACITY * sizeof(int32_t));
++    }
++
++    __aicore__ inline void Process()
++    {
++        if (tiling_->batchSize > tiling_->usedCoreNum) {
++            ProcessSequentialBatch();
++            return;
++        }
++        ProcessParallelBatch();
++    }
++
++    __aicore__ inline void ProcessParallelBatch()
++    {
++        const uint32_t row = coreIdx_ / tiling_->coresPerRequest;
++        const uint32_t lane = coreIdx_ % tiling_->coresPerRequest;
++        const uint64_t totalStart = ProfileStart();
++        RequestTiming timing;
++        if (profileEnabled_) {
++            timing = RequestTiming{};
++        }
++
++        PublishQueryLayoutStatus();
++        GlobalSync();
++        const int32_t layoutStatus = workspaceGm_.GetValue(0);
++        if (layoutStatus != STATUS_OK) {
++            PublishAllInvalidQueryRows();
++            GlobalSync();
++            if (coreIdx_ == 0) {
++                SetFlag<HardEvent::V_S>(EVENT_ID4);
++                WaitFlag<HardEvent::V_S>(EVENT_ID4);
++                WriteBatchOutputs(true);
++            }
++            return;
++        }
++
++        const uint32_t queryBegin = row == 0
++            ? 0U
++            : static_cast<uint32_t>(
++                  actualSeqLengthsQueryGm_.GetValue(row - 1));
++        const uint32_t queryEnd = static_cast<uint32_t>(
++            actualSeqLengthsQueryGm_.GetValue(row));
++        const uint32_t queryCount = queryEnd - queryBegin;
++        int32_t budget = 0;
++        int32_t candidateLen = 0;
++        int32_t poolRow = 0;
++        const bool validRow = IsValidRow(
++            row, budget, candidateLen, poolRow);
++        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
++            logicalSeqLengthsGm_.GetValue(row) > 0;
++        const bool paddingRow = IsMtpGraphPaddingRow(
++            row, budget, candidateLen, poolRow);
++        int32_t status = (validRow || paddingRow || residentRow)
++            ? STATUS_OK
++            : ERROR_ROW_METADATA;
++        const uint64_t membershipStart = ProfileStart();
++        if (status == STATUS_OK && !paddingRow && !residentRow) {
++            LoadMissSlotMembership(row);
++        }
++        ProfileSet(timing.membership, membershipStart);
++
++        // Each lane classifies and compacts the queries it owns in one pass,
++        // then publishes the per-query miss count for the leader.
++        if (status == STATUS_OK && !paddingRow && !residentRow) {
++            for (uint32_t localQuery = lane; localQuery < queryCount;
++                 localQuery += tiling_->coresPerRequest) {
++                const uint32_t missCount = ClassifyAndCompactQuery(
++                    row, localQuery, queryBegin + localQuery,
++                    candidateLen, budget, poolRow, timing);
++                PublishQueryMissCount(row, localQuery, missCount);
++            }
++        }
++        GlobalSync();
++
++        if (lane == 0) {
++            if (residentRow) {
++                PrepareResidentRow(row, queryBegin, queryCount);
++            } else if (paddingRow) {
++                PrepareMtpGraphPaddingRow(
++                    row, queryBegin, queryCount);
++            } else {
++                uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {
++                    0, 0, 0, 0};
++                if (status == STATUS_OK) {
++                    LoadQueryMissCounts(row, queryCount, queryMissCounts);
++                }
++                PrepareRequestAfterClassification(
++                    row, status, queryBegin, queryCount, queryMissCounts,
++                    candidateLen, static_cast<uint32_t>(budget), poolRow,
++                    timing);
++            }
++        }
++        GlobalSync();
++
++        LocalTensor<int32_t> compactPrefixes =
++            missMembershipBuf_.Get<uint32_t>()
++                .template ReinterpretCast<int32_t>();
++        LocalTensor<int32_t> prefixControl =
++            prefixControlBuf_.Get<int32_t>();
++        compactPrefixes.SetValue(0, 0);
++        uint32_t totalMissCount = 0;
++        const uint32_t prefixSplit =
++            (tiling_->batchSize + 1U) / 2U;
++
++        const uint64_t clearStart = ProfileStart();
++        event_t clearDone = static_cast<event_t>(0);
++        const bool clearLaunched = LaunchClearPreparedRequest(
++            row, lane, clearDone);
++        const uint64_t prefixClearStart = ReadCycle();
++        BuildCompactPrefixRange(
++            0, prefixSplit, compactPrefixes, prefixControl,
++            totalMissCount);
++        timing.prefixClear = ReadCycle() - prefixClearStart;
++        if (clearLaunched) {
++            WaitFlag<HardEvent::V_S>(clearDone);
++        }
++        // Preserve the base operator's clear-before-install rule globally,
++        // including when two request entries unexpectedly alias one pool row.
++        GlobalSync();
++        ProfileSet(timing.clear, clearStart);
++
++        const uint64_t installStart = ProfileStart();
++        event_t installDone = static_cast<event_t>(0);
++        const bool installLaunched = LaunchInstallPreparedRequest(
++            row, lane, installDone);
++        const uint64_t prefixInstallStart = ReadCycle();
++        BuildCompactPrefixRange(
++            prefixSplit, tiling_->batchSize, compactPrefixes,
++            prefixControl, totalMissCount);
++        timing.prefixInstall = ReadCycle() - prefixInstallStart;
++        timing.prefixTotal = timing.prefixClear + timing.prefixInstall;
++        if (installLaunched) {
++            WaitFlag<HardEvent::V_S>(installDone);
++        }
++        GlobalSync();
++        SetFlag<HardEvent::S_V>(EVENT_ID4);
++        WaitFlag<HardEvent::S_V>(EVENT_ID4);
++        ProfileSet(timing.install, installStart);
++
++        RefillPreparedRequest(row, lane, timing);
++        GlobalSync();
++
++        // Launch descriptor SIMT before core 0 publishes scalar/MTE3 outputs.
++        // The per-core prefix is scalar-built and must be vector-visible.
++        SetFlag<HardEvent::V_S>(EVENT_ID4);
++        WaitFlag<HardEvent::V_S>(EVENT_ID4);
++        const uint64_t descriptorStart = ProfileStart();
++        event_t descriptorDone = static_cast<event_t>(0);
++        const bool descriptorLaunched = LaunchCompactDescriptorTask(
++            compactPrefixes, totalMissCount, descriptorDone);
++        if (coreIdx_ == 0) {
++            WriteBatchOutputs(false);
++        }
++        if (descriptorLaunched) {
++            WaitFlag<HardEvent::V_S>(descriptorDone);
++        }
++        ProfileSet(timing.descriptor, descriptorStart);
++        if (profileEnabled_) {
++            WriteProfile(row, lane, ReadCycle() - totalStart, timing);
++        }
++        PipeBarrier<PIPE_ALL>();
++    }
++
++    __aicore__ inline void ProcessSequentialBatch()
++    {
++        // Finish preparation for every request before changing any map. This
++        // preserves the batch transaction boundary across sequential waves.
++        PublishQueryLayoutStatus();
++        GlobalSync();
++        if (workspaceGm_.GetValue(0) != STATUS_OK) {
++            PublishAllInvalidQueryRows();
++            GlobalSync();
++            if (coreIdx_ == 0) {
++                SetFlag<HardEvent::V_S>(EVENT_ID4);
++                WaitFlag<HardEvent::V_S>(EVENT_ID4);
++                WriteBatchOutputs(true);
++            }
++            return;
++        }
++
++        for (uint32_t waveBegin = 0;
++             waveBegin < tiling_->batchSize;
++             waveBegin += tiling_->usedCoreNum) {
++            const uint32_t row = waveBegin + coreIdx_;
++            if (row >= tiling_->batchSize) {
++                continue;
++            }
++
++            RequestTiming timing;
++            const uint64_t totalStart = ReadCycle();
++            if (profileEnabled_) {
++                InitializeSequentialProfile(row, totalStart);
++            }
++            PrepareSequentialRow(row, timing);
++            if (profileEnabled_) {
++                StoreSequentialPreparationTiming(row, timing);
++            }
++        }
++        GlobalSync();
++
++        LocalTensor<int32_t> compactPrefixes =
++            missMembershipBuf_.Get<uint32_t>()
++                .template ReinterpretCast<int32_t>();
++        LocalTensor<int32_t> prefixControl =
++            prefixControlBuf_.Get<int32_t>();
++        compactPrefixes.SetValue(0, 0);
++        uint32_t totalMissCount = 0;
++        const uint32_t prefixSplit =
++            (tiling_->batchSize + 1U) / 2U;
++        uint64_t prefixClear = 0;
++        uint64_t prefixInstall = 0;
++
++        for (uint32_t waveBegin = 0;
++             waveBegin < tiling_->batchSize;
++             waveBegin += tiling_->usedCoreNum) {
++            const uint32_t row = waveBegin + coreIdx_;
++            if (row >= tiling_->batchSize) {
++                continue;
++            }
++            RequestTiming timing;
++            const uint64_t clearStart = ProfileStart();
++            event_t clearDone = static_cast<event_t>(0);
++            const bool clearLaunched = LaunchClearPreparedRequest(
++                row, 0, clearDone);
++            if (waveBegin == 0) {
++                const uint64_t prefixStart = ReadCycle();
++                BuildCompactPrefixRange(
++                    0, prefixSplit, compactPrefixes, prefixControl,
++                    totalMissCount);
++                prefixClear = ReadCycle() - prefixStart;
++            }
++            if (clearLaunched) {
++                WaitFlag<HardEvent::V_S>(clearDone);
++            }
++            ProfileSet(timing.clear, clearStart);
++            if (profileEnabled_) {
++                StoreSequentialStageTiming(row, PROFILE_CLEAR, timing.clear);
++            }
++        }
++        GlobalSync();
++
++        for (uint32_t waveBegin = 0;
++             waveBegin < tiling_->batchSize;
++             waveBegin += tiling_->usedCoreNum) {
++            const uint32_t row = waveBegin + coreIdx_;
++            if (row >= tiling_->batchSize) {
++                continue;
++            }
++            RequestTiming timing;
++            const uint64_t installStart = ProfileStart();
++            event_t installDone = static_cast<event_t>(0);
++            const bool installLaunched = LaunchInstallPreparedRequest(
++                row, 0, installDone);
++            if (waveBegin == 0) {
++                const uint64_t prefixStart = ReadCycle();
++                BuildCompactPrefixRange(
++                    prefixSplit, tiling_->batchSize, compactPrefixes,
++                    prefixControl, totalMissCount);
++                prefixInstall = ReadCycle() - prefixStart;
++            }
++            if (installLaunched) {
++                WaitFlag<HardEvent::V_S>(installDone);
++            }
++            ProfileSet(timing.install, installStart);
++            if (profileEnabled_) {
++                StoreSequentialStageTiming(
++                    row, PROFILE_INSTALL, timing.install);
++            }
++        }
++        GlobalSync();
++        SetFlag<HardEvent::S_V>(EVENT_ID4);
++        WaitFlag<HardEvent::S_V>(EVENT_ID4);
++
++        for (uint32_t waveBegin = 0;
++             waveBegin < tiling_->batchSize;
++             waveBegin += tiling_->usedCoreNum) {
++            const uint32_t row = waveBegin + coreIdx_;
++            if (row >= tiling_->batchSize) {
++                continue;
++            }
++            RequestTiming timing;
++            RefillPreparedRequest(row, 0, timing);
++            if (profileEnabled_) {
++                StoreSequentialStageTiming(row, PROFILE_REFILL, timing.refill);
++            }
++        }
++        GlobalSync();
++
++        // Make the reused output buffers scalar-visible before descriptor
++        // SIMT starts. Core 0 then writes batch outputs while its own
++        // descriptor VF is in flight.
++        SetFlag<HardEvent::V_S>(EVENT_ID4);
++        WaitFlag<HardEvent::V_S>(EVENT_ID4);
++        event_t descriptorDone = static_cast<event_t>(0);
++        const uint64_t descriptorStart = ReadCycle();
++        const bool descriptorLaunched = LaunchCompactDescriptorTask(
++            compactPrefixes, totalMissCount, descriptorDone);
++        if (coreIdx_ == 0) {
++            WriteBatchOutputs(false);
++        }
++        if (descriptorLaunched) {
++            WaitFlag<HardEvent::V_S>(descriptorDone);
++        }
++        const uint64_t descriptor = ReadCycle() - descriptorStart;
++        if (profileEnabled_) {
++            for (uint32_t waveBegin = 0;
++                 waveBegin < tiling_->batchSize;
++                 waveBegin += tiling_->usedCoreNum) {
++                const uint32_t row = waveBegin + coreIdx_;
++                if (row < tiling_->batchSize) {
++                    FinalizeSequentialProfile(
++                        row, descriptor, prefixClear, prefixInstall);
++                }
++            }
++        }
++        PipeBarrier<PIPE_ALL>();
++    }
++
++private:
++    __aicore__ inline uint64_t ReadCycle() const
++    {
++        return static_cast<uint64_t>(AscendC::GetSystemCycle());
++    }
++
++    __aicore__ inline uint64_t ProfileStart() const
++    {
++        return profileEnabled_ ? ReadCycle() : 0;
++    }
++
++    __aicore__ inline void ProfileSet(
++        uint64_t &field, uint64_t start) const
++    {
++        if (profileEnabled_) {
++            field = ReadCycle() - start;
++        }
++    }
++
++    __aicore__ inline void ProfileAdd(
++        uint64_t &field, uint64_t start) const
++    {
++        if (profileEnabled_) {
++            field += ReadCycle() - start;
++        }
++    }
++
++    __aicore__ inline void GlobalSync()
++    {
++        PipeBarrier<PIPE_ALL>();
++        SyncAll();
++        PipeBarrier<PIPE_ALL>();
++    }
++
++    __aicore__ inline void PrepareSequentialRow(
++        uint32_t row, RequestTiming &timing)
++    {
++        const uint32_t queryBegin = row == 0
++            ? 0U
++            : static_cast<uint32_t>(
++                  actualSeqLengthsQueryGm_.GetValue(row - 1));
++        const uint32_t queryEnd = static_cast<uint32_t>(
++            actualSeqLengthsQueryGm_.GetValue(row));
++        const uint32_t queryCount = queryEnd - queryBegin;
++        int32_t budget = 0;
++        int32_t candidateLen = 0;
++        int32_t poolRow = 0;
++        const bool validRow = IsValidRow(
++            row, budget, candidateLen, poolRow);
++        const bool residentRow = poolRow == -1 && budget == 0 && candidateLen == 0 &&
++            logicalSeqLengthsGm_.GetValue(row) > 0;
++        const bool paddingRow = IsMtpGraphPaddingRow(
++            row, budget, candidateLen, poolRow);
++        int32_t status = (validRow || paddingRow || residentRow)
++            ? STATUS_OK
++            : ERROR_ROW_METADATA;
++
++        const uint64_t membershipStart = ReadCycle();
++        if (status == STATUS_OK && !paddingRow && !residentRow) {
++            LoadMissSlotMembership(row);
++        }
++        timing.membership = ReadCycle() - membershipStart;
++
++        uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
++        if (status == STATUS_OK && !paddingRow && !residentRow) {
++            for (uint32_t localQuery = 0;
++                 localQuery < queryCount;
++                 ++localQuery) {
++                queryMissCounts[localQuery] = ClassifyAndCompactQuery(
++                    row, localQuery, queryBegin + localQuery,
++                    candidateLen, budget, poolRow, timing);
++            }
++        }
++        if (residentRow) {
++            PrepareResidentRow(row, queryBegin, queryCount);
++        } else if (paddingRow) {
++            PrepareMtpGraphPaddingRow(row, queryBegin, queryCount);
++        } else {
++            PrepareRequestAfterClassification(
++                row, status, queryBegin, queryCount, queryMissCounts,
++                candidateLen, static_cast<uint32_t>(budget), poolRow,
++                timing);
++        }
++    }
++
++    __aicore__ inline uint64_t RequestBase(uint32_t row) const
++    {
++        return GLOBAL_CONTROL_WORDS +
++            static_cast<uint64_t>(row) * WORKSPACE_WORDS_PER_REQUEST;
++    }
++
++    __aicore__ inline uint64_t ClassificationBase(
++        uint32_t row, uint32_t localQuery) const
++    {
++        return RequestBase(row) + CLASSIFICATION_OFFSET +
++            static_cast<uint64_t>(localQuery) * SPARSE_COUNT;
++    }
++
++    __aicore__ inline uint64_t CompactedTokenBase(
++        uint32_t row, uint32_t localQuery) const
++    {
++        return RequestBase(row) + COMPACTED_TOKEN_OFFSET +
++            static_cast<uint64_t>(localQuery) * SPARSE_COUNT;
++    }
++
++    __aicore__ inline uint64_t UniqueSourceBase(uint32_t row) const
++    {
++        return RequestBase(row) + UNIQUE_SOURCE_OFFSET;
++    }
++
++    __aicore__ inline uint64_t ResolvedSlotBase(uint32_t row) const
++    {
++        return RequestBase(row) + RESOLVED_SLOT_OFFSET;
++    }
++
++    __aicore__ inline uint64_t RowControlBase(uint32_t row) const
++    {
++        return RequestBase(row) + ROW_CONTROL_OFFSET;
++    }
++
++    __aicore__ inline uint64_t QueryBase(uint32_t queryRow) const
++    {
++        return static_cast<uint64_t>(queryRow) * SPARSE_COUNT;
++    }
++
++    __aicore__ inline void StoreScalarControl(
++        uint64_t destinationOffset, LocalTensor<int32_t> source,
++        uint32_t count)
++    {
++        const DataCopyExtParams copy{
++            1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
++        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
++        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            workspaceGm_[destinationOffset], source, copy);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++    }
++
++    __aicore__ inline void PublishQueryLayoutStatus()
++    {
++        if (coreIdx_ != 0) {
++            return;
++        }
++        int32_t status = STATUS_OK;
++        int32_t previous = 0;
++        for (uint32_t row = 0; row < tiling_->batchSize; ++row) {
++            const int32_t end = actualSeqLengthsQueryGm_.GetValue(row);
++            const int32_t queryCount = end - previous;
++            if (previous < 0 || end < previous ||
++                end > static_cast<int32_t>(tiling_->packedQueryCount) ||
++                (queryCount < static_cast<int32_t>(MIN_QUERIES_PER_REQUEST) &&
++                 !IsMtpGraphPaddingRow(row)) ||
++                queryCount > static_cast<int32_t>(MAX_QUERIES_PER_REQUEST)) {
++                status = ERROR_QUERY_LAYOUT;
++            }
++            previous = end;
++        }
++        // Captured TopK buffers can have an unused trailing query suffix.
++        if (previous > static_cast<int32_t>(tiling_->packedQueryCount)) {
++            status = ERROR_QUERY_LAYOUT;
++        }
++        for (uint32_t row = 0; row < tiling_->batchSize; ++row) {
++            const int32_t poolRow = reqPoolEntriesGm_.GetValue(row);
++            const bool paddingRow = IsMtpGraphPaddingRow(row);
++            for (uint32_t previousRow = 0; previousRow < row; ++previousRow) {
++                if (poolRow != -1 && poolRow == reqPoolEntriesGm_.GetValue(previousRow) &&
++                    !(paddingRow && IsMtpGraphPaddingRow(previousRow))) {
++                    status = ERROR_DUPLICATE_POOL_ROW;
++                }
++            }
++        }
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        Duplicate(control, static_cast<int32_t>(0), REQUEST_CONTROL_WORDS);
++        PipeBarrier<PIPE_V>();
++        control.SetValue(0, status);
++        StoreScalarControl(0, control, GLOBAL_CONTROL_WORDS);
++    }
++
++    __aicore__ inline void LoadTopk(
++        uint32_t queryRow, LocalTensor<int32_t> destination)
++    {
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destination, topkIndicesGm_[QueryBase(queryRow)], copy, pad);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
++    }
++
++    __aicore__ inline void LoadWorkspaceVector(
++        uint64_t sourceOffset, LocalTensor<int32_t> destination,
++        uint32_t count)
++    {
++        const DataCopyExtParams copy{
++            1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destination, workspaceGm_[sourceOffset], copy, pad);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
++    }
++
++    __aicore__ inline void LoadWorkspaceScalar(
++        uint64_t sourceOffset, LocalTensor<int32_t> destination,
++        uint32_t count)
++    {
++        const DataCopyExtParams copy{
++            1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destination, workspaceGm_[sourceOffset], copy, pad);
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID2);
++        WaitFlag<HardEvent::MTE2_S>(EVENT_ID2);
++    }
++
++    __aicore__ inline void LoadInputMissSlots(
++        uint32_t row, LocalTensor<int32_t> destination)
++    {
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destination,
++            missSlotsGm_[static_cast<uint64_t>(row) * SPARSE_COUNT],
++            copy, pad);
++        SetFlag<HardEvent::MTE2_S>(EVENT_ID2);
++        WaitFlag<HardEvent::MTE2_S>(EVENT_ID2);
++    }
++
++    __aicore__ inline void LoadInputMissSlotsVector(
++        uint32_t row, LocalTensor<int32_t> destination)
++    {
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destination,
++            missSlotsGm_[static_cast<uint64_t>(row) * SPARSE_COUNT],
++            copy, pad);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
++    }
++
++    __aicore__ inline void StoreWorkspaceVector(
++        uint64_t destinationOffset, LocalTensor<int32_t> source,
++        uint32_t count)
++    {
++        const DataCopyExtParams copy{
++            1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
++        SetFlag<HardEvent::S_MTE3>(EVENT_ID5);
++        WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            workspaceGm_[destinationOffset], source, copy);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
++        WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
++    }
++
++    __aicore__ inline void StorePreparedQuery(
++        uint32_t row, uint32_t localQuery, uint32_t queryRow,
++        LocalTensor<int32_t> compactedTokens,
++        LocalTensor<int32_t> compactedSlots)
++    {
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
++        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            workspaceGm_[CompactedTokenBase(row, localQuery)],
++            compactedTokens, copy);
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            destinationSlotsGm_[QueryBase(queryRow)], compactedSlots, copy);
++        // This function is called repeatedly with the same output UB
++        // buffers. Wait on the scalar side until both MTE3 copies finish so
++        // the next query cannot overwrite them while DMA is still reading.
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
++        WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
++    }
++
++    __aicore__ inline void StoreInvalidQueryRows(
++        uint32_t queryBegin, uint32_t queryCount)
++    {
++        LocalTensor<int32_t> slots = outputSlotsBuf_.Get<int32_t>();
++        Duplicate(slots, static_cast<int32_t>(-1), SPARSE_COUNT);
++        PipeBarrier<PIPE_V>();
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        for (uint32_t localQuery = 0; localQuery < queryCount; ++localQuery) {
++            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            DataCopyPad<int32_t, PaddingMode::Normal>(
++                destinationSlotsGm_[QueryBase(queryBegin + localQuery)],
++                slots, copy);
++            SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
++            WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
++        }
++    }
++
++    __aicore__ inline void PublishAllInvalidQueryRows()
++    {
++        LocalTensor<int32_t> slots = outputSlotsBuf_.Get<int32_t>();
++        Duplicate(slots, static_cast<int32_t>(-1), SPARSE_COUNT);
++        PipeBarrier<PIPE_V>();
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        for (uint32_t queryRow = coreIdx_;
++             queryRow < tiling_->packedQueryCount;
++             queryRow += tiling_->usedCoreNum) {
++            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            DataCopyPad<int32_t, PaddingMode::Normal>(
++                destinationSlotsGm_[QueryBase(queryRow)], slots, copy);
++            SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
++            WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
++        }
++    }
++
++    __aicore__ inline bool IsValidRow(
++        uint32_t row, int32_t &budget, int32_t &candidateLen,
++        int32_t &poolRow) const
++    {
++        budget = cacheTokensGm_.GetValue(row);
++        candidateLen = candidateLensGm_.GetValue(row);
++        poolRow = reqPoolEntriesGm_.GetValue(row);
++        return budget >= static_cast<int32_t>(SPARSE_COUNT) &&
++            budget <= static_cast<int32_t>(MAX_CACHE_TOKENS) &&
++            budget <= static_cast<int32_t>(tiling_->residentCapacity) &&
++            candidateLen >= static_cast<int32_t>(SPARSE_COUNT) &&
++            candidateLen <= static_cast<int32_t>(tiling_->sourceCapacity) &&
++            (static_cast<uint32_t>(candidateLen) + BLOCK_SIZE - 1) /
++                    BLOCK_SIZE <= tiling_->qcap &&
++            (static_cast<uint32_t>(budget) + BLOCK_SIZE - 1) /
++                    BLOCK_SIZE <= tiling_->residentBlockCapacity &&
++            poolRow >= 0 && poolRow < static_cast<int32_t>(tiling_->poolSize) &&
++            poolRow < static_cast<int32_t>(tiling_->maxNumReqs);
++    }
++
++    // Native FULL graph replay may extend a uniform MTP cohort to the captured
++    // request bucket. The extra rows use the single reserved pool entry and
++    // must not take part in cache-map preparation. Keep the sentinel strict so
++    // malformed real request metadata continues to fail closed.
++    __aicore__ inline bool IsMtpGraphPaddingRow(
++        uint32_t row, int32_t budget, int32_t candidateLen,
++        int32_t poolRow) const
++    {
++        return budget == 0 && candidateLen == 0 &&
++            logicalSeqLengthsGm_.GetValue(row) == 1 &&
++            poolRow == static_cast<int32_t>(tiling_->maxNumReqs);
++    }
++
++    __aicore__ inline bool IsMtpGraphPaddingRow(uint32_t row) const
++    {
++        return IsMtpGraphPaddingRow(
++            row, cacheTokensGm_.GetValue(row),
++            candidateLensGm_.GetValue(row),
++            reqPoolEntriesGm_.GetValue(row));
++    }
++
++    __aicore__ inline void LoadMissSlotMembership(uint32_t row)
++    {
++        LocalTensor<int32_t> membership =
++            missMembershipBuf_.Get<int32_t>();
++        if (graphDummy_) {
++            Duplicate(
++                membership, static_cast<int32_t>(0),
++                MISS_BITMAP_STORAGE_WORDS);
++            PipeBarrier<PIPE_V>();
++            return;
++        }
++        const DataCopyExtParams copy{
++            1,
++            MISS_BITMAP_STORAGE_WORDS * sizeof(int32_t),
++            0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            membership,
++            missSlotBitmapGm_[
++                static_cast<uint64_t>(row) * MISS_BITMAP_STORAGE_WORDS],
++            copy, pad);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
++    }
++
++    __aicore__ inline void SanitizeGraphDummyTopk(
++        LocalTensor<int32_t> topk, int32_t candidateLen)
++    {
++        if (!graphDummy_) {
++            return;
++        }
++        SetFlag<HardEvent::V_S>(EVENT_ID4);
++        WaitFlag<HardEvent::V_S>(EVENT_ID4);
++        for (uint32_t index = 0; index < SPARSE_COUNT; ++index) {
++            const int32_t token = topk.GetValue(index);
++            if (token < 0 || token >= candidateLen) {
++                topk.SetValue(index, 0);
++            }
++        }
++        SetFlag<HardEvent::S_V>(EVENT_ID4);
++        WaitFlag<HardEvent::S_V>(EVENT_ID4);
++    }
++
++    // Fused per-query classification and miss-first compaction. The only
++    // consumer of a query's classification is this query's compaction, which
++    // is a pure function of the TopK row and the classification, so the lane
++    // owning the query classifies straight into UB and compacts in place.
++    // This avoids the GM classification write, the 8KB classification read
++    // back, and the TopK reload, and lets the lanes compact their queries in
++    // parallel without extra barriers.
++    __aicore__ inline uint32_t ClassifyAndCompactQuery(
++        uint32_t row, uint32_t localQuery, uint32_t queryRow,
++        int32_t candidateLen, int32_t budget, int32_t poolRow,
++        RequestTiming &timing)
++    {
++        LocalTensor<int32_t> topk = topkBuf_.Get<int32_t>();
++        LocalTensor<uint32_t> membership =
++            missMembershipBuf_.Get<uint32_t>();
++        LocalTensor<int32_t> classification =
++            classificationBuf_.Get<int32_t>();
++        LocalTensor<int32_t> outputTokens = outputTokensBuf_.Get<int32_t>();
++        LocalTensor<int32_t> outputSlots = outputSlotsBuf_.Get<int32_t>();
++
++        const uint64_t classifyStart = ProfileStart();
++        LoadTopk(queryRow, topk);
++        SanitizeGraphDummyTopk(topk, candidateLen);
++        const uint64_t tokenBase =
++            static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
++        Simt::VF_CALL<ClassifyTopkSimt<Slot>>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__ubuf__ int32_t *)topk.GetPhyAddr(),
++            (__gm__ Slot *)tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
++            (__ubuf__ uint32_t *)membership.GetPhyAddr(),
++            (__ubuf__ int32_t *)classification.GetPhyAddr(),
++            candidateLen, budget);
++        PipeBarrier<PIPE_ALL>();
++        ProfileAdd(timing.classify, classifyStart);
++
++        const uint64_t compactStart = ProfileStart();
++        Duplicate(outputTokens, static_cast<int32_t>(-1), SPARSE_COUNT);
++        Duplicate(outputSlots, static_cast<int32_t>(-1), SPARSE_COUNT);
++        PipeBarrier<PIPE_V>();
++        __VEC_SCOPE__ {
++            A5LiduFusedBatchGetPrepareMtpVector::SqueezeMissTokens(
++                (__ubuf__ uint32_t *)outputTokens.GetPhyAddr(),
++                (__ubuf__ uint32_t *)topk.GetPhyAddr(),
++                (__ubuf__ uint32_t *)classification.GetPhyAddr(),
++                VECTOR_LOOPS);
++        }
++        const uint32_t missCount = static_cast<uint32_t>(
++            GetSpr<SpecialPurposeReg::AR>() / sizeof(uint32_t));
++        if (missCount > SPARSE_COUNT) {
++            return SPARSE_COUNT + 1;
++        }
++        PipeBarrier<PIPE_V>();
++        __VEC_SCOPE__ {
++            A5LiduFusedBatchGetPrepareMtpVector::SqueezeHitTokens(
++                (__ubuf__ uint32_t *)outputTokens[missCount].GetPhyAddr(),
++                (__ubuf__ uint32_t *)topk.GetPhyAddr(),
++                (__ubuf__ uint32_t *)classification.GetPhyAddr(),
++                VECTOR_LOOPS);
++        }
++        PipeBarrier<PIPE_V>();
++        __VEC_SCOPE__ {
++            A5LiduFusedBatchGetPrepareMtpVector::SqueezeHitSlots(
++                (__ubuf__ uint32_t *)outputSlots[missCount].GetPhyAddr(),
++                (__ubuf__ uint32_t *)classification.GetPhyAddr(),
++                VECTOR_LOOPS);
++        }
++        PipeBarrier<PIPE_V>();
++        StorePreparedQuery(
++            row, localQuery, queryRow, outputTokens, outputSlots);
++        ProfileAdd(timing.compact, compactStart);
++        return missCount;
++    }
++
++    // Lane 0 needs every query's miss count for request-level dedup and row
++    // control. The owning lane publishes the count into the first word of
++    // the query's reserved classification slice. Per-query slices are 2048
++    // words apart, so concurrent publishes never share a GM cache line.
++    __aicore__ inline void PublishQueryMissCount(
++        uint32_t row, uint32_t localQuery, uint32_t missCount)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        control.SetValue(0, static_cast<int32_t>(missCount));
++        StoreScalarControl(ClassificationBase(row, localQuery), control, 1);
++    }
++
++    __aicore__ inline void LoadQueryMissCounts(
++        uint32_t row, uint32_t queryCount,
++        uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST]) const
++    {
++        for (uint32_t localQuery = 0; localQuery < queryCount;
++             ++localQuery) {
++            queryMissCounts[localQuery] = static_cast<uint32_t>(
++                workspaceGm_.GetValue(ClassificationBase(row, localQuery)));
++        }
++    }
++
++    __aicore__ inline void InitializeDedupTile(
++        uint32_t tileLength, bool firstTile, RequestTiming &timing)
++    {
++        const uint64_t start = ProfileStart();
++        const uint32_t sourceBitmapWords =
++            ((tileLength + 31U) / 32U +
++             UB_BLOCK_WORDS - 1U) /
++            UB_BLOCK_WORDS * UB_BLOCK_WORDS;
++        LocalTensor<uint32_t> sourceMembership =
++            sourceMembershipBuf_.Get<uint32_t>();
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        Duplicate(sourceMembership, static_cast<uint32_t>(0),
++                  sourceBitmapWords);
++        if (firstTile) {
++            Duplicate(control, static_cast<int32_t>(0), REQUEST_CONTROL_WORDS);
++        }
++        PipeBarrier<PIPE_V>();
++        PipeBarrier<PIPE_ALL>();
++        ProfileAdd(timing.dedup, start);
++    }
++
++    __aicore__ inline void DeduplicateCompactedQuery(
++        LocalTensor<int32_t> compactedTokens, uint32_t missCount,
++        int32_t candidateLen, uint32_t tileBegin, RequestTiming &timing)
++    {
++        const uint64_t start = ProfileStart();
++        LocalTensor<uint32_t> sourceMembership =
++            sourceMembershipBuf_.Get<uint32_t>();
++        LocalTensor<int32_t> uniqueSources =
++            uniqueSourcesBuf_.Get<int32_t>();
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        Simt::VF_CALL<DeduplicateOneQuerySimt>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__ubuf__ const int32_t *)compactedTokens.GetPhyAddr(),
++            (__ubuf__ uint32_t *)sourceMembership.GetPhyAddr(),
++            (__ubuf__ int32_t *)uniqueSources.GetPhyAddr(),
++            (__ubuf__ int32_t *)
++                control[DEDUP_UNIQUE_COUNT].GetPhyAddr(),
++            missCount, candidateLen, tileBegin);
++        PipeBarrier<PIPE_ALL>();
++        ProfileAdd(timing.dedup, start);
++    }
++
++    __aicore__ inline int32_t FinishDedup(
++        uint32_t row, uint32_t &uniqueCount, RequestTiming &timing)
++    {
++        const uint64_t start = ProfileStart();
++        LocalTensor<int32_t> uniqueSources =
++            uniqueSourcesBuf_.Get<int32_t>();
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        uniqueCount = static_cast<uint32_t>(
++            control.GetValue(DEDUP_UNIQUE_COUNT));
++        const int32_t status = control.GetValue(DEDUP_STATUS);
++        const uint32_t storedCount = uniqueCount > MTP_MISS_CAPACITY
++            ? MTP_MISS_CAPACITY
++            : uniqueCount;
++        if (storedCount > 0) {
++            StoreWorkspaceVector(
++                UniqueSourceBase(row), uniqueSources, storedCount);
++        }
++        ProfileAdd(timing.dedup, start);
++        if (status != STATUS_OK) {
++            return status;
++        }
++        return uniqueCount > MTP_MISS_CAPACITY
++            ? ERROR_UNIQUE_MISS_CAPACITY
++            : STATUS_OK;
++    }
++
++    __aicore__ inline uint32_t FindFirstSetBit(uint32_t bits) const
++    {
++        uint32_t bit = 0;
++        if ((bits & 0x0000FFFFU) == 0) {
++            bits >>= 16;
++            bit += 16;
++        }
++        if ((bits & 0x000000FFU) == 0) {
++            bits >>= 8;
++            bit += 8;
++        }
++        if ((bits & 0x0000000FU) == 0) {
++            bits >>= 4;
++            bit += 4;
++        }
++        if ((bits & 0x00000003U) == 0) {
++            bits >>= 2;
++            bit += 2;
++        }
++        if ((bits & 0x00000001U) == 0) {
++            bit += 1;
++        }
++        return bit;
++    }
++
++    __aicore__ inline int32_t ResolveExtendedMissSlots(
++        uint32_t row, uint32_t queryBegin, uint32_t queryCount,
++        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST],
++        uint32_t uniqueCount, uint32_t budget, int32_t poolRow,
++        int32_t &proposedCursor, RequestTiming &timing)
++    {
++        const uint64_t start = ProfileStart();
++        proposedCursor = -1;
++        if (uniqueCount <= SPARSE_COUNT) {
++            ProfileAdd(timing.slotSelect, start);
++            return STATUS_OK;
++        }
++        if (uniqueCount > MTP_MISS_CAPACITY) {
++            ProfileAdd(timing.slotSelect, start);
++            return ERROR_UNIQUE_MISS_CAPACITY;
++        }
++
++        LocalTensor<uint32_t> protectedSlots =
++            missMembershipBuf_.Get<uint32_t>();
++        LocalTensor<int32_t> resolvedSlots =
++            uniqueSourcesBuf_.Get<int32_t>();
++        // Source deduplication is complete before slot selection starts.
++        LocalTensor<int32_t> scanScratch = sourceMembershipBuf_.Get<int32_t>();
++
++        // The first 2048 destinations preserve the input miss-slot order.
++        // The supplied bitmap already protects those slots.
++        LoadInputMissSlots(row, resolvedSlots);
++
++        // Compact leaves every query's hit slots in destinationSlots after
++        // its miss prefix. Merge all hit slots in one SIMT launch instead of
++        // starting one MTE transfer and one scalar loop per query.
++        const uint32_t hitBase0 = queryMissCounts[0];
++        const uint32_t hitCount0 = queryCount > 0
++            ? SPARSE_COUNT - queryMissCounts[0]
++            : 0U;
++        const uint32_t hitBase1 = SPARSE_COUNT + queryMissCounts[1];
++        const uint32_t hitCount1 = queryCount > 1
++            ? SPARSE_COUNT - queryMissCounts[1]
++            : 0U;
++        const uint32_t hitBase2 = 2U * SPARSE_COUNT + queryMissCounts[2];
++        const uint32_t hitCount2 = queryCount > 2
++            ? SPARSE_COUNT - queryMissCounts[2]
++            : 0U;
++        const uint32_t hitBase3 = 3U * SPARSE_COUNT + queryMissCounts[3];
++        const uint32_t hitCount3 = queryCount > 3
++            ? SPARSE_COUNT - queryMissCounts[3]
++            : 0U;
++        const uint32_t totalHitCount =
++            hitCount0 + hitCount1 + hitCount2 + hitCount3;
++        if (totalHitCount > 0) {
++            LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++            control.SetValue(SLOT_SELECT_STATUS, STATUS_OK);
++            PipeBarrier<PIPE_ALL>();
++            Simt::VF_CALL<MergeHitSlotsSimt>(
++                Simt::Dim3{SIMT_THREADS, 1, 1},
++                (__gm__ int32_t *)destinationSlotsGm_[
++                    QueryBase(queryBegin)].GetPhyAddr(),
++                (__ubuf__ uint32_t *)protectedSlots.GetPhyAddr(),
++                (__ubuf__ int32_t *)control[SLOT_SELECT_STATUS].GetPhyAddr(),
++                hitBase0, hitCount0, hitBase1, hitCount1,
++                hitBase2, hitCount2, hitBase3, hitCount3, budget);
++            PipeBarrier<PIPE_ALL>();
++            if (control.GetValue(SLOT_SELECT_STATUS) != STATUS_OK) {
++                ProfileAdd(timing.slotSelect, start);
++                return ERROR_RESOLVED_SLOT;
++            }
++        }
++
++        const uint32_t extraCount = uniqueCount - SPARSE_COUNT;
++        const int32_t cursorValue = evictionCursorsGm_.GetValue(poolRow);
++        const uint32_t scanBegin = cursorValue >= 0
++            ? static_cast<uint32_t>(cursorValue) % budget
++            : 0U;
++        const uint32_t firstWord = scanBegin / BITMAP_WORD_BITS;
++        const uint32_t lastWord = (budget - 1U) / BITMAP_WORD_BITS;
++        const uint32_t firstWordCount = lastWord - firstWord + 1U;
++        const uint32_t secondWordCount = scanBegin == 0
++            ? 0U
++            : (scanBegin - 1U) / BITMAP_WORD_BITS + 1U;
++        const uint32_t orderedWordCount =
++            firstWordCount + secondWordCount;
++
++        uint32_t selected = 0;
++        if (extraCount <= SLOT_SELECT_SCALAR_EXTRA_LIMIT) {
++            uint32_t lastSelected = scanBegin;
++            // For a small replacement tail, avoid two extra VF launches.
++            // Scan words in ring order and enumerate only the requested bits.
++            for (uint32_t orderedWord = 0;
++                 orderedWord < orderedWordCount &&
++                     selected < extraCount;
++                 ++orderedWord) {
++                uint32_t wordIndex = 0;
++                uint32_t segmentBegin = 0;
++                uint32_t segmentEnd = scanBegin;
++                if (orderedWord < firstWordCount) {
++                    wordIndex = firstWord + orderedWord;
++                    segmentBegin = scanBegin;
++                    segmentEnd = budget;
++                } else {
++                    wordIndex = orderedWord - firstWordCount;
++                }
++
++                const uint32_t wordBase =
++                    wordIndex * BITMAP_WORD_BITS;
++                uint32_t validMask = 0xFFFFFFFFU;
++                if (segmentBegin > wordBase) {
++                    validMask &= 0xFFFFFFFFU
++                        << (segmentBegin - wordBase);
++                }
++                if (segmentEnd < wordBase + BITMAP_WORD_BITS) {
++                    const uint32_t validBits = segmentEnd - wordBase;
++                    validMask &= (1U << validBits) - 1U;
++                }
++
++                uint32_t available =
++                    ~protectedSlots.GetValue(wordIndex) & validMask;
++                while (available != 0U && selected < extraCount) {
++                    const uint32_t bit = FindFirstSetBit(available);
++                    const uint32_t slot = wordBase + bit;
++                    resolvedSlots.SetValue(SPARSE_COUNT + selected, slot);
++                    lastSelected = slot;
++                    ++selected;
++                    available &= ~(1U << bit);
++                }
++            }
++        } else {
++            LocalTensor<int32_t> scanOffsets =
++                scanScratch[SLOT_SELECT_SCAN_PREFIX_OFFSET];
++            Simt::VF_CALL<CountAvailableBitmapWordsSimt>(
++                Simt::Dim3{SIMT_THREADS, 1, 1},
++                (__ubuf__ const uint32_t *)protectedSlots.GetPhyAddr(),
++                (__ubuf__ int32_t *)scanScratch.GetPhyAddr(),
++                budget, scanBegin, firstWordCount, secondWordCount);
++            PipeBarrier<PIPE_ALL>();
++
++            for (uint32_t orderedWord = 0;
++                 orderedWord < orderedWordCount;
++                 ++orderedWord) {
++                const int32_t countValue =
++                    scanScratch.GetValue(orderedWord);
++                scanOffsets.SetValue(
++                    orderedWord, static_cast<int32_t>(selected));
++                if (selected >= extraCount || countValue <= 0) {
++                    continue;
++                }
++                const uint32_t count =
++                    static_cast<uint32_t>(countValue);
++                const uint32_t remaining = extraCount - selected;
++                selected += count < remaining ? count : remaining;
++            }
++            if (selected == extraCount) {
++                PipeBarrier<PIPE_ALL>();
++                Simt::VF_CALL<WriteAvailableBitmapSlotsSimt>(
++                    Simt::Dim3{SIMT_THREADS, 1, 1},
++                    (__ubuf__ const uint32_t *)protectedSlots.GetPhyAddr(),
++                    (__ubuf__ const int32_t *)scanScratch.GetPhyAddr(),
++                    (__ubuf__ const int32_t *)
++                        scanOffsets.GetPhyAddr(),
++                    (__ubuf__ int32_t *)resolvedSlots.GetPhyAddr(),
++                    budget, scanBegin, firstWordCount,
++                    secondWordCount, extraCount);
++                PipeBarrier<PIPE_ALL>();
++            }
++        }
++        if (selected != extraCount) {
++            ProfileAdd(timing.slotSelect, start);
++            return ERROR_INSUFFICIENT_EVICTION_SLOTS;
++        }
++
++        const uint32_t lastSelected = static_cast<uint32_t>(
++            resolvedSlots.GetValue(SPARSE_COUNT + extraCount - 1U));
++        proposedCursor = static_cast<int32_t>(
++            lastSelected + 1U == budget ? 0U : lastSelected + 1U);
++        StoreWorkspaceVector(
++            ResolvedSlotBase(row), resolvedSlots, uniqueCount);
++        ProfileAdd(timing.slotSelect, start);
++        return STATUS_OK;
++    }
++
++    __aicore__ inline int32_t ValidatePreparedDestinations(
++        uint32_t row, uint32_t uniqueCount, bool useResolvedSlots,
++        uint32_t budget)
++    {
++        if (uniqueCount == 0) {
++            return STATUS_OK;
++        }
++        if (uniqueCount > MTP_MISS_CAPACITY ||
++            budget > tiling_->residentCapacity) {
++            return ERROR_DESTINATION_SLOT;
++        }
++        LocalTensor<int32_t> slots = uniqueSourcesBuf_.Get<int32_t>();
++        if (useResolvedSlots) {
++            LoadWorkspaceVector(ResolvedSlotBase(row), slots, uniqueCount);
++        } else {
++            if (uniqueCount > SPARSE_COUNT) {
++                return ERROR_DESTINATION_SLOT;
++            }
++            LoadInputMissSlotsVector(row, slots);
++        }
++        const uint32_t residentBlockCount =
++            (budget + BLOCK_MASK) >> BLOCK_SHIFT;
++        const uint64_t tableBase =
++            static_cast<uint64_t>(row) * tiling_->residentBlockCapacity;
++        LocalTensor<int32_t> physicalBlocks = topkBuf_.Get<int32_t>();
++        const DataCopyExtParams copy{
++            1,
++            static_cast<uint32_t>(residentBlockCount * sizeof(int32_t)),
++            0, 0, 0};
++        const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            physicalBlocks, residentBlockTableGm_[tableBase], copy, pad);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        control.SetValue(SLOT_SELECT_STATUS, 0);
++        PipeBarrier<PIPE_ALL>();
++        Simt::VF_CALL<ValidatePreparedDestinationsSimt>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__ubuf__ const int32_t *)slots.GetPhyAddr(),
++            (__ubuf__ const int32_t *)physicalBlocks.GetPhyAddr(),
++            (__ubuf__ int32_t *)
++                control[SLOT_SELECT_STATUS].GetPhyAddr(),
++            uniqueCount, budget, tiling_->residentBlockCapacity);
++        PipeBarrier<PIPE_ALL>();
++        const int32_t validationFlags =
++            control.GetValue(SLOT_SELECT_STATUS);
++        if ((validationFlags & VALIDATION_DESTINATION_SLOT) != 0) {
++            return ERROR_DESTINATION_SLOT;
++        }
++        if ((validationFlags & VALIDATION_RESIDENT_BLOCK) != 0) {
++            return ERROR_RESIDENT_BLOCK;
++        }
++        return STATUS_OK;
++    }
++
++    __aicore__ inline void StoreRowControl(
++        uint32_t row, int32_t status, uint32_t uniqueCount,
++        uint32_t queryBegin, uint32_t queryCount,
++        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST],
++        bool usesResolvedSlots, int32_t proposedCursor)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        Duplicate(control, static_cast<int32_t>(0), REQUEST_CONTROL_WORDS);
++        PipeBarrier<PIPE_V>();
++        control.SetValue(CONTROL_STATUS, status);
++        control.SetValue(
++            CONTROL_UNIQUE_MISS_COUNT, static_cast<int32_t>(uniqueCount));
++        control.SetValue(
++            CONTROL_QUERY_BEGIN, static_cast<int32_t>(queryBegin));
++        control.SetValue(
++            CONTROL_QUERY_COUNT, static_cast<int32_t>(queryCount));
++        uint32_t rawMissCount = 0;
++        for (uint32_t localQuery = 0;
++             localQuery < MAX_QUERIES_PER_REQUEST; ++localQuery) {
++            control.SetValue(
++                CONTROL_QUERY_MISS_BEGIN + localQuery,
++                static_cast<int32_t>(queryMissCounts[localQuery]));
++            rawMissCount += queryMissCounts[localQuery];
++        }
++        control.SetValue(
++            CONTROL_RAW_MISS_COUNT, static_cast<int32_t>(rawMissCount));
++        control.SetValue(
++            CONTROL_USES_RESOLVED_SLOTS, usesResolvedSlots ? 1 : 0);
++        control.SetValue(
++            CONTROL_PROPOSED_EVICTION_CURSOR, proposedCursor);
++        control.SetValue(
++            CONTROL_EXTRA_SLOT_COUNT,
++            usesResolvedSlots
++                ? static_cast<int32_t>(uniqueCount - SPARSE_COUNT)
++                : 0);
++        StoreScalarControl(
++            RowControlBase(row), control, REQUEST_CONTROL_WORDS);
++    }
++
++    __aicore__ inline void PrepareResidentRow(
++        uint32_t row, uint32_t queryBegin, uint32_t queryCount)
++    {
++        LocalTensor<int32_t> topk = outputSlotsBuf_.Get<int32_t>();
++        const DataCopyExtParams copy{
++            1, SPARSE_COUNT * sizeof(int32_t), 0, 0, 0};
++        for (uint32_t query = queryBegin; query < queryBegin + queryCount; ++query) {
++            LoadTopk(query, topk);
++            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
++            DataCopyPad<int32_t, PaddingMode::Normal>(
++                destinationSlotsGm_[QueryBase(query)], topk, copy);
++            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
++            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
++        }
++        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {0, 0, 0, 0};
++        StoreRowControl(row, STATUS_OK, 0, queryBegin, queryCount,
++                        queryMissCounts, false, -1);
++    }
++
++    __aicore__ inline void PrepareMtpGraphPaddingRow(
++        uint32_t row, uint32_t queryBegin, uint32_t queryCount)
++    {
++        // The captured MTP SFA node still consumes every fixed graph query.
++        // Mark padding queries as invalid slots, but keep row status OK and
++        // zero misses so subsequent map phases and descriptor generation are
++        // true no-ops. The reserved pool row is never dereferenced here.
++        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST] = {
++            0, 0, 0, 0};
++        StoreInvalidQueryRows(queryBegin, queryCount);
++        StoreRowControl(
++            row, STATUS_OK, 0, queryBegin, queryCount,
++            queryMissCounts, false, -1);
++    }
++
++    __aicore__ inline void LaunchClearVictims(
++        uint32_t row, uint32_t lane, uint32_t uniqueCount,
++        bool useResolvedSlots, int32_t candidateLen, int32_t poolRow,
++        event_t &clearDone)
++    {
++        const uint64_t missBase =
++            static_cast<uint64_t>(row) * SPARSE_COUNT;
++        const uint64_t resolvedBase = ResolvedSlotBase(row);
++        const uint64_t tokenBase =
++            static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
++        const uint64_t slotBase =
++            static_cast<uint64_t>(poolRow) * tiling_->residentCapacity;
++        const uint32_t candidateCount =
++            static_cast<uint32_t>(candidateLen);
++        const uint32_t forwardShardCount =
++            (candidateCount + MAP_SHARD_WORDS - 1) / MAP_SHARD_WORDS;
++        const uint32_t forwardShardBegin =
++            lane * forwardShardCount / tiling_->coresPerRequest;
++        const uint32_t forwardShardEnd =
++            (lane + 1) * forwardShardCount / tiling_->coresPerRequest;
++        const uint32_t forwardBegin =
++            forwardShardBegin * MAP_SHARD_WORDS;
++        uint32_t forwardEnd = forwardShardEnd * MAP_SHARD_WORDS;
++        if (forwardEnd > candidateCount) {
++            forwardEnd = candidateCount;
++        }
++        Simt::VF_CALL<ClearVictimsSimt<Slot>>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__gm__ int32_t *)missSlotsGm_[missBase].GetPhyAddr(),
++            (__gm__ int32_t *)workspaceGm_[resolvedBase].GetPhyAddr(),
++            (__gm__ Slot *)
++                tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
++            (__gm__ int32_t *)
++                slotToTokenPoolGm_[slotBase].GetPhyAddr(),
++            uniqueCount, useResolvedSlots, tiling_->residentCapacity,
++            forwardBegin, forwardEnd);
++        PipeBarrier<PIPE_V>();
++        clearDone = static_cast<event_t>(
++            GetTPipePtr()->FetchEventID(HardEvent::V_S));
++        SetFlag<HardEvent::V_S>(clearDone);
++    }
++
++    __aicore__ inline void LaunchInstallMaps(
++        uint32_t row, uint32_t lane, uint32_t uniqueCount,
++        bool useResolvedSlots, uint32_t budget, uint32_t candidateLen,
++        int32_t poolRow, event_t &installDone)
++    {
++        const uint64_t missBase =
++            static_cast<uint64_t>(row) * SPARSE_COUNT;
++        const uint64_t resolvedBase = ResolvedSlotBase(row);
++        const uint64_t tokenBase =
++            static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
++        const uint64_t slotBase =
++            static_cast<uint64_t>(poolRow) * tiling_->residentCapacity;
++        const uint64_t sourceBase = UniqueSourceBase(row);
++        const uint32_t forwardShardCount =
++            (candidateLen + MAP_SHARD_WORDS - 1) / MAP_SHARD_WORDS;
++        const uint32_t forwardShardBegin =
++            lane * forwardShardCount / tiling_->coresPerRequest;
++        const uint32_t forwardShardEnd =
++            (lane + 1) * forwardShardCount / tiling_->coresPerRequest;
++        const uint32_t forwardBegin = forwardShardBegin * MAP_SHARD_WORDS;
++        uint32_t forwardEnd = forwardShardEnd * MAP_SHARD_WORDS;
++        if (forwardEnd > candidateLen) {
++            forwardEnd = candidateLen;
++        }
++
++        const uint32_t reverseShardCount =
++            (budget + MAP_SHARD_WORDS - 1) / MAP_SHARD_WORDS;
++        const uint32_t reverseShardBegin =
++            lane * reverseShardCount / tiling_->coresPerRequest;
++        const uint32_t reverseShardEnd =
++            (lane + 1) * reverseShardCount / tiling_->coresPerRequest;
++        const uint32_t reverseBegin = reverseShardBegin * MAP_SHARD_WORDS;
++        uint32_t reverseEnd = reverseShardEnd * MAP_SHARD_WORDS;
++        if (reverseEnd > budget) {
++            reverseEnd = budget;
++        }
++
++        Simt::VF_CALL<InstallMapsSimt<Slot>>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__gm__ int32_t *)workspaceGm_[sourceBase].GetPhyAddr(),
++            (__gm__ int32_t *)missSlotsGm_[missBase].GetPhyAddr(),
++            (__gm__ int32_t *)workspaceGm_[resolvedBase].GetPhyAddr(),
++            (__gm__ Slot *)
++                tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
++            (__gm__ int32_t *)
++                slotToTokenPoolGm_[slotBase].GetPhyAddr(),
++            uniqueCount, useResolvedSlots, tiling_->residentCapacity,
++            forwardBegin, forwardEnd,
++            reverseBegin, reverseEnd);
++        PipeBarrier<PIPE_V>();
++        installDone = static_cast<event_t>(
++            GetTPipePtr()->FetchEventID(HardEvent::V_S));
++        SetFlag<HardEvent::V_S>(installDone);
++    }
++
++    __aicore__ inline void RefillMissPrefixes(
++        uint32_t row, uint32_t queryBegin, uint32_t queryCount,
++        uint32_t lane, int32_t poolRow,
++        LocalTensor<int32_t> queryMissCounts, RequestTiming &timing)
++    {
++        const uint64_t start = ProfileStart();
++        const uint64_t tokenBase =
++            static_cast<uint64_t>(poolRow) * tiling_->sourceCapacity;
++        Simt::VF_CALL<RefillMissPrefixesSimt<Slot>>(
++            Simt::Dim3{SIMT_THREADS, 1, 1},
++            (__gm__ int32_t *)workspaceGm_[
++                CompactedTokenBase(row, 0)].GetPhyAddr(),
++            (__gm__ Slot *)
++                tokenToSlotPoolGm_[tokenBase].GetPhyAddr(),
++            (__gm__ int32_t *)destinationSlotsGm_[
++                QueryBase(queryBegin)].GetPhyAddr(),
++            (__ubuf__ int32_t *)queryMissCounts.GetPhyAddr(),
++            queryCount, lane, tiling_->coresPerRequest);
++        PipeBarrier<PIPE_V>();
++        const event_t refillDone = static_cast<event_t>(
++            GetTPipePtr()->FetchEventID(HardEvent::V_S));
++        SetFlag<HardEvent::V_S>(refillDone);
++        WaitFlag<HardEvent::V_S>(refillDone);
++        ProfileAdd(timing.refill, start);
++    }
++
++    __aicore__ inline void PrepareRequestAfterClassification(
++        uint32_t row, int32_t status, uint32_t queryBegin,
++        uint32_t queryCount,
++        const uint32_t queryMissCounts[MAX_QUERIES_PER_REQUEST],
++        int32_t candidateLen, uint32_t budget,
++        int32_t poolRow, RequestTiming &timing)
++    {
++        uint32_t uniqueCount = 0;
++        bool usesResolvedSlots = false;
++        bool dedupInitialized = false;
++        int32_t proposedCursor = -1;
++        LocalTensor<int32_t> compactedTokens =
++            outputTokensBuf_.Get<int32_t>();
++        if (status == STATUS_OK) {
++            const uint32_t length = static_cast<uint32_t>(candidateLen);
++            for (uint32_t tileBegin = 0; tileBegin < length; tileBegin += SOURCE_TILE_TOKENS) {
++                const uint32_t remaining = length - tileBegin;
++                const uint32_t tileLength = remaining < SOURCE_TILE_TOKENS ? remaining : SOURCE_TILE_TOKENS;
++                bool tileInitialized = false;
++                for (uint32_t localQuery = 0;
++                     localQuery < queryCount; ++localQuery) {
++                    const uint32_t missCount = queryMissCounts[localQuery];
++                    if (missCount > SPARSE_COUNT) {
++                        status = ERROR_COUNT_ACCOUNTING;
++                        break;
++                    }
++                    if (missCount > 0) {
++                        if (!tileInitialized) {
++                            InitializeDedupTile(tileLength, tileBegin == 0, timing);
++                            tileInitialized = true;
++                            dedupInitialized = true;
++                        }
++                        // The owning lane already published the compacted miss
++                        // prefix to GM. Only the miss prefix feeds dedup.
++                        LoadWorkspaceVector(
++                            CompactedTokenBase(row, localQuery),
++                            compactedTokens, missCount);
++                        DeduplicateCompactedQuery(
++                            compactedTokens, missCount, candidateLen, tileBegin, timing);
++                    }
++                }
++                if (!tileInitialized || status != STATUS_OK) {
++                    break;
++                }
++            }
++        }
++        if (status == STATUS_OK && dedupInitialized) {
++            status = FinishDedup(row, uniqueCount, timing);
++        }
++        if (status == STATUS_OK && uniqueCount > SPARSE_COUNT) {
++            status = ResolveExtendedMissSlots(
++                row, queryBegin, queryCount, queryMissCounts,
++                uniqueCount, budget, poolRow, proposedCursor, timing);
++            usesResolvedSlots = status == STATUS_OK;
++        }
++        if (status == STATUS_OK) {
++            status = ValidatePreparedDestinations(
++                row, uniqueCount, usesResolvedSlots, budget);
++        }
++
++        if (status != STATUS_OK) {
++            StoreInvalidQueryRows(queryBegin, queryCount);
++        }
++        StoreRowControl(
++            row, status, uniqueCount, queryBegin, queryCount,
++            queryMissCounts, usesResolvedSlots, proposedCursor);
++    }
++
++    __aicore__ inline bool LaunchClearPreparedRequest(
++        uint32_t row, uint32_t lane, event_t &clearDone)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        LoadRowControl(row, control);
++        const int32_t status = control.GetValue(CONTROL_STATUS);
++        const int32_t uniqueCount = control.GetValue(
++            CONTROL_UNIQUE_MISS_COUNT);
++        if (status != STATUS_OK || uniqueCount <= 0 ||
++            uniqueCount > static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++            return false;
++        }
++        const bool useResolvedSlots = control.GetValue(
++            CONTROL_USES_RESOLVED_SLOTS) != 0;
++        LaunchClearVictims(
++            row, lane, static_cast<uint32_t>(uniqueCount),
++            useResolvedSlots, candidateLensGm_.GetValue(row),
++            reqPoolEntriesGm_.GetValue(row), clearDone);
++        return true;
++    }
++
++    __aicore__ inline bool LaunchInstallPreparedRequest(
++        uint32_t row, uint32_t lane, event_t &installDone)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        LoadRowControl(row, control);
++        const int32_t status = control.GetValue(CONTROL_STATUS);
++        const int32_t uniqueCountValue = control.GetValue(
++            CONTROL_UNIQUE_MISS_COUNT);
++        if (status != STATUS_OK || uniqueCountValue <= 0 ||
++            uniqueCountValue > static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++            return false;
++        }
++        const uint32_t uniqueCount = static_cast<uint32_t>(uniqueCountValue);
++        const bool useResolvedSlots = control.GetValue(
++            CONTROL_USES_RESOLVED_SLOTS) != 0;
++        const int32_t poolRow = reqPoolEntriesGm_.GetValue(row);
++        LaunchInstallMaps(
++            row, lane, uniqueCount, useResolvedSlots,
++            static_cast<uint32_t>(cacheTokensGm_.GetValue(row)),
++            static_cast<uint32_t>(candidateLensGm_.GetValue(row)),
++            poolRow, installDone);
++        return true;
++    }
++
++    __aicore__ inline void RefillPreparedRequest(
++        uint32_t row, uint32_t lane, RequestTiming &timing)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        LoadRowControl(row, control);
++        const int32_t status = control.GetValue(CONTROL_STATUS);
++        const int32_t uniqueCountValue = control.GetValue(
++            CONTROL_UNIQUE_MISS_COUNT);
++        if (status != STATUS_OK || uniqueCountValue <= 0 ||
++            uniqueCountValue > static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++            return;
++        }
++        const uint32_t queryBegin = static_cast<uint32_t>(
++            control.GetValue(CONTROL_QUERY_BEGIN));
++        const uint32_t queryCount = static_cast<uint32_t>(
++            control.GetValue(CONTROL_QUERY_COUNT));
++        const int32_t poolRow = reqPoolEntriesGm_.GetValue(row);
++        RefillMissPrefixes(
++            row, queryBegin, queryCount, lane, poolRow,
++            control[CONTROL_QUERY_MISS_BEGIN], timing);
++    }
++
++    __aicore__ inline int32_t CalculateResidentLength(uint32_t row) const
++    {
++        const int32_t cacheTokens = cacheTokensGm_.GetValue(row);
++        const int32_t candidateLen = candidateLensGm_.GetValue(row);
++        const int32_t logicalLen = logicalSeqLengthsGm_.GetValue(row);
++        if (cacheTokens >= static_cast<int32_t>(SPARSE_COUNT) &&
++            candidateLen >= static_cast<int32_t>(SPARSE_COUNT) &&
++            logicalLen >= candidateLen) {
++            return cacheTokens + logicalLen - candidateLen;
++        }
++        if (cacheTokens == 0 && logicalLen >= 0) {
++            return logicalLen;
++        }
++        return 0;
++    }
++
++    __aicore__ inline void LoadRowControl(
++        uint32_t row, LocalTensor<int32_t> control)
++    {
++        LoadWorkspaceScalar(
++            RowControlBase(row), control, REQUEST_CONTROL_WORDS);
++    }
++
++    __aicore__ inline void WriteBatchOutputs(bool layoutInvalid)
++    {
++        LocalTensor<int32_t> counts = outputTokensBuf_.Get<int32_t>();
++        LocalTensor<int32_t> resident = topkBuf_.Get<int32_t>();
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        uint32_t totalMissCount = 0;
++        for (uint32_t offset = 0; offset < tiling_->batchSize;
++             offset += SPARSE_COUNT) {
++            uint32_t count = tiling_->batchSize - offset;
++            if (count > SPARSE_COUNT) {
++                count = SPARSE_COUNT;
++            }
++            for (uint32_t index = 0; index < count; ++index) {
++                int32_t status = ERROR_QUERY_LAYOUT;
++                int32_t uniqueCount = 0;
++                if (!layoutInvalid) {
++                    LoadRowControl(offset + index, control);
++                    status = control.GetValue(CONTROL_STATUS);
++                    uniqueCount = control.GetValue(
++                        CONTROL_UNIQUE_MISS_COUNT);
++                }
++                if (status == STATUS_OK && uniqueCount > 0 &&
++                    uniqueCount <= static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++                    totalMissCount += static_cast<uint32_t>(uniqueCount);
++                }
++                if (status == STATUS_OK &&
++                    control.GetValue(CONTROL_USES_RESOLVED_SLOTS) != 0) {
++                    const int32_t poolRow = reqPoolEntriesGm_.GetValue(
++                        offset + index);
++                    const int32_t proposedCursor = control.GetValue(
++                        CONTROL_PROPOSED_EVICTION_CURSOR);
++                    if (poolRow >= 0 && proposedCursor >= 0) {
++                        evictionCursorsGm_.SetValue(poolRow, proposedCursor);
++                    }
++                }
++                counts.SetValue(
++                    index, status == STATUS_OK ? uniqueCount : -1);
++                resident.SetValue(
++                    index, status == STATUS_OK
++                        ? CalculateResidentLength(offset + index)
++                        : 0);
++            }
++            SetFlag<HardEvent::S_MTE3>(EVENT_ID5);
++            WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
++            const DataCopyExtParams copy{
++                1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
++            DataCopyPad<int32_t, PaddingMode::Normal>(
++                missCountsGm_[offset], counts, copy);
++            DataCopyPad<int32_t, PaddingMode::Normal>(
++                residentSeqLengthsGm_[offset], resident, copy);
++            SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
++            WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
++        }
++        counts.SetValue(0, static_cast<int32_t>(totalMissCount));
++        SetFlag<HardEvent::S_MTE3>(EVENT_ID5);
++        WaitFlag<HardEvent::S_MTE3>(EVENT_ID5);
++        const DataCopyExtParams totalCopy{
++            1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
++        DataCopyPad<int32_t, PaddingMode::Normal>(
++            missCountsGm_[tiling_->batchSize], counts, totalCopy);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID5);
++        WaitFlag<HardEvent::MTE3_S>(EVENT_ID5);
++    }
++
++    __aicore__ inline void BuildCompactPrefixRange(
++        uint32_t beginRow, uint32_t endRow,
++        LocalTensor<int32_t> prefixes,
++        LocalTensor<int32_t> prefixControl,
++        uint32_t &totalMissCount)
++    {
++        for (uint32_t row = beginRow; row < endRow; ++row) {
++            LoadRowControl(row, prefixControl);
++            const int32_t status = prefixControl.GetValue(CONTROL_STATUS);
++            const int32_t count = prefixControl.GetValue(
++                CONTROL_UNIQUE_MISS_COUNT);
++            if (status == STATUS_OK && count > 0 &&
++                count <= static_cast<int32_t>(MTP_MISS_CAPACITY)) {
++                totalMissCount += static_cast<uint32_t>(count);
++            }
++            prefixes.SetValue(
++                row + 1, static_cast<int32_t>(totalMissCount));
++        }
++    }
++
++    __aicore__ inline bool LaunchCompactDescriptorTask(
++        LocalTensor<int32_t> prefixes, uint32_t total,
++        event_t &descriptorDone)
++    {
++        if (total == 0) {
++            return false;
++        }
++        const uint32_t totalLines =
++            (total + GM_CACHE_LINE_WORDS - 1) / GM_CACHE_LINE_WORDS;
++        const uint32_t lineBegin = static_cast<uint32_t>(
++            static_cast<uint64_t>(totalLines) * coreIdx_ /
++            tiling_->usedCoreNum);
++        const uint32_t lineEnd = static_cast<uint32_t>(
++            static_cast<uint64_t>(totalLines) * (coreIdx_ + 1) /
++            tiling_->usedCoreNum);
++        if (lineBegin >= lineEnd) {
++            return false;
++        }
++        const uint32_t taskBegin = lineBegin * GM_CACHE_LINE_WORDS;
++        uint32_t taskEnd = lineEnd * GM_CACHE_LINE_WORDS;
++        if (taskEnd > total) {
++            taskEnd = total;
++        }
++        Simt::VF_CALL<GenerateCompactDescriptorsSimt>(
++            Simt::Dim3{DESCRIPTOR_SIMT_THREADS, 1, 1},
++            (__gm__ const int32_t *)workspaceGm_[0].GetPhyAddr(),
++            (__gm__ const int32_t *)missSlotsGm_[0].GetPhyAddr(),
++            (__gm__ const int32_t *)
++                residentBlockTableGm_[0].GetPhyAddr(),
++            (__gm__ const int32_t *)reqPoolEntriesGm_[0].GetPhyAddr(),
++            (__ubuf__ int32_t *)prefixes.GetPhyAddr(),
++            (__gm__ int32_t *)indicesGm_[taskBegin].GetPhyAddr(),
++            (__gm__ int32_t *)offsetsGm_[taskBegin].GetPhyAddr(),
++            (__gm__ int32_t *)outputIndicesGm_[taskBegin].GetPhyAddr(),
++            taskBegin, taskEnd - taskBegin, tiling_->batchSize,
++            tiling_->residentCapacity, tiling_->residentBlockCapacity,
++            tiling_->numLayers,
++            tiling_->layerId, tiling_->qcap);
++        PipeBarrier<PIPE_V>();
++        descriptorDone = static_cast<event_t>(
++            GetTPipePtr()->FetchEventID(HardEvent::V_S));
++        SetFlag<HardEvent::V_S>(descriptorDone);
++        return true;
++    }
++
++    __aicore__ inline uint64_t ProfileBase(uint32_t row) const
++    {
++        return (static_cast<uint64_t>(row) *
++                A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_LANES) *
++            A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS;
++    }
++
++    __aicore__ inline void InitializeSequentialProfile(
++        uint32_t row, uint64_t totalStart)
++    {
++        const uint64_t base = ProfileBase(row);
++        for (uint32_t field = 0;
++             field < A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS;
++             ++field) {
++            profilingGm_.SetValue(base + field, 0);
++        }
++        // Keep the timestamp in a reserved field until all phase passes have
++        // completed. FinalizeSequentialProfile converts it into PROFILE_TOTAL.
++        profilingGm_.SetValue(
++            base + PROFILE_SEQUENTIAL_START,
++            static_cast<int64_t>(totalStart));
++    }
++
++    __aicore__ inline void StoreSequentialStageTiming(
++        uint32_t row, uint32_t field, uint64_t value)
++    {
++        profilingGm_.SetValue(
++            ProfileBase(row) + field, static_cast<int64_t>(value));
++    }
++
++    __aicore__ inline void StoreSequentialPreparationTiming(
++        uint32_t row, const RequestTiming &timing)
++    {
++        const uint64_t base = ProfileBase(row);
++        profilingGm_.SetValue(
++            base + PROFILE_MEMBERSHIP,
++            static_cast<int64_t>(timing.membership));
++        profilingGm_.SetValue(
++            base + PROFILE_CLASSIFY,
++            static_cast<int64_t>(timing.classify));
++        profilingGm_.SetValue(
++            base + PROFILE_COMPACT,
++            static_cast<int64_t>(timing.compact));
++        profilingGm_.SetValue(
++            base + PROFILE_DEDUP,
++            static_cast<int64_t>(timing.dedup));
++        profilingGm_.SetValue(
++            base + PROFILE_SLOT_SELECT,
++            static_cast<int64_t>(timing.slotSelect));
++    }
++
++    __aicore__ inline void FinalizeSequentialProfile(
++        uint32_t row, uint64_t descriptor,
++        uint64_t prefixClear, uint64_t prefixInstall)
++    {
++        const uint64_t base = ProfileBase(row);
++        const uint64_t totalStart = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_SEQUENTIAL_START));
++        RequestTiming timing;
++        timing.membership = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_MEMBERSHIP));
++        timing.classify = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_CLASSIFY));
++        timing.compact = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_COMPACT));
++        timing.dedup = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_DEDUP));
++        timing.slotSelect = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_SLOT_SELECT));
++        timing.clear = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_CLEAR));
++        timing.install = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_INSTALL));
++        timing.refill = static_cast<uint64_t>(
++            profilingGm_.GetValue(base + PROFILE_REFILL));
++        timing.descriptor = descriptor;
++        timing.prefixClear = prefixClear;
++        timing.prefixInstall = prefixInstall;
++        timing.prefixTotal = prefixClear + prefixInstall;
++        WriteProfile(row, 0, ReadCycle() - totalStart, timing);
++    }
++
++    __aicore__ inline void WriteProfile(
++        uint32_t row, uint32_t lane, uint64_t total,
++        const RequestTiming &timing)
++    {
++        LocalTensor<int32_t> control = controlBuf_.Get<int32_t>();
++        LoadRowControl(row, control);
++        const uint64_t base =
++            (static_cast<uint64_t>(row) *
++                 A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_LANES + lane) *
++            A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS;
++        for (uint32_t field = 0;
++             field < A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS;
++             ++field) {
++            profilingGm_.SetValue(base + field, 0);
++        }
++        profilingGm_.SetValue(base + PROFILE_TOTAL,
++                              static_cast<int64_t>(total));
++        profilingGm_.SetValue(base + PROFILE_MEMBERSHIP,
++                              static_cast<int64_t>(timing.membership));
++        profilingGm_.SetValue(base + PROFILE_CLASSIFY,
++                              static_cast<int64_t>(timing.classify));
++        profilingGm_.SetValue(base + PROFILE_COMPACT,
++                              static_cast<int64_t>(timing.compact));
++        profilingGm_.SetValue(base + PROFILE_DEDUP,
++                              static_cast<int64_t>(timing.dedup));
++        profilingGm_.SetValue(base + PROFILE_CLEAR,
++                              static_cast<int64_t>(timing.clear));
++        profilingGm_.SetValue(base + PROFILE_INSTALL,
++                              static_cast<int64_t>(timing.install));
++        profilingGm_.SetValue(base + PROFILE_REFILL,
++                              static_cast<int64_t>(timing.refill));
++        profilingGm_.SetValue(base + PROFILE_DESCRIPTOR,
++                              static_cast<int64_t>(timing.descriptor));
++        profilingGm_.SetValue(base + PROFILE_STATUS,
++                              control.GetValue(CONTROL_STATUS));
++        profilingGm_.SetValue(
++            base + PROFILE_UNIQUE_MISS_COUNT,
++            control.GetValue(CONTROL_UNIQUE_MISS_COUNT));
++        profilingGm_.SetValue(base + PROFILE_RAW_MISS_COUNT,
++                              control.GetValue(CONTROL_RAW_MISS_COUNT));
++        profilingGm_.SetValue(base + PROFILE_QUERY_BEGIN,
++                              control.GetValue(CONTROL_QUERY_BEGIN));
++        profilingGm_.SetValue(base + PROFILE_QUERY_COUNT,
++                              control.GetValue(CONTROL_QUERY_COUNT));
++        for (uint32_t query = 0; query < MAX_QUERIES_PER_REQUEST; ++query) {
++            profilingGm_.SetValue(
++                base + PROFILE_QUERY0_MISS_COUNT + query,
++                control.GetValue(CONTROL_QUERY_MISS_BEGIN + query));
++        }
++        profilingGm_.SetValue(base + PROFILE_SLOT_SELECT,
++                              static_cast<int64_t>(timing.slotSelect));
++        profilingGm_.SetValue(base + PROFILE_PREFIX_CLEAR,
++                              static_cast<int64_t>(timing.prefixClear));
++        profilingGm_.SetValue(base + PROFILE_PREFIX_INSTALL,
++                              static_cast<int64_t>(timing.prefixInstall));
++        profilingGm_.SetValue(base + PROFILE_PREFIX_TOTAL,
++                              static_cast<int64_t>(timing.prefixTotal));
++    }
++
++private:
++    TPipe *pipe_;
++    const A5LiduFusedBatchGetPrepareMtpTilingData *tiling_;
++    uint32_t coreIdx_ = 0;
++    GlobalTensor<int32_t> topkIndicesGm_;
++    GlobalTensor<int32_t> actualSeqLengthsQueryGm_;
++    GlobalTensor<int32_t> reqPoolEntriesGm_;
++    GlobalTensor<Slot> tokenToSlotPoolGm_;
++    GlobalTensor<int32_t> slotToTokenPoolGm_;
++    GlobalTensor<int32_t> evictionCursorsGm_;
++    GlobalTensor<int32_t> cacheTokensGm_;
++    GlobalTensor<int32_t> candidateLensGm_;
++    GlobalTensor<int32_t> missSlotsGm_;
++    GlobalTensor<int32_t> missSlotBitmapGm_;
++    GlobalTensor<int32_t> residentBlockTableGm_;
++    GlobalTensor<int32_t> logicalSeqLengthsGm_;
++    GlobalTensor<int32_t> profileEnabledGm_;
++    GlobalTensor<int32_t> destinationSlotsGm_;
++    GlobalTensor<int32_t> missCountsGm_;
++    GlobalTensor<int32_t> indicesGm_;
++    GlobalTensor<int32_t> offsetsGm_;
++    GlobalTensor<int32_t> outputIndicesGm_;
++    GlobalTensor<int32_t> residentSeqLengthsGm_;
++    GlobalTensor<int64_t> profilingGm_;
++    GlobalTensor<int32_t> workspaceGm_;
++    TBuf<TPosition::VECCALC> missMembershipBuf_;
++    TBuf<TPosition::VECCALC> sourceMembershipBuf_;
++    TBuf<TPosition::VECCALC> uniqueSourcesBuf_;
++    TBuf<TPosition::VECCALC> topkBuf_;
++    TBuf<TPosition::VECCALC> classificationBuf_;
++    TBuf<TPosition::VECCALC> outputTokensBuf_;
++    TBuf<TPosition::VECCALC> outputSlotsBuf_;
++    TBuf<TPosition::VECCALC> controlBuf_;
++    TBuf<TPosition::VECCALC> prefixControlBuf_;
++    bool profileEnabled_ = false;
++    bool graphDummy_ = false;
++};
++}  // namespace
++
++extern "C" __global__ __aicore__ void a5_lidu_fused_batch_get_prepare_mtp(
++    GM_ADDR topkIndices,
++    GM_ADDR actualSeqLengthsQuery,
++    GM_ADDR reqPoolEntries,
++    GM_ADDR tokenToSlotPool,
++    GM_ADDR slotToTokenPool,
++    GM_ADDR evictionCursors,
++    GM_ADDR cacheTokens,
++    GM_ADDR candidateLens,
++    GM_ADDR missSlots,
++    GM_ADDR missSlotBitmap,
++    GM_ADDR residentBlockTable,
++    GM_ADDR logicalSeqLengths,
++    GM_ADDR profileEnabled,
++    GM_ADDR destinationSlots,
++    GM_ADDR missCounts,
++    GM_ADDR indices,
++    GM_ADDR offsets,
++    GM_ADDR outputIndices,
++    GM_ADDR residentSeqLengths,
++    GM_ADDR tokenToSlotAlias,
++    GM_ADDR slotToTokenAlias,
++    GM_ADDR evictionCursorsAlias,
++    GM_ADDR profiling,
++    GM_ADDR workspace,
++    GM_ADDR tiling)
++{
++    (void)tokenToSlotAlias;
++    (void)slotToTokenAlias;
++    (void)evictionCursorsAlias;
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++    REGISTER_TILING_DEFAULT(A5LiduFusedBatchGetPrepareMtpTilingData);
++    GET_TILING_DATA(tilingData, tiling);
++    TPipe pipe;
++#ifdef DTYPE_TOKEN_TO_SLOT_POOL
++    using TokenSlot = DTYPE_TOKEN_TO_SLOT_POOL;
++#else
++    using TokenSlot = int32_t;
++#endif
++    A5LiduFusedBatchGetPrepareMtpKernel<TokenSlot> op(&pipe, &tilingData);
++    op.Init(
++        topkIndices, actualSeqLengthsQuery, reqPoolEntries,
++        tokenToSlotPool, slotToTokenPool, evictionCursors, cacheTokens,
++        candidateLens, missSlots, missSlotBitmap, residentBlockTable,
++        logicalSeqLengths, profileEnabled, destinationSlots, missCounts,
++        indices, offsets, outputIndices, residentSeqLengths, profiling,
++        workspace);
++    op.Process();
++}
+diff --git a/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_tiling.h b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_tiling.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8aa8bef0b7116f3f745e2a93b92213c8322005b
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_tiling.h
+@@ -0,0 +1,30 @@
++#ifndef A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_TILING_H
++#define A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_TILING_H
++
++#include <cstdint>
++
++// A 32-int64 lane record occupies 256 bytes, an exact multiple of a 64-byte
++// GM cache line. Concurrent AIV profiling stores therefore never share a
++// cache line.
++constexpr uint32_t A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_LANES = 8;
++constexpr uint32_t A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS = 32;
++static_assert(
++    A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_PROFILE_FIELDS * sizeof(int64_t) % 64 == 0,
++    "each profiling lane must occupy complete GM cache lines");
++
++struct A5LiduFusedBatchGetPrepareMtpTilingData {
++    uint32_t usedCoreNum;
++    uint32_t coresPerRequest;
++    uint32_t batchSize;
++    uint32_t packedQueryCount;
++    uint32_t poolSize;
++    uint32_t sourceCapacity;
++    uint32_t residentCapacity;
++    uint32_t residentBlockCapacity;
++    uint32_t layerId;
++    uint32_t numLayers;
++    uint32_t maxNumReqs;
++    uint32_t qcap;
++};
++
++#endif
+diff --git a/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_vector.h b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_vector.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c40a25deffdaf2d6e5537fdf5cf6f6a530a2d9d9
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/op_kernel/a5_lidu_fused_batch_get_prepare_mtp_vector.h
+@@ -0,0 +1,115 @@
++#ifndef A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_VECTOR_H
++#define A5_LIDU_FUSED_BATCH_GET_PREPARE_MTP_VECTOR_H
++
++#include "kernel_operator.h"
++
++namespace A5LiduFusedBatchGetPrepareMtpVector {
++using namespace AscendC;
++
++constexpr uint32_t VECTOR_WIDTH = 64;
++
++__simd_vf__ void SqueezeMissTokens(
++    __ubuf__ uint32_t *outputTokens,
++    __ubuf__ uint32_t *inputTokens,
++    __ubuf__ uint32_t *inputSlots,
++    uint32_t vectorLoops)
++{
++    MicroAPI::MaskReg all =
++        MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
++    MicroAPI::RegTensor<uint32_t> invalidSlot;
++    MicroAPI::Duplicate(invalidSlot, 0xffffffffU);
++    MicroAPI::ClearSpr<SpecialPurposeReg::AR>();
++    MicroAPI::UnalignRegForStore tokenStore;
++    for (uint32_t loop = 0; loop < vectorLoops; ++loop) {
++        MicroAPI::RegTensor<uint32_t> token;
++        MicroAPI::RegTensor<uint32_t> slot;
++        MicroAPI::RegTensor<uint32_t> compactToken;
++        MicroAPI::MaskReg isMiss;
++        MicroAPI::LoadAlign<uint32_t, MicroAPI::LoadDist::DIST_NORM>(
++            token, inputTokens + loop * VECTOR_WIDTH);
++        MicroAPI::LoadAlign<uint32_t, MicroAPI::LoadDist::DIST_NORM>(
++            slot, inputSlots + loop * VECTOR_WIDTH);
++        MicroAPI::Compare<uint32_t, CMPMODE::EQ>(
++            isMiss, slot, invalidSlot, all);
++        MicroAPI::Squeeze<uint32_t, MicroAPI::GatherMaskMode::STORE_REG>(
++            compactToken, token, isMiss);
++        MicroAPI::StoreUnAlign<uint32_t,
++                                MicroAPI::PostLiteral::POST_MODE_UPDATE>(
++            outputTokens, compactToken, tokenStore);
++    }
++    MicroAPI::StoreUnAlignPost(outputTokens, tokenStore);
++    MicroAPI::LocalMemBar<MicroAPI::MemType::VEC_STORE,
++                          MicroAPI::MemType::VEC_LOAD>();
++}
++
++__simd_vf__ void SqueezeHitTokens(
++    __ubuf__ uint32_t *outputTokens,
++    __ubuf__ uint32_t *inputTokens,
++    __ubuf__ uint32_t *inputSlots,
++    uint32_t vectorLoops)
++{
++    MicroAPI::MaskReg all =
++        MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
++    MicroAPI::RegTensor<uint32_t> invalidSlot;
++    MicroAPI::Duplicate(invalidSlot, 0xffffffffU);
++    MicroAPI::ClearSpr<SpecialPurposeReg::AR>();
++    MicroAPI::UnalignRegForStore tokenStore;
++    for (uint32_t loop = 0; loop < vectorLoops; ++loop) {
++        MicroAPI::RegTensor<uint32_t> token;
++        MicroAPI::RegTensor<uint32_t> slot;
++        MicroAPI::RegTensor<uint32_t> compactToken;
++        MicroAPI::MaskReg isMiss;
++        MicroAPI::MaskReg isHit;
++        MicroAPI::LoadAlign<uint32_t, MicroAPI::LoadDist::DIST_NORM>(
++            token, inputTokens + loop * VECTOR_WIDTH);
++        MicroAPI::LoadAlign<uint32_t, MicroAPI::LoadDist::DIST_NORM>(
++            slot, inputSlots + loop * VECTOR_WIDTH);
++        MicroAPI::Compare<uint32_t, CMPMODE::EQ>(
++            isMiss, slot, invalidSlot, all);
++        MicroAPI::Xor(isHit, isMiss, all, all);
++        MicroAPI::Squeeze<uint32_t, MicroAPI::GatherMaskMode::STORE_REG>(
++            compactToken, token, isHit);
++        MicroAPI::StoreUnAlign<uint32_t,
++                                MicroAPI::PostLiteral::POST_MODE_UPDATE>(
++            outputTokens, compactToken, tokenStore);
++    }
++    MicroAPI::StoreUnAlignPost(outputTokens, tokenStore);
++    MicroAPI::LocalMemBar<MicroAPI::MemType::VEC_STORE,
++                          MicroAPI::MemType::VEC_LOAD>();
++}
++
++__simd_vf__ void SqueezeHitSlots(
++    __ubuf__ uint32_t *outputSlots,
++    __ubuf__ uint32_t *inputSlots,
++    uint32_t vectorLoops)
++{
++    MicroAPI::MaskReg all =
++        MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
++    MicroAPI::RegTensor<uint32_t> invalidSlot;
++    MicroAPI::Duplicate(invalidSlot, 0xffffffffU);
++    MicroAPI::ClearSpr<SpecialPurposeReg::AR>();
++    MicroAPI::UnalignRegForStore slotStore;
++    for (uint32_t loop = 0; loop < vectorLoops; ++loop) {
++        MicroAPI::RegTensor<uint32_t> slot;
++        MicroAPI::RegTensor<uint32_t> compactSlot;
++        MicroAPI::MaskReg isMiss;
++        MicroAPI::MaskReg isHit;
++        MicroAPI::LoadAlign<uint32_t, MicroAPI::LoadDist::DIST_NORM>(
++            slot, inputSlots + loop * VECTOR_WIDTH);
++        MicroAPI::Compare<uint32_t, CMPMODE::EQ>(
++            isMiss, slot, invalidSlot, all);
++        MicroAPI::Xor(isHit, isMiss, all, all);
++        MicroAPI::Squeeze<uint32_t, MicroAPI::GatherMaskMode::STORE_REG>(
++            compactSlot, slot, isHit);
++        MicroAPI::StoreUnAlign<uint32_t,
++                                MicroAPI::PostLiteral::POST_MODE_UPDATE>(
++            outputSlots, compactSlot, slotStore);
++    }
++    MicroAPI::StoreUnAlignPost(outputSlots, slotStore);
++    MicroAPI::LocalMemBar<MicroAPI::MemType::VEC_STORE,
++                          MicroAPI::MemType::VEC_LOAD>();
++}
++
++}  // namespace A5LiduFusedBatchGetPrepareMtpVector
++
++#endif
+diff --git a/KVIP/csrc/operators/lidu/op_kernel/hot_slot_selection.h b/KVIP/csrc/operators/lidu/op_kernel/hot_slot_selection.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d5642512480d71e72b49c3e4e52574fabd933c5
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/op_kernel/hot_slot_selection.h
+@@ -0,0 +1,151 @@
++#pragma once
++// SPDX-License-Identifier: Apache-2.0
++// Shared unchanged LIDU bitmap count/enumeration; caller owns protection and prefix scan.
++namespace kvip_hot_slots {
++using namespace AscendC;
++__simt_callee__ inline void
++CountAvailableBitmapWordsBody(
++    __ubuf__ const uint32_t *protectedSlots,
++    __ubuf__ int32_t *wordCounts,
++    uint32_t budget,
++    uint32_t scanBegin,
++    uint32_t firstWordCount,
++    uint32_t secondWordCount)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    const uint32_t orderedWordCount = firstWordCount + secondWordCount;
++    const uint32_t firstWord = scanBegin / 32U;
++    for (uint32_t orderedWord = threadIndex;
++         orderedWord < orderedWordCount;
++         orderedWord += threadCount) {
++        uint32_t wordIndex = 0;
++        uint32_t segmentBegin = 0;
++        uint32_t segmentEnd = scanBegin;
++        if (orderedWord < firstWordCount) {
++            wordIndex = firstWord + orderedWord;
++            segmentBegin = scanBegin;
++            segmentEnd = budget;
++        } else {
++            wordIndex = orderedWord - firstWordCount;
++        }
++
++        const uint32_t wordBase = wordIndex * 32U;
++        uint32_t validMask = 0xFFFFFFFFU;
++        if (segmentBegin > wordBase) {
++            validMask &= 0xFFFFFFFFU << (segmentBegin - wordBase);
++        }
++        if (segmentEnd < wordBase + 32U) {
++            const uint32_t validBits = segmentEnd - wordBase;
++            validMask &= (1U << validBits) - 1U;
++        }
++
++        uint32_t available =
++            ~protectedSlots[wordIndex] & validMask;
++        uint32_t count = 0;
++        while (available != 0U) {
++            available &= available - 1U;
++            ++count;
++        }
++        wordCounts[orderedWord] = static_cast<int32_t>(count);
++    }
++}
++
++__simt_callee__ inline void
++WriteAvailableBitmapSlotsBody(
++    __ubuf__ const uint32_t *protectedSlots,
++    __ubuf__ const int32_t *wordCounts,
++    __ubuf__ const int32_t *wordOffsets,
++    __ubuf__ int32_t *resolvedSlots,
++    uint32_t budget,
++    uint32_t scanBegin,
++    uint32_t firstWordCount,
++    uint32_t secondWordCount,
++    uint32_t extraCount,
++    uint32_t outputBase = 2048)
++{
++    const uint32_t threadIndex = Simt::GetThreadIdx();
++    const uint32_t threadCount = Simt::GetThreadNum();
++    const uint32_t orderedWordCount = firstWordCount + secondWordCount;
++    const uint32_t firstWord = scanBegin / 32U;
++    for (uint32_t orderedWord = threadIndex;
++         orderedWord < orderedWordCount;
++         orderedWord += threadCount) {
++        const uint32_t prefix = static_cast<uint32_t>(
++            wordOffsets[orderedWord]);
++        const uint32_t count = static_cast<uint32_t>(
++            wordCounts[orderedWord]);
++        if (prefix >= extraCount || count == 0) {
++            continue;
++        }
++
++        uint32_t wordIndex = 0;
++        uint32_t segmentBegin = 0;
++        uint32_t segmentEnd = scanBegin;
++        if (orderedWord < firstWordCount) {
++            wordIndex = firstWord + orderedWord;
++            segmentBegin = scanBegin;
++            segmentEnd = budget;
++        } else {
++            wordIndex = orderedWord - firstWordCount;
++        }
++
++        const uint32_t wordBase = wordIndex * 32U;
++        uint32_t validMask = 0xFFFFFFFFU;
++        if (segmentBegin > wordBase) {
++            validMask &= 0xFFFFFFFFU << (segmentBegin - wordBase);
++        }
++        if (segmentEnd < wordBase + 32U) {
++            const uint32_t validBits = segmentEnd - wordBase;
++            validMask &= (1U << validBits) - 1U;
++        }
++
++        uint32_t available =
++            ~protectedSlots[wordIndex] & validMask;
++        uint32_t outputIndex = prefix;
++        while (available != 0U && outputIndex < extraCount) {
++            // Keep the original bitmap while locating the first set bit.
++            // Clearing a bit from a progressively shifted value would leave
++            // bits at positions >= 16 uncleared and repeat the same slot.
++            uint32_t probe = available;
++            uint32_t bit = 0;
++            if ((probe & 0x0000FFFFU) == 0) {
++                probe >>= 16;
++                bit += 16;
++            }
++            if ((probe & 0x000000FFU) == 0) {
++                probe >>= 8;
++                bit += 8;
++            }
++            if ((probe & 0x0000000FU) == 0) {
++                probe >>= 4;
++                bit += 4;
++            }
++            if ((probe & 0x00000003U) == 0) {
++                probe >>= 2;
++                bit += 2;
++            }
++            if ((probe & 0x00000001U) == 0) {
++                bit += 1;
++            }
++            resolvedSlots[outputBase + outputIndex] =
++                static_cast<int32_t>(wordBase + bit);
++            ++outputIndex;
++            available &= ~(1U << bit);
++        }
++    }
++}
++
++
++__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void CountAvailableBitmapWordsSimt(
++    __ubuf__ const uint32_t* bits,__ubuf__ int32_t* counts,uint32_t budget,
++    uint32_t begin,uint32_t first,uint32_t second) {
++  CountAvailableBitmapWordsBody(bits,counts,budget,begin,first,second);
++}
++__simt_vf__ __aicore__ LAUNCH_BOUND(512) inline void WriteAvailableBitmapSlotsSimt(
++    __ubuf__ const uint32_t* bits,__ubuf__ const int32_t* counts,__ubuf__ const int32_t* offsets,
++    __ubuf__ int32_t* slots,uint32_t budget,uint32_t begin,uint32_t first,uint32_t second,
++    uint32_t count) {
++  WriteAvailableBitmapSlotsBody(bits,counts,offsets,slots,budget,begin,first,second,count,2048);
++}
++}  // namespace kvip_hot_slots
+diff --git a/KVIP/csrc/operators/lidu/ops.json b/KVIP/csrc/operators/lidu/ops.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..adb4f918251d22e6ef358ecffea6516af465bafe
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/ops.json
+@@ -0,0 +1,39 @@
++[
++  {
++    "op": "A5LiduFusedBatchGetPrepareMtp",
++    "language": "cpp",
++    "input_desc": [
++      {"name": "topk_indices", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "actual_seq_lengths_query", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "req_pool_entries", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "token_to_slot_pool", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int16"]},
++      {"name": "slot_to_token_pool", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "eviction_cursors", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "cache_tokens", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "candidate_lens", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "miss_slots", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "miss_slot_bitmap", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "resident_block_table", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "logical_seq_lengths", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "profile_enabled", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]}
++    ],
++    "output_desc": [
++      {"name": "destination_slots", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "miss_counts", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "indices", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "offsets", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "output_indices", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "resident_seq_lengths", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "token_to_slot_alias", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int16"]},
++      {"name": "slot_to_token_alias", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "eviction_cursors_alias", "param_type": "required", "format": ["ND", "ND"], "type": ["int32", "int32"]},
++      {"name": "profiling", "param_type": "required", "format": ["ND", "ND"], "type": ["int64", "int64"]}
++    ],
++    "attr": [
++      {"name": "layer_id", "param_type": "required", "type": "int"},
++      {"name": "num_layers", "param_type": "required", "type": "int"},
++      {"name": "max_num_reqs", "param_type": "required", "type": "int"},
++      {"name": "qcap", "param_type": "required", "type": "int"}
++    ]
++  }
++]
+diff --git a/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_op_api.h b/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_op_api.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1428d9273499af27e6a25da978a0678d22b2222
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_op_api.h
+@@ -0,0 +1,268 @@
++#pragma once
++
++// ACLNN launcher for packaged and standalone
++// A5LiduFusedBatchGetPrepareMtp builds.
++
++#include <cstdlib>
++#include <dlfcn.h>
++
++#include <initializer_list>
++#include <string>
++#include <tuple>
++#include <type_traits>
++#include <utility>
++#include <vector>
++
++#include <ATen/ATen.h>
++#include <acl/acl.h>
++#include <acl/acl_base.h>
++#include <acl/acl_rt.h>
++#include <c10/util/Exception.h>
++#include <torch/extension.h>
++
++#include "torch_npu/csrc/core/npu/NPUStream.h"
++
++typedef struct aclOpExecutor aclOpExecutor;
++typedef struct aclTensor aclTensor;
++
++namespace lidu_fused_batch_get_prepare_mtp_opapi {
++using AclCreateTensorFn = aclTensor *(*) (
++    const int64_t *, uint64_t, aclDataType, const int64_t *, int64_t,
++    aclFormat, const int64_t *, uint64_t, void *);
++using AclDestroyTensorFn = int (*)(const aclTensor *);
++using OpApiLaunchFn = int (*)(void *, uint64_t, aclOpExecutor *, aclrtStream);
++using InitHugeMemThreadLocalFn = int (*)(void *, bool);
++using UnInitHugeMemThreadLocalFn = void (*)(void *, bool);
++using ReleaseHugeMemFn = void (*)(void *, bool);
++
++inline std::string &CustomOpApiPath()
++{
++    static std::string path;
++    return path;
++}
++
++inline void SetCustomOpApiPath(const std::string &path)
++{
++    TORCH_CHECK(!path.empty(), "A5LiduFusedBatchGetPrepareMtp op-api path is empty");
++    std::string &current = CustomOpApiPath();
++    TORCH_CHECK(
++        current.empty() || current == path,
++        "A5LiduFusedBatchGetPrepareMtp was initialized with two different OPP paths: ",
++        current, " and ", path);
++    current = path;
++}
++
++inline void *CustomOpApiHandle()
++{
++    static void *handle = []() -> void * {
++        std::string &path = CustomOpApiPath();
++        if (path.empty()) {
++            const char *packagedPath = std::getenv("NANOVLLM_CUST_OPAPI_LIB");
++            if (packagedPath != nullptr && packagedPath[0] != '\0') {
++                path = packagedPath;
++            }
++        }
++        TORCH_CHECK(
++            !path.empty(),
++            "A5LiduFusedBatchGetPrepareMtp OPP is not initialized. Import ",
++            "vllm_ascend.a5_dsa_registration or "
++            "nanovllm_dsa_lidu_fused_batch_get_prepare_mtp before calling "
++            "this torch op.");
++        void *opened = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
++        const char *error = dlerror();
++        TORCH_CHECK(
++            opened != nullptr,
++            "cannot load A5LiduFusedBatchGetPrepareMtp libcust_opapi.so: ", path,
++            "; dlerror=", error == nullptr ? "<none>" : error);
++        return opened;
++    }();
++    return handle;
++}
++
++inline void *SystemOpApiHandle()
++{
++    static void *handle = dlopen("libopapi.so", RTLD_NOW | RTLD_GLOBAL);
++    return handle;
++}
++
++inline void *ResolveSymbol(const char *name)
++{
++    if (void *address = dlsym(CustomOpApiHandle(), name); address != nullptr) {
++        return address;
++    }
++    if (void *system = SystemOpApiHandle(); system != nullptr) {
++        if (void *address = dlsym(system, name); address != nullptr) {
++            return address;
++        }
++    }
++    return nullptr;
++}
++
++inline aclDataType ToAclDataType(at::ScalarType dtype)
++{
++    switch (dtype) {
++        case at::kShort:
++            return ACL_INT16;
++        case at::kInt:
++            return ACL_INT32;
++        case at::kLong:
++            return ACL_INT64;
++        default:
++            TORCH_CHECK(
++                false,
++                "A5LiduFusedBatchGetPrepareMtp cannot convert tensor dtype ", dtype);
++    }
++}
++
++inline aclTensor *ConvertType(const at::Tensor &tensor)
++{
++    TORCH_CHECK(tensor.defined() && tensor.is_contiguous(),
++        "A5LiduFusedBatchGetPrepareMtp requires contiguous tensors");
++    auto createTensor = reinterpret_cast<AclCreateTensorFn>(
++        ResolveSymbol("aclCreateTensor"));
++    TORCH_CHECK(createTensor != nullptr, "aclCreateTensor is unavailable");
++    std::vector<int64_t> storageDims(
++        tensor.sizes().begin(), tensor.sizes().end());
++    return createTensor(
++        tensor.sizes().data(), static_cast<uint64_t>(tensor.dim()),
++        ToAclDataType(tensor.scalar_type()), tensor.strides().data(), 0,
++        ACL_FORMAT_ND, storageDims.data(),
++        static_cast<uint64_t>(storageDims.size()), tensor.data_ptr());
++}
++
++template <typename T>
++inline T ConvertType(T value)
++{
++    return value;
++}
++
++inline void Release(aclTensor *tensor)
++{
++    if (tensor == nullptr) {
++        return;
++    }
++    auto destroyTensor = reinterpret_cast<AclDestroyTensorFn>(
++        ResolveSymbol("aclDestroyTensor"));
++    if (destroyTensor != nullptr) {
++        (void)destroyTensor(tensor);
++    }
++}
++
++template <typename T>
++inline void Release(T)
++{}
++
++template <typename... Ts>
++inline auto ConvertTypes(Ts &...args)
++{
++    return std::make_tuple(ConvertType(args)...);
++}
++
++template <typename Function, typename Tuple, size_t... I>
++inline auto CallTuple(Function fn, Tuple &args, std::index_sequence<I...>)
++{
++    return fn(std::get<I>(args)...);
++}
++
++template <typename Function, typename Tuple>
++inline auto CallTuple(Function fn, Tuple &args)
++{
++    return CallTuple(
++        fn, args,
++        std::make_index_sequence<std::tuple_size<Tuple>::value>{});
++}
++
++template <typename Tuple, size_t... I>
++inline void ReleaseTuple(Tuple &args, std::index_sequence<I...>)
++{
++    (void)std::initializer_list<int>{(Release(std::get<I>(args)), 0)...};
++}
++
++template <typename Tuple>
++inline void ReleaseTuple(Tuple &args)
++{
++    ReleaseTuple(args, std::make_index_sequence<std::tuple_size<Tuple>::value>{});
++}
++
++template <typename Tuple, size_t... I>
++inline auto WorkspaceFunction(
++    Tuple &args, void *address, std::index_sequence<I...>)
++{
++    using Function = int (*) (
++        typename std::decay<decltype(std::get<I>(args))>::type...);
++    return reinterpret_cast<Function>(address);
++}
++
++template <typename Tuple>
++inline auto WorkspaceFunction(Tuple &args, void *address)
++{
++    return WorkspaceFunction(
++        args, address,
++        std::make_index_sequence<std::tuple_size<Tuple>::value>{});
++}
++
++inline const char *RecentAclError()
++{
++    const char *message = aclGetRecentErrMsg();
++    return message == nullptr ? "<no ACL error message>" : message;
++}
++}  // namespace lidu_fused_batch_get_prepare_mtp_opapi
++
++#define EXEC_LIDU_FUSED_BATCH_GET_PREPARE_MTP_OP(                           \
++    aclnn_api, tensor_keepalive, ...)                                        \
++  do {                                                                        \
++    using namespace lidu_fused_batch_get_prepare_mtp_opapi;                               \
++    static void *workspaceAddrFn = ResolveSymbol(                             \
++        #aclnn_api "GetWorkspaceSize");                                      \
++    static void *launchAddrFn = ResolveSymbol(#aclnn_api);                    \
++    TORCH_CHECK(                                                              \
++        workspaceAddrFn != nullptr && launchAddrFn != nullptr,                \
++        #aclnn_api " or " #aclnn_api "GetWorkspaceSize is missing from ",  \
++        "A5LiduFusedBatchGetPrepareMtp libcust_opapi.so");                             \
++    auto initHugeMem = reinterpret_cast<InitHugeMemThreadLocalFn>(            \
++        ResolveSymbol("InitHugeMemThreadLocal"));                            \
++    auto uninitHugeMem = reinterpret_cast<UnInitHugeMemThreadLocalFn>(        \
++        ResolveSymbol("UnInitHugeMemThreadLocal"));                          \
++    auto releaseHugeMem = reinterpret_cast<ReleaseHugeMemFn>(                 \
++        ResolveSymbol("ReleaseHugeMem"));                                   \
++    if (initHugeMem != nullptr) {                                             \
++      (void)initHugeMem(nullptr, false);                                      \
++    }                                                                         \
++    uint64_t workspaceSize = 0;                                               \
++    uint64_t *workspaceSizePtr = &workspaceSize;                              \
++    aclOpExecutor *executor = nullptr;                                        \
++    aclOpExecutor **executorPtr = &executor;                                  \
++    auto converted = ConvertTypes(                                            \
++        __VA_ARGS__, workspaceSizePtr, executorPtr);                          \
++    auto workspaceFn = WorkspaceFunction(converted, workspaceAddrFn);         \
++    const int workspaceStatus = CallTuple(workspaceFn, converted);            \
++    TORCH_CHECK(                                                              \
++        workspaceStatus == 0, "call " #aclnn_api                             \
++        "GetWorkspaceSize failed: ", RecentAclError());                      \
++    at::Tensor workspace;                                                     \
++    void *workspacePtr = nullptr;                                             \
++    if (workspaceSize != 0) {                                                 \
++      const auto &reference = std::get<0>(tensor_keepalive);                  \
++      workspace = at::empty(                                                 \
++          {static_cast<int64_t>(workspaceSize)},                              \
++          reference.options().dtype(at::kByte));                              \
++      workspacePtr = workspace.data_ptr();                                   \
++    }                                                                         \
++    auto npuStream = c10_npu::getCurrentNPUStream();                          \
++    /* Submit queued Torch inputs before the direct ACLNN launch. */         \
++    /* This drains host submissions, not device execution. */                \
++    auto aclStream = npuStream.stream();                                     \
++    const int launchStatus = reinterpret_cast<OpApiLaunchFn>(launchAddrFn)(   \
++        workspacePtr, workspaceSize, executor, aclStream);                    \
++    TORCH_CHECK(launchStatus == 0, "call " #aclnn_api " failed: ",          \
++        RecentAclError());                                                    \
++    ReleaseTuple(converted);                                                  \
++    if (releaseHugeMem != nullptr) {                                          \
++      releaseHugeMem(nullptr, false);                                         \
++    }                                                                         \
++    if (uninitHugeMem != nullptr) {                                           \
++      uninitHugeMem(nullptr, false);                                          \
++    }                                                                         \
++    (void)workspace;                                                          \
++    (void)tensor_keepalive;                                                   \
++  } while (false)
+diff --git a/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_ops.cpp b/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_ops.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..211e4440592fbddd04cc4f5ccf26204d411e2c3d
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/torch_extension/csrc/lidu_fused_batch_get_prepare_mtp_ops.cpp
+@@ -0,0 +1,428 @@
++#include <initializer_list>
++#include <limits>
++#include <tuple>
++
++#include <torch/extension.h>
++#include <torch/library.h>
++
++#include "lidu_fused_batch_get_prepare_mtp_op_api.h"
++
++namespace {
++constexpr int64_t SPARSE_COUNT = 2048;
++constexpr int64_t MIN_QUERIES_PER_REQUEST = 1;
++constexpr int64_t MAX_QUERIES_PER_REQUEST = 4;
++constexpr int64_t MTP_MISS_CAPACITY =
++    SPARSE_COUNT * MAX_QUERIES_PER_REQUEST;
++constexpr int64_t MAX_SOURCE_CAPACITY = (1 << 20) + 20 * 128;
++constexpr int64_t MAX_CACHE_TOKENS = (1U << 17) + 20U * 128U;
++constexpr int64_t BITMAP_BLOCK_WORDS = 8;
++constexpr int64_t MISS_SLOT_BITMAP_WORDS =
++    ((MAX_CACHE_TOKENS + 31) / 32 + BITMAP_BLOCK_WORDS - 1) /
++    BITMAP_BLOCK_WORDS * BITMAP_BLOCK_WORDS;
++constexpr int64_t PROFILE_LANES = 8;
++constexpr int64_t PROFILE_FIELDS = 32;
++constexpr int64_t BLOCK_SIZE = 128;
++
++void CheckOneDeviceAndContiguous(
++    const at::Tensor &reference,
++    std::initializer_list<const at::Tensor *> tensors)
++{
++    TORCH_CHECK(
++        reference.device().is_privateuseone(),
++        "A5LiduFusedBatchGetPrepareMtp inputs must be on NPU");
++    for (const at::Tensor *tensor : tensors) {
++        TORCH_CHECK(
++            tensor->device() == reference.device() && tensor->is_contiguous(),
++            "A5LiduFusedBatchGetPrepareMtp tensors must be contiguous and "
++            "on one NPU");
++    }
++}
++
++void CheckInputs(
++    const at::Tensor &topkIndices,
++    const at::Tensor &actualSeqLengthsQuery,
++    const at::Tensor &reqPoolEntries,
++    const at::Tensor &tokenToSlotPool,
++    const at::Tensor &slotToTokenPool,
++    const at::Tensor &evictionCursors,
++    const at::Tensor &cacheTokens,
++    const at::Tensor &candidateLens,
++    const at::Tensor &missSlots,
++    const at::Tensor &missSlotBitmap,
++    const at::Tensor &residentBlockTable,
++    const at::Tensor &logicalSeqLengths,
++    const at::Tensor &profileEnabled,
++    int64_t layerId,
++    int64_t numLayers,
++    int64_t maxNumReqs,
++    int64_t qcap)
++{
++    TORCH_CHECK(
++        topkIndices.dim() == 3 && topkIndices.size(0) > 0 &&
++        topkIndices.size(1) == 1 && topkIndices.size(2) == SPARSE_COUNT,
++        "A5LiduFusedBatchGetPrepareMtp topk_indices must be int32 "
++        "[T,1,2048]");
++    TORCH_CHECK(
++        actualSeqLengthsQuery.dim() == 1 &&
++        actualSeqLengthsQuery.size(0) > 0,
++        "A5LiduFusedBatchGetPrepareMtp actual_seq_lengths_query must be "
++        "int32 [B]");
++    const int64_t batch = actualSeqLengthsQuery.size(0);
++    const int64_t packedQueries = topkIndices.size(0);
++    TORCH_CHECK(
++        packedQueries >= batch * MIN_QUERIES_PER_REQUEST &&
++        packedQueries <= batch * MAX_QUERIES_PER_REQUEST,
++        "A5LiduFusedBatchGetPrepareMtp requires 1--4 packed queries per "
++        "request");
++    TORCH_CHECK(
++        reqPoolEntries.dim() == 1 && reqPoolEntries.size(0) == batch &&
++        cacheTokens.dim() == 1 && cacheTokens.size(0) == batch &&
++        candidateLens.dim() == 1 && candidateLens.size(0) == batch &&
++        logicalSeqLengths.dim() == 1 &&
++        logicalSeqLengths.size(0) == batch &&
++        profileEnabled.dim() == 1 && profileEnabled.size(0) == 1,
++        "A5LiduFusedBatchGetPrepareMtp request metadata must be int32 [B], "
++        "with profile_enabled int32 [1]");
++    TORCH_CHECK(
++        missSlots.dim() == 2 && missSlots.size(0) == batch &&
++        missSlots.size(1) == SPARSE_COUNT,
++        "A5LiduFusedBatchGetPrepareMtp miss_slots must be int32 [B,2048]");
++    TORCH_CHECK(
++        missSlotBitmap.dim() == 2 && missSlotBitmap.size(0) == batch &&
++        missSlotBitmap.size(1) == MISS_SLOT_BITMAP_WORDS,
++        "A5LiduFusedBatchGetPrepareMtp miss_slot_bitmap must be int32 "
++        "[B,4096]");
++    TORCH_CHECK(
++        tokenToSlotPool.dim() == 2 && tokenToSlotPool.size(0) > 0 &&
++        tokenToSlotPool.size(1) > 0 &&
++        tokenToSlotPool.size(1) <= MAX_SOURCE_CAPACITY,
++        "A5LiduFusedBatchGetPrepareMtp token_to_slot_pool must be "
++        "[pool,source_capacity]");
++    TORCH_CHECK(
++        slotToTokenPool.dim() == 2 &&
++        slotToTokenPool.size(0) == tokenToSlotPool.size(0) &&
++        slotToTokenPool.size(1) >= SPARSE_COUNT,
++        "A5LiduFusedBatchGetPrepareMtp slot_to_token_pool must be "
++        "[pool,resident_capacity >= 2048]");
++    TORCH_CHECK(
++        evictionCursors.dim() == 1 &&
++        evictionCursors.size(0) == tokenToSlotPool.size(0),
++        "A5LiduFusedBatchGetPrepareMtp eviction_cursors must be int32 [pool]");
++    TORCH_CHECK(
++        residentBlockTable.dim() == 2 &&
++        residentBlockTable.size(0) == batch &&
++        residentBlockTable.size(1) > 0,
++        "A5LiduFusedBatchGetPrepareMtp resident_block_table must be "
++        "int32 [B,resident_blocks]");
++    TORCH_CHECK(
++        layerId >= 0 && numLayers > 0 && layerId < numLayers &&
++        maxNumReqs >= batch && qcap > 0 &&
++        static_cast<uint64_t>(maxNumReqs) *
++                static_cast<uint64_t>(numLayers) *
++                static_cast<uint64_t>(qcap) <=
++            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
++        static_cast<uint64_t>(residentBlockTable.size(1)) * BLOCK_SIZE <=
++            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
++        "A5LiduFusedBatchGetPrepareMtp AccessTable geometry is invalid");
++
++    const auto forwardType = tokenToSlotPool.scalar_type();
++    TORCH_CHECK(
++        forwardType == at::kInt || (forwardType == at::kShort &&
++            slotToTokenPool.size(1) <= 32768 && tokenToSlotPool.size(1) % 32 == 0),
++        "LIDU int16 maps require at most 32768 slots and cache-line aligned token rows");
++    for (const at::Tensor *tensor : {
++            &topkIndices, &actualSeqLengthsQuery, &reqPoolEntries,
++            &slotToTokenPool, &evictionCursors,
++            &cacheTokens, &candidateLens, &missSlots, &missSlotBitmap,
++            &residentBlockTable, &logicalSeqLengths, &profileEnabled}) {
++        TORCH_CHECK(
++            tensor->scalar_type() == at::kInt,
++            "A5LiduFusedBatchGetPrepareMtp supports only int32 inputs");
++    }
++    CheckOneDeviceAndContiguous(
++        topkIndices,
++        {&topkIndices, &actualSeqLengthsQuery, &reqPoolEntries,
++         &tokenToSlotPool, &slotToTokenPool, &evictionCursors,
++         &cacheTokens, &candidateLens, &missSlots, &missSlotBitmap,
++         &residentBlockTable, &logicalSeqLengths, &profileEnabled});
++}
++
++void CheckOutputs(
++    const at::Tensor &topkIndices,
++    int64_t batch,
++    const at::Tensor &destinationSlots,
++    const at::Tensor &missCounts,
++    const at::Tensor &indices,
++    const at::Tensor &offsets,
++    const at::Tensor &outputIndices,
++    const at::Tensor &residentSeqLengths,
++    const at::Tensor &profiling)
++{
++    const int64_t descriptorCapacity = batch * MTP_MISS_CAPACITY;
++    TORCH_CHECK(
++        destinationSlots.sizes() == topkIndices.sizes(),
++        "A5LiduFusedBatchGetPrepareMtp destination_slots must be "
++        "int32 [T,1,2048]");
++    TORCH_CHECK(
++        missCounts.dim() == 1 && missCounts.size(0) == batch + 1 &&
++        indices.dim() == 1 && indices.numel() == descriptorCapacity &&
++        offsets.dim() == 1 && offsets.numel() == descriptorCapacity &&
++        outputIndices.dim() == 1 &&
++        outputIndices.numel() == descriptorCapacity &&
++        residentSeqLengths.dim() == 1 &&
++        residentSeqLengths.size(0) == batch,
++        "A5LiduFusedBatchGetPrepareMtp descriptors must be int32 [B*8192], "
++        "with miss_counts int32 [B+1] and resident_seq_lengths int32 [B]");
++    for (const at::Tensor *tensor : {
++            &destinationSlots, &missCounts, &indices, &offsets,
++            &outputIndices, &residentSeqLengths}) {
++        TORCH_CHECK(
++            tensor->scalar_type() == at::kInt &&
++            tensor->device() == topkIndices.device() &&
++            tensor->is_contiguous(),
++            "A5LiduFusedBatchGetPrepareMtp outputs must be contiguous int32 "
++            "tensors on the input NPU");
++    }
++    TORCH_CHECK(
++        profiling.dim() == 3 && profiling.size(0) == batch &&
++        profiling.size(1) == PROFILE_LANES &&
++        profiling.size(2) == PROFILE_FIELDS &&
++        profiling.scalar_type() == at::kLong &&
++        profiling.device() == topkIndices.device() &&
++        profiling.is_contiguous(),
++        "A5LiduFusedBatchGetPrepareMtp profiling must be contiguous int64 "
++        "[B,8,32] on the input NPU");
++}
++
++using OutputTuple = std::tuple<
++    at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
++
++OutputTuple LiduFusedBatchGetPrepareMtpOutNpu(
++    const at::Tensor &topkIndices,
++    const at::Tensor &actualSeqLengthsQuery,
++    const at::Tensor &reqPoolEntries,
++    at::Tensor tokenToSlotPool,
++    at::Tensor slotToTokenPool,
++    at::Tensor evictionCursors,
++    const at::Tensor &cacheTokens,
++    const at::Tensor &candidateLens,
++    const at::Tensor &missSlots,
++    const at::Tensor &missSlotBitmap,
++    const at::Tensor &residentBlockTable,
++    const at::Tensor &logicalSeqLengths,
++    const at::Tensor &profileEnabled,
++    at::Tensor destinationSlots,
++    at::Tensor missCounts,
++    at::Tensor indices,
++    at::Tensor offsets,
++    at::Tensor outputIndices,
++    at::Tensor residentSeqLengths,
++    at::Tensor profiling,
++    int64_t layerId,
++    int64_t numLayers,
++    int64_t maxNumReqs,
++    int64_t qcap)
++{
++    CheckInputs(
++        topkIndices, actualSeqLengthsQuery, reqPoolEntries,
++        tokenToSlotPool, slotToTokenPool, evictionCursors, cacheTokens,
++        candidateLens, missSlots, missSlotBitmap, residentBlockTable,
++        logicalSeqLengths, profileEnabled, layerId, numLayers, maxNumReqs,
++        qcap);
++    const int64_t batch = actualSeqLengthsQuery.size(0);
++    CheckOutputs(
++        topkIndices, batch, destinationSlots, missCounts, indices, offsets,
++        outputIndices, residentSeqLengths, profiling);
++    auto keepalive = std::make_tuple(
++        topkIndices, actualSeqLengthsQuery, reqPoolEntries, tokenToSlotPool,
++        slotToTokenPool, evictionCursors, cacheTokens, candidateLens,
++        missSlots, missSlotBitmap, residentBlockTable, logicalSeqLengths,
++        profileEnabled, destinationSlots, missCounts, indices, offsets,
++        outputIndices, residentSeqLengths, profiling);
++    EXEC_LIDU_FUSED_BATCH_GET_PREPARE_MTP_OP(
++        aclnnA5LiduFusedBatchGetPrepareMtp,
++        keepalive,
++        topkIndices,
++        actualSeqLengthsQuery,
++        reqPoolEntries,
++        tokenToSlotPool,
++        slotToTokenPool,
++        evictionCursors,
++        cacheTokens,
++        candidateLens,
++        missSlots,
++        missSlotBitmap,
++        residentBlockTable,
++        logicalSeqLengths,
++        profileEnabled,
++        layerId,
++        numLayers,
++        maxNumReqs,
++        qcap,
++        destinationSlots,
++        missCounts,
++        indices,
++        offsets,
++        outputIndices,
++        residentSeqLengths,
++        tokenToSlotPool,
++        slotToTokenPool,
++        evictionCursors,
++        profiling);
++    return std::make_tuple(
++        destinationSlots, missCounts, indices, offsets, outputIndices,
++        residentSeqLengths);
++}
++
++OutputTuple LiduFusedBatchGetPrepareMtpNpu(
++    const at::Tensor &topkIndices,
++    const at::Tensor &actualSeqLengthsQuery,
++    const at::Tensor &reqPoolEntries,
++    at::Tensor tokenToSlotPool,
++    at::Tensor slotToTokenPool,
++    at::Tensor evictionCursors,
++    const at::Tensor &cacheTokens,
++    const at::Tensor &candidateLens,
++    const at::Tensor &missSlots,
++    const at::Tensor &missSlotBitmap,
++    const at::Tensor &residentBlockTable,
++    const at::Tensor &logicalSeqLengths,
++    const at::Tensor &profileEnabled,
++    int64_t layerId,
++    int64_t numLayers,
++    int64_t maxNumReqs,
++    int64_t qcap)
++{
++    const auto intOptions = topkIndices.options().dtype(at::kInt);
++    const int64_t batch = actualSeqLengthsQuery.size(0);
++    const int64_t descriptorCapacity = batch * MTP_MISS_CAPACITY;
++    auto profiling = at::zeros(
++        {batch, PROFILE_LANES, PROFILE_FIELDS},
++        topkIndices.options().dtype(at::kLong));
++    return LiduFusedBatchGetPrepareMtpOutNpu(
++        topkIndices, actualSeqLengthsQuery, reqPoolEntries,
++        tokenToSlotPool, slotToTokenPool, evictionCursors, cacheTokens,
++        candidateLens, missSlots, missSlotBitmap, residentBlockTable,
++        logicalSeqLengths, profileEnabled,
++        at::empty(topkIndices.sizes(), intOptions),
++        at::empty({batch + 1}, intOptions),
++        at::empty({descriptorCapacity}, intOptions),
++        at::empty({descriptorCapacity}, intOptions),
++        at::empty({descriptorCapacity}, intOptions),
++        at::empty({batch}, intOptions), profiling, layerId, numLayers,
++        maxNumReqs, qcap);
++}
++
++OutputTuple LiduFusedBatchGetPrepareMtpOutMeta(
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    at::Tensor,
++    at::Tensor,
++    at::Tensor,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    at::Tensor destinationSlots,
++    at::Tensor missCounts,
++    at::Tensor indices,
++    at::Tensor offsets,
++    at::Tensor outputIndices,
++    at::Tensor residentSeqLengths,
++    at::Tensor,
++    int64_t,
++    int64_t,
++    int64_t,
++    int64_t)
++{
++    return std::make_tuple(
++        destinationSlots, missCounts, indices, offsets, outputIndices,
++        residentSeqLengths);
++}
++
++OutputTuple LiduFusedBatchGetPrepareMtpMeta(
++    const at::Tensor &topkIndices,
++    const at::Tensor &actualSeqLengthsQuery,
++    const at::Tensor &,
++    at::Tensor,
++    at::Tensor,
++    at::Tensor,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    const at::Tensor &,
++    int64_t,
++    int64_t,
++    int64_t,
++    int64_t)
++{
++    const auto options = topkIndices.options().dtype(at::kInt);
++    const int64_t batch = actualSeqLengthsQuery.size(0);
++    const int64_t descriptorCapacity = batch * MTP_MISS_CAPACITY;
++    return std::make_tuple(
++        at::empty(topkIndices.sizes(), options),
++        at::empty({batch + 1}, options),
++        at::empty({descriptorCapacity}, options),
++        at::empty({descriptorCapacity}, options),
++        at::empty({descriptorCapacity}, options),
++        at::empty({batch}, options));
++}
++}  // namespace
++
++TORCH_LIBRARY_FRAGMENT(nanovllm_dsa, m) {
++    m.def(
++        "lidu_fused_batch_get_prepare_mtp(Tensor topk_indices, "
++        "Tensor actual_seq_lengths_query, Tensor req_pool_entries, "
++        "Tensor(a!) token_to_slot_pool, Tensor(b!) slot_to_token_pool, "
++        "Tensor(c!) eviction_cursors, Tensor cache_tokens, "
++        "Tensor candidate_lens, Tensor miss_slots, Tensor miss_slot_bitmap, "
++        "Tensor resident_block_table, Tensor logical_seq_lengths, "
++        "Tensor profile_enabled, int layer_id, int num_layers, "
++        "int max_num_reqs, int qcap) -> "
++        "(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
++    m.def(
++        "lidu_fused_batch_get_prepare_mtp_out(Tensor topk_indices, "
++        "Tensor actual_seq_lengths_query, Tensor req_pool_entries, "
++        "Tensor(a!) token_to_slot_pool, Tensor(b!) slot_to_token_pool, "
++        "Tensor(c!) eviction_cursors, Tensor cache_tokens, "
++        "Tensor candidate_lens, Tensor miss_slots, Tensor miss_slot_bitmap, "
++        "Tensor resident_block_table, Tensor logical_seq_lengths, "
++        "Tensor profile_enabled, Tensor(d!) destination_slots, "
++        "Tensor(e!) miss_counts, Tensor(f!) indices, Tensor(g!) offsets, "
++        "Tensor(h!) output_indices, Tensor(i!) resident_seq_lengths, "
++        "Tensor(j!) profiling, int layer_id, int num_layers, "
++        "int max_num_reqs, int qcap) -> "
++        "(Tensor(d!), Tensor(e!), Tensor(f!), Tensor(g!), Tensor(h!), "
++        "Tensor(i!))");
++}
++
++TORCH_LIBRARY_IMPL(nanovllm_dsa, PrivateUse1, m) {
++    m.impl(
++        "lidu_fused_batch_get_prepare_mtp",
++        &LiduFusedBatchGetPrepareMtpNpu);
++    m.impl(
++        "lidu_fused_batch_get_prepare_mtp_out",
++        &LiduFusedBatchGetPrepareMtpOutNpu);
++}
++
++TORCH_LIBRARY_IMPL(nanovllm_dsa, Meta, m) {
++    m.impl(
++        "lidu_fused_batch_get_prepare_mtp",
++        &LiduFusedBatchGetPrepareMtpMeta);
++    m.impl(
++        "lidu_fused_batch_get_prepare_mtp_out",
++        &LiduFusedBatchGetPrepareMtpOutMeta);
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++    m.def(
++        "set_opapi_path",
++        &lidu_fused_batch_get_prepare_mtp_opapi::SetCustomOpApiPath);
++}
+diff --git a/KVIP/csrc/operators/lidu/torch_extension/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/__init__.py b/KVIP/csrc/operators/lidu/torch_extension/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..14bb0c23c7eac408b6380ec01cb8dc4fad349aa0
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/torch_extension/nanovllm_dsa_lidu_fused_batch_get_prepare_mtp/__init__.py
+@@ -0,0 +1,39 @@
++"""Standalone loader for A5LiduFusedBatchGetPrepareMtp."""
++
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++_ROOT = Path(__file__).resolve().parents[2]
++_OPAPI_LIBS = tuple(
++    (_ROOT / "_custom_opp" / "vendors").glob("*/op_api/lib/libcust_opapi.so")
++)
++if len(_OPAPI_LIBS) != 1:
++    raise RuntimeError(
++        "nanovllm_dsa_lidu_fused_batch_get_prepare_mtp requires one local "
++        "libcust_opapi.so. Run bash csrc/attention/nanovllm_a5_ops/"
++        "a5_lidu_fused_batch_get_prepare_mtp/build_lidu_fused_batch_get_prepare_mtp.sh"
++    )
++_OPAPI = _OPAPI_LIBS[0]
++_VENDOR = _OPAPI.parents[2]
++
++_vendors = [item for item in os.getenv("ASCEND_CUSTOM_OPP_PATH", "").split(":") if item]
++if str(_VENDOR) not in _vendors:
++    os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join([str(_VENDOR), *_vendors])
++
++import torch  # noqa: E402
++import torch_npu  # noqa: E402,F401
++
++from . import _C  # noqa: E402
++
++_C.set_opapi_path(str(_OPAPI))
++
++lidu_fused_batch_get_prepare_mtp = (
++    torch.ops.nanovllm_dsa.lidu_fused_batch_get_prepare_mtp
++)
++lidu_fused_batch_get_prepare_mtp_out = (
++    torch.ops.nanovllm_dsa.lidu_fused_batch_get_prepare_mtp_out
++)
++
++__all__ = ["lidu_fused_batch_get_prepare_mtp", "lidu_fused_batch_get_prepare_mtp_out"]
+diff --git a/KVIP/csrc/operators/lidu/torch_extension/setup.py b/KVIP/csrc/operators/lidu/torch_extension/setup.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a9b7e3e89fc04e2afaa983af91f1ff96869cdf5
+--- /dev/null
++++ b/KVIP/csrc/operators/lidu/torch_extension/setup.py
+@@ -0,0 +1,52 @@
++import multiprocessing
++import os
++from pathlib import Path
++
++from setuptools import find_packages, setup
++
++try:
++    import torch  # noqa: F401
++    import torch_npu
++    from torch.utils.cpp_extension import BuildExtension, verify_ninja_availability
++    from torch_npu.utils.cpp_extension import NpuExtension
++except ImportError as exc:
++    raise RuntimeError(
++        "nanovllm_dsa_lidu_fused_batch_get_prepare_mtp requires torch and torch_npu "
++        "from the active Ascend runtime"
++    ) from exc
++
++
++ROOT = Path(__file__).resolve().parent
++CSRC = ROOT / "csrc"
++TORCH_NPU_ROOT = Path(torch_npu.__file__).resolve().parent
++USE_NINJA = os.getenv("USE_NINJA") == "1"
++MAX_JOBS = int(os.getenv("MAX_JOBS", multiprocessing.cpu_count()))
++
++if USE_NINJA:
++    verify_ninja_availability()
++
++setup(
++    name="nanovllm_dsa_lidu_fused_batch_get_prepare_mtp",
++    version="0.1.0",
++    packages=find_packages(),
++    ext_modules=[
++        NpuExtension(
++            name="nanovllm_dsa_lidu_fused_batch_get_prepare_mtp._C",
++            sources=[str(CSRC / "lidu_fused_batch_get_prepare_mtp_ops.cpp")],
++            extra_compile_args=[
++                f"-I{TORCH_NPU_ROOT / 'include' / 'third_party' / 'acl' / 'inc'}",
++                f"-I{CSRC}",
++                "-O3",
++                "-std=c++17",
++                "-fvisibility=hidden",
++            ],
++            extra_link_args=["-ldl"],
++        )
++    ],
++    cmdclass={
++        "build_ext": BuildExtension.with_options(
++            use_ninja=USE_NINJA,
++            parallel=MAX_JOBS,
++        )
++    },
++)
+diff --git a/KVIP/python/kvip/operators/lidu.py b/KVIP/python/kvip/operators/lidu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2589c4ab0a1a6fdfb05b6f0e27b55f8dbada86be
+--- /dev/null
++++ b/KVIP/python/kvip/operators/lidu.py
+@@ -0,0 +1,8 @@
++"""Original LIDU Python binding."""
++
++
++def lidu(*args, **kwargs):
++    """Call the original out-parameter LIDU ABI on Torch's current NPU stream."""
++    import nanovllm_dsa_lidu_fused_batch_get_prepare_mtp
++
++    return nanovllm_dsa_lidu_fused_batch_get_prepare_mtp.lidu_fused_batch_get_prepare_mtp_out(*args, **kwargs)
+diff --git a/KVIP/tests/operators/lidu/test_hot_slot_selection.py b/KVIP/tests/operators/lidu/test_hot_slot_selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..82d2d9926ccf74941689fdfec46669e642ca3e3c
+--- /dev/null
++++ b/KVIP/tests/operators/lidu/test_hot_slot_selection.py
+@@ -0,0 +1,74 @@
++"""Execute the shared LIDU hot bitmap selector, including wrapped cursors."""
++
++import random
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++
++class HotSlotSelectionTest(unittest.TestCase):
++    def test_bitmap_selection(self):
++        compiler = shutil.which("c++")
++        if not compiler:
++            self.skipTest("C++ compiler required")
++        root = Path(__file__).resolve().parents[3]
++        source = r"""
++#include <cstdint>
++#include <iostream>
++#include <vector>
++#define __simt_callee__
++#define __simt_vf__
++#define __aicore__
++#define __ubuf__
++#define LAUNCH_BOUND(x)
++namespace AscendC { namespace Simt {
++unsigned tid; unsigned GetThreadIdx(){return tid;} unsigned GetThreadNum(){return 512;}
++}}
++#include "hot_slot_selection.h"
++int main(){ unsigned budget,begin,n;
++while(std::cin>>budget>>begin>>n){
++ std::vector<uint32_t> bits((budget+31)/32);for(auto& v:bits)std::cin>>v;
++ unsigned first=(budget-1)/32-begin/32+1,second=begin?(begin-1)/32+1:0;
++ std::vector<int32_t> count(first+second),prefix(first+second),out(n+8,-1);
++ for(unsigned t=0;t<512;++t){AscendC::Simt::tid=t;
++ kvip_hot_slots::CountAvailableBitmapWordsSimt(bits.data(),count.data(),budget,begin,first,second);}
++ unsigned selected=0;for(unsigned i=0;i<count.size();++i){prefix[i]=selected;selected+=count[i];}
++ for(unsigned t=0;t<512;++t){AscendC::Simt::tid=t;
++ kvip_hot_slots::WriteAvailableBitmapSlotsBody(bits.data(),count.data(),prefix.data(),out.data(),budget,begin,first,second,n,4);}
++ for(auto v:out)std::cout<<v<<' ';std::cout<<'\n';
++}}
++"""
++        rng = random.Random(21)
++        cases = []
++        for budget in (1, 31, 32, 33, 8192, 16384, 32768):
++            for begin in (0, budget // 2, budget - 1):
++                protected = {i for i in range(budget) if rng.random() < 0.65}
++                free = [i for i in list(range(begin, budget)) + list(range(begin)) if i not in protected]
++                n = min(len(free), 4096)
++                words = [sum(1 << (i % 32) for i in protected if i // 32 == w) for w in range((budget + 31) // 32)]
++                cases.append((budget, begin, n, words, [-1] * 4 + free[:n] + [-1] * 4))
++        with tempfile.TemporaryDirectory() as directory:
++            p = Path(directory)
++            (p / "test.cpp").write_text(source)
++            subprocess.run(
++                [
++                    compiler,
++                    "-std=c++17",
++                    str(p / "test.cpp"),
++                    "-I" + str(root / "csrc/operators/lidu/op_kernel"),
++                    "-o",
++                    str(p / "test"),
++                ],
++                check=True,
++            )
++            data = "".join(" ".join(map(str, [b, c, n, *w])) + "\n" for b, c, n, w, _ in cases)
++            r = subprocess.run([str(p / "test")], input=data, text=True, capture_output=True, check=True)
++            self.assertEqual(len(r.stdout.splitlines()), len(cases))
++            for case, line in zip(cases, r.stdout.splitlines()):
++                self.assertEqual(list(map(int, line.split())), case[-1])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/KVIP/tests/operators/lidu/test_lidu.py b/KVIP/tests/operators/lidu/test_lidu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5aecf73e24a907e4dfce0a78abee6b6f6b46709
+--- /dev/null
++++ b/KVIP/tests/operators/lidu/test_lidu.py
+@@ -0,0 +1,131 @@
++"""Original LIDU: all-hit Q4 and empty graph-padding row, no DDR service."""
++
++import argparse
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++ROOT = Path(__file__).resolve().parents[3]
++sys.path[:0] = [str(ROOT / "python"), str(ROOT / "tests/operators/lifetch/support")]
++
++
++def run(device, forward_dtype):
++    import torch
++    import torch_npu  # noqa: F401
++    from execution import NativeMtp
++
++    map_type = getattr(torch, forward_dtype)
++    torch.npu.set_device(device)
++    device = torch.device(f"npu:{device}")
++    batch, history, hot = 2, 4096, 4096
++    owner = SimpleNamespace(
++        batch=batch,
++        resident_budget=hot,
++        lease=None,
++        cache_map=torch.arange(history, dtype=torch.int32, device=device).repeat(batch, 1),
++        session=SimpleNamespace(cpu_payload=torch.zeros((batch, history, 656), dtype=torch.uint8)),
++    )
++    fixture = {
++        "actual_query": torch.tensor([4, 4], dtype=torch.int32, device=device),
++        "actual_key": torch.tensor([history, 0], dtype=torch.int32, device=device),
++    }
++    native = NativeMtp(torch, device, owner, fixture, source_tokens=history, padded_tokens=history)
++    native.forward = native.forward.to(map_type)
++    native.entries[1] = batch
++    native.budgets[1] = 0
++    fixture["logical_key"] = torch.tensor([history, 1], dtype=torch.int32, device=device)
++    native.bitmap = torch.zeros((batch, 4176), dtype=torch.int32, device=device)
++    # The all-hit fixture has no slots reserved for replacement.
++    topk = torch.arange(2048, dtype=torch.int32, device=device).repeat(4, 1).reshape(4, 1, 2048)
++    # NativeMtp.prepare uses the public kvip.lidu entry point.
++    native.prepare(topk)
++    torch.npu.synchronize()
++    assert native.counts.cpu().tolist() == [0, 0, 0]
++    graph = torch.npu.NPUGraph()
++    with torch.npu.graph(graph):
++        native.prepare(topk)
++    for shift in (0, 256, 512):
++        topk.copy_((torch.arange(2048, dtype=torch.int32, device=device) + shift).repeat(4, 1).reshape_as(topk))
++        graph.replay()
++        torch.npu.synchronize()
++        assert native.counts.cpu().tolist() == [0, 0, 0]
++        expected = topk.cpu().reshape(4, 2048).sort().values
++        actual = native.destinations[:4].cpu().reshape(4, 2048).sort().values
++        torch.testing.assert_close(actual, expected)
++    graph.reset()
++    # Resident row with invalid maps shares a captured call with an offload
++    # row that must actually assemble a descriptor to a non-contiguous page.
++    native.reset()
++    native.entries[1] = 1
++    native.budgets[1] = hot
++    native.entries[0] = -1
++    native.budgets[0] = 0
++    native.forward[0].fill_(-1)
++    native.reverse[0].fill_(-1)
++    native.forward[1, 7] = -1
++    native.reverse[1, 7] = -1
++    native.preferred[1, 0] = 7
++    native.bitmap.zero_()
++    native.block_table[1].copy_(native.block_table[1].flip(0))
++    fixture["actual_query"].copy_(torch.tensor([4, 8], dtype=torch.int32, device=device))
++    fixture["actual_key"].copy_(torch.tensor([0, history], dtype=torch.int32, device=device))
++    fixture["logical_key"] = torch.tensor([history, history], dtype=torch.int32, device=device)
++    mixed_topk = torch.arange(2048, dtype=torch.int32, device=device).repeat(8, 1).reshape(8, 1, 2048)
++    mixed = torch.npu.NPUGraph()
++    with torch.npu.graph(mixed):
++        native.prepare(mixed_topk)
++    # Capture and replay implementations may execute the capture itself.
++    native.forward[1, 7] = -1
++    native.reverse[1, 7] = -1
++    mixed.replay()
++    torch.npu.synchronize()
++    assert native.counts.cpu().tolist() == [0, 1, 1]
++    torch.testing.assert_close(native.destinations[:4], mixed_topk[:4])
++    assert torch.all(native.forward[0] == -1).item()
++    assert torch.all(native.reverse[0] == -1).item()
++    assert native.outputs[0].item() == native.block_table[1, 0].item() * 128 + 7
++    mixed.reset()
++    native.reset()
++    native.entries[1] = batch
++    native.budgets[1] = 0
++    native.entries[0] = 0
++    native.budgets[0] = hot
++    native.bitmap[:, :64] = -1
++    fixture["actual_query"].fill_(4)
++    fixture["actual_key"][1] = 0
++    fixture["logical_key"][1] = 1
++    # Four disjoint source tiles have identical low token bits. Each of
++    # four queries repeats the same misses, so only 2048 installs are valid.
++    history = 1 << 20
++    padded = history + 20 * 128
++    native.forward = torch.full((batch, padded), -1, dtype=map_type, device=device)
++    native.forward[:, :hot].copy_(native.initial)
++    native.padded_tokens = padded
++    fixture["actual_key"][0] = history
++    fixture["logical_key"][0] = history
++    tile_size = history // 4
++    tokens = torch.cat([
++        torch.arange(end - 512, end, dtype=torch.int32, device=device)
++        for end in range(tile_size, history + 1, tile_size)
++    ])
++    topk.copy_(tokens.repeat(4, 1).reshape_as(topk))
++    native.prepare(topk)
++    torch.npu.synchronize()
++    assert native.counts.cpu().tolist() == [2048, 0, 2048]
++    slots = native.forward[0, tokens.long()].long()
++    assert slots.min().item() >= 0 and slots.max().item() < hot
++    torch.testing.assert_close(native.reverse[0, slots], tokens)
++    # Replay with no new replacement candidates so the installed slots can hit.
++    native.bitmap.zero_()
++    native.prepare(topk)
++    torch.npu.synchronize()
++    assert native.counts.cpu().tolist() == [0, 0, 0]
++    print(f"PASS: {forward_dtype} kvip.lidu eager/graph, Q4 hits/misses, resident and padding rows")
++
++
++if __name__ == "__main__":
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("--device", type=int, default=0)
++    p.add_argument("--forward-dtype", choices=("int32", "int16"), default="int32")
++    args = p.parse_args()
++    run(args.device, args.forward_dtype)
